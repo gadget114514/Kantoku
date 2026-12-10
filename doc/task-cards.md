@@ -15,7 +15,7 @@
 | | `100-4` | 最小 Agent Loop・KV Cache 最適コンテキスト組立・`kantoku-cli -p` | `100-2, 100-3` |
 | **Phase 1** | `101-1` | Task Store（Session 疎結合 DAG・検証条件・Escalation/Triage） | `100-1` |
 | | `101-2` | Local Pipe Runner（Job Object・UTF-8/PS7・ストリーム正規化・出力射影） | `100-1` |
-| | `101-3` | Supervisor Engine（圧縮ダイジェスト・`supervise` ループ・承認ポリシー） | `100-4, 101-1, 101-2` |
+| | `101-3` | Supervisor Engine（圧縮ダイジェスト・`supervise` ループ・承認ポリシー・`session_manage`） | `100-4, 101-1, 101-2` |
 | | `101-4` | `kantoku-cli tui`（ゼロ依存 VT 差分レンダラ・対話操作） | `101-3` |
 | | `101-5` | RAG Recall（Worker 生出力の外部ストア索引・断片検索） | `101-2` |
 | **Phase 2** | `102-1` | JSONL RPC プロトコル & 共通コマンドディスパッチャ | `101-3` |
@@ -127,8 +127,10 @@ Depends on: 100-4, 101-1, 101-2
   - `task_manage` / `dispatch` / `resolve` / `memory_query` の Supervisor 組み込みツールとエラー正規化（`error_class`, `next_actions`）を接続する。
   - 「一手ずつ」プロトコルをハーネス側で強制する（設計書 3.5/3.6 節）: 応答の厳格パース、1 ターン 1 アクション検証（複数アクション・スキーマ不一致・空応答の検出）、修正要求の自動再プロンプト（最大 1〜2 回、超過で Escalation）、最大ターン数・連続同一アクション・予算上限によるループ停止。
   - Worker の生出力は Supervisor に直接渡さず、射影・要約した結果のみを次ターンへフィードバックする。
+  - `session_manage` ツール（`create` / `fork` / `branch` / `switch` / `summarize_back` / `archive`）を接続する（設計書 5.4 節）。LLM は `purpose`・`taskIds` 等の最小引数のみ指定し、初期コンテキスト（親要約・`task_link`・目的）はハーネスが組み立てる。同時セッション数・分岐深さの上限超過は Escalation、子セッション完了時の `summarize_back` 必須化、`archive` の `confirm` ポリシー、`actor`・`rationale` 付き監査記録を実装する。
+  - Compaction の頻発・無関係 Task の混在・調査トークン超過を検出し、`SUPERVISOR BRIEF` にセッション作成提案を載せる。
 - **触ってよいファイル**: `src/core/supervisor/**`, `src/core/tools/**`, `src/cli/**`, `tests/test_supervisor*.cpp`, `CMakeLists.txt`
-- **完了条件**: `kantoku-cli supervise` の自動テストで「Task 作成 → 並列投入 → スリープ待機 → 失敗検知＆起床 → リトライ → 完了」、承認ガード発動、および不正応答（複数アクション・パース不能）に対する再プロンプト→Escalation とループ停止条件が確認できる。
+- **完了条件**: `kantoku-cli supervise` の自動テストで「Task 作成 → 並列投入 → スリープ待機 → 失敗検知＆起床 → リトライ → 完了」、承認ガード発動、不正応答（複数アクション・パース不能）に対する再プロンプト→Escalation とループ停止条件、および LLM によるセッション作成→子セッション完了→`summarize_back` で親へ要約が戻る流れと上限超過時の Escalation が確認できる。
 
 ## 101-4 kantoku-cli tui（ゼロ依存 VT 差分レンダラ・対話操作）
 
