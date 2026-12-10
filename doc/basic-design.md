@@ -57,7 +57,7 @@ Worker（LLM CLI / ビルド / テスト） … 実作業（コード編集・�
 
 ### 1.4 最小機能（MVP）の範囲
 
-本書は将来像まで含むが、**最初に作るのは次の MVP だけ**とする。MVP の判定基準は「`kantoku-cli supervise --project "<ゴール>"` 1 本で、ゴール → Session 分割 → 各 Session で Task 投入 → 出力が次の Session に渡る → ゴール達成、が Windows 上で一通り回ること」。
+本書は将来像まで含むが、**最初に作るのは次の MVP だけ**とする。MVP の判定基準は「Workspace を開き、`kantoku-cli supervise --project "<ゴール>"` 1 本で、ゴール → Session 分割 → 各 Session で Task 投入 → 出力が次の Session に渡る → ゴール達成、が Windows 上で一通り回ること」。
 
 | 領域 | MVP に入れる | MVP では後回し |
 | :--- | :--- | :--- |
@@ -67,7 +67,7 @@ Worker（LLM CLI / ビルド / テスト） … 実作業（コード編集・�
 | ツール | `read` / `exec` / `task_manage` / `dispatch` / `session_manage`（`plan` / `create` / `publish_output` / `switch`） | `resolve`、`skill_load`、`memory_query`、`fork` / `branch` |
 | 承認ポリシー | 破壊的操作（kill / cancel / ワークスペース外書き込み / `archive`）のみ `confirm` 固定 | ツール単位の設定変更 |
 | Session | ツリー型 JSONL（直線履歴のみ使用）、閾値で LLM 要約による `compaction`、`session_output` / `session_input` | 分岐・Fork・`branch_summary`、`context_edit` 自動ルール |
-| Project / Session グラフ | Project（ゴール・`sessionPlan`・`edges`）、`plan` と動的 `create`、版付き `publish_output`、`edges` の `when` は `first_publish` / `manual` のみ、状態は `active` / `idle` / `dormant` | ポート（§6.0.3：MVP ではポートなし＝`select` 指定のみ）、`decision:` / `artifact:` 条件、版の差分通知（MVP は新しい版を丸ごと再注入）、Graph 表示 |
+| Workspace / Project / Session グラフ | Workspace 起点（Project なしで開始可）、Project 区画の作成・移動（`move`）・接続（`connect` / `disconnect`）を CLI コマンドで、Project（任意ゴール）と `graph.json`（`edges`）、`plan` と動的 `create`、版付き `publish_output`、`edges` の `when` は `first_publish` / `manual` のみ、状態は `active` / `idle` / `dormant` | ポート（§6.0.3：MVP ではポートなし＝`select` 指定のみ）、`decision:` / `artifact:` 条件、版の差分通知（MVP は新しい版を丸ごと再注入）、Graph 表示 |
 | Task | Task / Card の CRUD、`dependsOn`、状態（`queued` / `running` / `done` / `failed`）、成功検証は `exitCode` と `outputRegex` | `filesNewer` / `outputSchema`、Takeover、Markdown インポート、`paused` 等の制御状態 |
 | 実行 | Local Pipe Runner（Job Object・タイムアウト・UTF-8・ログ全文保存・末尾優先トリミング） | `stream-json` 正規化（Worker の出力は生テキストとして扱う）、Hancho 連携、MCP |
 | 圧縮・記憶 | 出力射影（末尾 N 行＋上限バイト＋全文パス）、閾値超過時の LLM 要約 1 戦略 | `ICompactor` 差し替え、圧縮ルーター、RAG、評価器 |
@@ -341,6 +341,7 @@ Anthropic / OpenAI 等の Prompt Caching を最大限に効かせるため、リ
 | `model_change` | モデル・推論強度の切替記録 | 以降のデフォルトモデルを更新 |
 | `compaction` | 履歴圧縮境界と要約 | これ以前を `summary` に置換し `firstKeptEntryId` から保持 |
 | `branch_summary` | 別ブランチからの要約合流 | 知識ブロックとして注入 |
+| `project_move` | Session の所属 Project の変更記録（移動元・移動先・操作者） | モデル入力には含めず、UI・監査に使用 |
 | `session_input` | 上流 Session の Output（選択部分）の受け取り（§6.0.1） | 知識ブロックとして注入 |
 | `session_output` | この Session の Output（版付き、`publish_output` ごとに追記） | モデル入力には含めず、下流への受け渡しに使用 |
 | `context_edit` | 過去エントリの非破壊除外/置換 | 対象エントリのモデル送信内容のみ上書き |
@@ -360,7 +361,8 @@ Anthropic / OpenAI 等の Prompt Caching を最大限に効かせるため、リ
 
 セッションの作成・分岐・Fork をユーザー操作だけでなく、Supervisor LLM 自身にも行わせる。
 
-- **アクション**: `plan`（Project ゴールからの Session 分割、§6.0）/ `create`（動的追加、`inputs` 指定可）/ `publish_output`（版付き出力、§6.0.1）/ `fork` / `branch` / `switch` / `archive`。
+- **アクション**: `plan`（ゴール付き Project からの Session 分割、§6.0）/ `create`（動的追加、`projectId` 省略で Workspace 直下）/ `move`（Project 間・Workspace 直下への移動）/ `connect` / `disconnect`（接続の張り替え、§6.0.1）/ `publish_output`（版付き出力、§6.0.1）/ `fork` / `branch` / `switch` / `archive`。
+  - Project 区画の操作（`project_create` / `project_update` / `project_merge` / `project_archive`）も同じツールに含める。
   - タイトル・タグ・紐付け Task の決定も LLM に任せられる（例: ユーザーの最初の一言から `create` を判断）。
 - **一手ずつとの整合**: セッション操作も 1 ターン 1 アクションの一手として扱う（例:「新セッションを作成し T-15 を紐付ける」で一手）。
 - **初期化はハーネスが行う**: LLM が指定するのは `purpose`（1 行）と `taskIds` などの最小引数のみ。新しいセッションの初期コンテキスト（親セッションの要約、`task_link`、目的）はコード側で組み立てる。
@@ -385,18 +387,22 @@ Anthropic / OpenAI 等の Prompt Caching を最大限に効かせるため、リ
 
 ### 6.0 作業単位の階層と Session Planning
 
-Kantoku の Task は Hancho の task（ジョブ投入単位）より粒度が大きく、同じ「タスク」と呼ぶと混乱する。そのため、ユーザーが与える最上位の仕事の単位を **Project** と呼び、次の 4 段で扱う。
+Kantoku の Task は Hancho の task（ジョブ投入単位）より粒度が大きく、同じ「タスク」と呼ぶと混乱する。そのため、Kantoku は **Workspace を起点**とし、その中に任意で **Project（区画）** を切って Session をまとめる。
 
 | 単位 | 粒度 | 誰が作るか | 例 |
 | :--- | :--- | :--- | :--- |
 | **Workspace** | 作業ディレクトリ（`<workspace>/.kantoku/`） | ユーザー | `D:\wsgit\Proj` |
-| **Project** | ゴールを持つ仕事のまとまり（`P-3`） | ユーザーがゴールを与える | 「認証まわりを刷新し CLI テストを整備する」 |
-| **Session** | 1 つの文脈で監督する作業の流れ | Supervisor LLM（Session Planning） | 「Auth リファクタ監督」「CLI テスト整備」 |
+| **Project** | Workspace 内の任意の区画（`P-3`）。ゴールは任意 | ユーザーまたは Supervisor LLM | 「認証まわりを刷新し CLI テストを整備する」 |
+| **Session** | 1 つの文脈で監督する作業の流れ。Project に属しても、Workspace 直下に置いてもよい | ユーザーまたは Supervisor LLM（Session Planning） | 「Auth リファクタ監督」「CLI テスト整備」 |
 | **Task / Card** | 検証条件付きの作業単位。Hancho task / job に対応 | 各 Session の Supervisor | `T-12.1`「verifier 分離」 |
 
-- **Session Planning**: Project のゴールを与えられた Supervisor は、**最初の一手として Project をセッションに分割する**（`session_manage` の `plan`）。分割基準は「文脈を共有すべき作業かどうか」（Context Partitioning）とし、各 Session には `purpose` と担当範囲を 1 行で付ける。
+- **Workspace 起点**: `kantoku-cli`（GUI / TUI も同じ）は Workspace を開いた状態で始まる。Project を作らなくても、Workspace 直下で Session をすぐ始められる。
+- **Project は区画**: Project は Session をまとめる入れ物で、ゴールは任意。ゴールを持つ Project だけが Session Planning と完了判定（§6.0.2）の対象になる。Project の作成・名前変更・統合・アーカイブはいつでもできる。
+- **自由な移動**: Session は Project 間、および Workspace 直下との間を自由に移動できる（`session_manage move`）。移動しても Session の履歴・出力・接続（`edges`）はそのまま保たれ、Session 履歴には `project_move` エントリが残る。
+- **自由な接続**: Session 間の接続（§6.0.1）は Workspace 単位で持つため、Project の境界をまたいでつなげる。ユーザーも Supervisor も `connect` / `disconnect` で後から張り替えられる。
+- **Session Planning**: ゴール付きの Project を与えられた Supervisor は、**最初の一手として Project をセッションに分割する**（`session_manage` の `plan`）。分割基準は「文脈を共有すべき作業かどうか」（Context Partitioning）とし、各 Session には `purpose` と担当範囲を 1 行で付ける。
 - 分割後、各 Session の中で Task / Card への分解と Hancho への投入を行う（§6.1 以降）。
-- **動的な Session 追加**: 最初に全部を分割しきる必要はない。最初の Plan は粗くてよく、作業が進んで新しい作業の流れが必要になった時点で `session_manage create`（`projectId` と `ports` 付き）で Session を追加する。初期 Plan と動的追加は同じ `sessionPlan` に記録される。
+- **動的な Session 追加**: 最初に全部を分割しきる必要はない。最初の Plan は粗くてよく、作業が進んで新しい作業の流れが必要になった時点で `session_manage create`（`projectId`（省略で Workspace 直下）と `ports` 付き）で Session を追加する。初期 Plan と動的追加は同じ `sessionPlan` に記録される。
 - **ハーネスによる強制**: Session Plan は構造化出力（`sessions[]: {purpose, scope, ports?}` と `edges[]`）として厳格にパースし、空の `purpose`・重複した `scope`・循環する `edges` は再プロンプトする。Plan 自体はユーザーが GUI/TUI で確認・修正でき、`plan` を `confirm` ポリシーにする設定も選べる。
 - **再計画**: 各 Session の `publish_output` や `idle` 移行を受けて、Project の Supervisor は Session Plan を見直せる（追加・統合・休眠）。
 
@@ -407,7 +413,7 @@ Session は孤立させず、ある Session の出力を別の Session の入力
 - **Session Output**: Session は区切りごとに `publish_output` で構造化出力の**新しい版**（v1, v2, …）を出す。終了時に一度だけ出すものではない。`summarize_back` は「最後の publish」の別名として残す。
   - `summary`（結論）、`decisions[]`（決定事項と理由）、`artifacts[]`（生成ファイル・ログのパス）、`openIssues[]`（未解決課題）
   - 生出力は外部ストアに残し、出力には参照パスだけを入れる（§4.6）。
-- **接続の宣言**: 接続は Project の `edges[]`（`from`: 上流 Session の出力ポート、`to`: 下流 Session の入力ポート、`when`: 受け取り条件）で宣言する（ポートは §6.0.3）。上流の**完了**は待たず、上流が条件を満たす出力を出した時点で下流に渡す。
+- **接続の宣言**: 接続は Workspace の `edges[]`（`<data-dir>/graph.json`、Project をまたいでよい）（`from`: 上流 Session の出力ポート、`to`: 下流 Session の入力ポート、`when`: 受け取り条件）で宣言する（ポートは §6.0.3）。上流の**完了**は待たず、上流が条件を満たす出力を出した時点で下流に渡す。
   - ポートを定義していない Session では、`from` に `select`（`summary` / `decisions` / `artifacts` / `openIssues`）を書いて出力の一部を直接渡せる。
   - `when` の例: `first_publish`（最初の出力）、`decision:<key>`（特定の決定事項が入った）、`artifact:<glob>`（特定ファイルが出た）、`manual`（Supervisor が明示的に渡す）
 - **ハーネスによる受け渡し**: 上流の出力が `when` を満たすと、ハーネスが選択された部分だけを下流 Session に `session_input` エントリとして注入し、下流を起床させる。下流の LLM は上流の会話履歴を一切読まない。
@@ -445,33 +451,35 @@ Session をノードとして扱い、**入力ポートと出力ポート**を�
 - **出力ポートの埋め方**: `publish_output` のたびに LLM が出力をポート名ごとに振り分けて書く。ハーネスは `kind` と必須ポートの有無、`schema` だけを検証し、合わなければ再プロンプトする。
 - **入力ポートの扱い**: `required` の入力ポートがそろうまで、その Session は開始しない（待機）。任意ポートは届いた時点で `session_input` として注入する。新しい版の差分通知は §6.0.1 と同じ。
 - **ポートは省略可能**: ポートのない Session は従来どおり出力全体を 1 つの `summary` として扱う。ポートは `plan` / `create` 時に LLM が提案しても、ユーザーが後から GUI/TUI で足してもよい。
-- **ノードモデルの共通化**: §9.4.2 の差し替え可能コンポーネント（圧縮・ルーター・評価）と同じ「ノード＋エッジ」のデータモデルに載せる。ノードエディタ UI は作らず、Project の Session グラフを**見るだけの表示**（GUI: Tasks タブ横の Graph 表示 / TUI: `/graph`）に留める。
+- **ノードモデルの共通化**: §9.4.2 の差し替え可能コンポーネント（圧縮・ルーター・評価）と同じ「ノード＋エッジ」のデータモデルに載せる。ノードエディタ UI は作らず、Workspace の Session グラフ（Project ごとに囲んで表示）を**見るだけの表示**（GUI: Tasks タブ横の Graph 表示 / TUI: `/graph`）に留める。移動と接続は Sessions タブのドラッグ＆ドロップ（GUI）とコマンド（TUI / CLI）で行う。
 
-Project は `<data-dir>/projects/<project-id>.json` に保存する。
+Session のノード情報（ポート）と接続は Workspace 単位の `<data-dir>/graph.json` に、Project の区画情報は `<data-dir>/projects/<project-id>.json` に保存する。Session が「どの Project に属するか」は Session 側の `projectId`（`null` で Workspace 直下）を正とし、移動はこの値の書き換えだけで済む。
 
 ```json
+// graph.json（Workspace 単位）
 {
-  "id": "P-3",
-  "goal": "認証まわりを刷新し CLI テストを整備する",
-  "status": "running",
-  "sessionPlan": [
-    { "sessionId": "sess_01J...", "purpose": "Auth リファクタ監督", "scope": ["src/auth/**"], "addedBy": "plan",
+  "nodes": [
+    { "sessionId": "sess_01J...", "projectId": "P-3", "purpose": "Auth リファクタ監督", "scope": ["src/auth/**"], "addedBy": "plan",
       "ports": { "in": [],
                  "out": [{ "name": "auth_api", "kind": "summary" },
                          { "name": "verifier_src", "kind": "artifact", "glob": "src/auth/verifier.*" }] } },
-    { "sessionId": "sess_01K...", "purpose": "CLI テスト整備", "scope": ["tests/cli/**"], "addedBy": "plan",
+    { "sessionId": "sess_01K...", "projectId": "P-3", "purpose": "CLI テスト整備", "scope": ["tests/cli/**"], "addedBy": "plan",
       "ports": { "in":  [{ "name": "auth_api", "kind": "summary", "required": true }],
-                 "out": [{ "name": "test_report", "kind": "artifact", "glob": "build/test-report.*" },
-                         { "name": "findings", "kind": "decisions" }] } },
-    { "sessionId": "sess_01M...", "purpose": "LNK2019 原因調査", "scope": ["build/**"], "addedBy": "dynamic" }
+                 "out": [{ "name": "test_report", "kind": "artifact", "glob": "build/test-report.*" }] } },
+    { "sessionId": "sess_01M...", "projectId": null, "purpose": "LNK2019 原因調査", "scope": ["build/**"], "addedBy": "user" }
   ],
   "edges": [
     { "from": "sess_01J.out.auth_api", "to": "sess_01K.in.auth_api", "when": "artifact:src/auth/verifier.*" },
     { "from": { "session": "sess_01J...", "select": ["openIssues"] }, "to": "sess_01M", "when": "first_publish" }
-  ],
-  "tasks": ["T-12", "T-15"]
+  ]
 }
 ```
+
+```json
+// projects/P-3.json（区画）
+{ "id": "P-3", "title": "Auth 刷新", "goal": "認証まわりを刷新し CLI テストを整備する", "status": "running", "tasks": ["T-12", "T-15"] }
+```
+
 
 ### 6.1 Session と Task の分離モデル
 
@@ -591,7 +599,7 @@ Task は `<data-dir>/tasks/<task-id>.json`（および状態遷移ログ `events
 
 | ペイン | タブ構成 | 主な役割 |
 | :--- | :--- | :--- |
-| **左ペイン（管理）** | `Sessions` / `Tasks` | セッション一覧（名前横の状態インジケーター §6.0.2）・ツリー分岐管理と、タスク／カード DAG・チェックボックス・依存・状態の管理をタブで切替（未処理バッジ件数をタブに表示） |
+| **左ペイン（管理）** | `Sessions` / `Tasks` | セッション一覧（Project 区画ごとにグループ表示、Workspace 直下は「未分類」、名前横の状態インジケーター §6.0.2、ドラッグ＆ドロップで Project 間移動・Session 間接続）・ツリー分岐管理と、タスク／カード DAG・チェックボックス・依存・状態の管理をタブで切替（未処理バッジ件数をタブに表示） |
 | **中央ペイン（主作業）** | `Chat`（固定） | 会話タイムライン（自由な選択コピー・コードコピー対応）、折りたたまれたツール結果、Escalation / 承認カード、および複数行入力欄 |
 | **右ペイン（観測・介入）** | `Resources` / `PTY` | `Resources` で稼働中 Worker・Triage・ログ・関連ファイル・メモリ・トークン内訳を一覧。`PTY` で内蔵 ConPTY / POSIX PTY 端末へ即座に切替・介入 |
 
@@ -614,7 +622,7 @@ SSH 越し・リモート Linux/macOS・ターミナル作業中の主力フロ�
   - **上部ヘッダ（1〜2行）**: ワークスペース・Project・モデル・モード（Supervise）・Supervisor/Worker 合算トークン・キャッシュ率・コンテキスト残量バー・要対応／未読 Session 数。
   - **メイン領域**: 会話＆イベントタイムライン（折りたたみツール結果、Escalation / Triage ブロックを強調表示）。
   - **下部フッタ＋入力欄**: 稼働中 Task / Worker の 1 行サマリとプロンプト入力（Steering / Follow-up 対応）。
-  - **モーダル / オーバーレイ**: `/tree`（Session Tree 分岐選択）、`/tasks`（Task DAG 一覧・操作）、`/triage`（Triage / Escalation 処理）、`/prune`（過去ツール出力の `context_edit` 除外）。
+  - **モーダル / オーバーレイ**: `/tree`（Session Tree 分岐選択）、`/project`（区画の作成・切替）、`/move`（Session の移動）、`/connect`（Session 間接続）、`/tasks`（Task DAG 一覧・操作）、`/triage`（Triage / Escalation 処理）、`/prune`（過去ツール出力の `context_edit` 除外）。
 - **`pi` 流のキーボード操作**: `/compact`、`/branch`、`/resume`、`/model`、`/tasks` 等のスラッシュコマンドでマウスなしに全操作を完結できる。
 
 ---
@@ -659,8 +667,9 @@ Hancho の教訓（呼び出しごとに `data-dir` がズレると状態が迷�
 ```text
 <workspace>/.kantoku/
 ├── config.json              # ワークスペース固有設定（モデル、Hancho連携、ポリシー）
+├── graph.json               # Session ノード（ポート）と接続 edges（Workspace 単位）
 ├── projects/
-│   └── <project-id>.json    # Project（ゴール・Session Plan・紐付く Session / Task）
+│   └── <project-id>.json    # Project 区画（タイトル・任意のゴール・紐付く Task）
 ├── sessions/
 │   └── <ts>_<session-id>.jsonl
 ├── tasks/

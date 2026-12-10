@@ -18,9 +18,9 @@
 | 5 | `101-1` | Task / Card CRUD、`dependsOn`（循環検出）、状態 `queued` / `running` / `done` / `failed`、`exitCode` / `outputRegex` 検証 | Takeover、Markdown インポート、Escalation / Triage、制御系の状態 |
 | 6 | `101-2` | Pipe Runner（Job Object・タイムアウト・`close_stdin`・UTF-8）、ログ全文保存、末尾優先トリミング＋上限バイト | `stream-json` 正規化、JSON フィールド射影 |
 | 7 | `101-3` | `supervise` ループ（Task 完了 / 失敗で起床、待機中 LLM 呼び出しゼロ）、`SUPERVISOR BRIEF`、一手ずつの強制、破壊的操作の `confirm`、LLM 同時リクエスト数／Worker 同時実行数の制御、`task_manage` / `dispatch` / `exec` / `session_manage` | Escalation、エラー正規化、ツール単位ポリシー設定、セッション作成提案 |
-| 8 | `101-6` | Project（ゴール・`sessionPlan`・`edges`）、`plan` / 動的 `create` / `publish_output` / `switch`、`when` = `first_publish` / `manual`、`active` / `idle` / `dormant`、状態インジケーター（`kantoku-cli sessions` で記号表示）、ゴール達成判定、`kantoku-cli supervise --project` | ポート、`decision:` / `artifact:` 条件、差分通知、再計画の自動化 |
+| 8 | `101-6` | Workspace 起点（Project なしで開始可）、Project 区画の作成・`move`・`connect` / `disconnect`（CLI コマンド）、`graph.json`、Project（任意ゴール）、`plan` / 動的 `create` / `publish_output` / `switch`、`when` = `first_publish` / `manual`、`active` / `idle` / `dormant`、状態インジケーター（`kantoku-cli sessions` で記号表示）、ゴール達成判定、`kantoku-cli supervise --project` | ポート、`decision:` / `artifact:` 条件、差分通知、再計画の自動化 |
 
-- **MVP の完了条件**: モック Provider の統合テストと実 API（OpenAI 互換：ローカル Ollama またはクラウド）の両方で、`kantoku-cli supervise --project "<ゴール>"` が「Session 分割 → 各 Session で Task 投入・待機・失敗時再投入 → `publish_output` が `edges` で下流 Session に渡り起床 → ゴール達成で全 Session が `dormant`」まで完走する。
+- **MVP の完了条件**: モック Provider の統合テストと実 API（OpenAI 互換：ローカル Ollama またはクラウド）の両方で、Workspace を開いて `kantoku-cli supervise --project "<ゴール>"` が「Session 分割 → 各 Session で Task 投入・待機・失敗時再投入 → `publish_output` が `edges` で下流 Session に渡り起床 → ゴール達成で全 Session が `dormant`」まで完走し、Session の Project 間移動と Project をまたぐ接続が CLI から行える。
 - MVP 後は 101-4（TUI）→ 102-x（GUI）→ 101-5 / 103-x → 104-x の順に、後回しにした機能を足す。
 
 ## 全体依存マップ
@@ -36,7 +36,7 @@
 | | `101-3` | Supervisor Engine（圧縮ダイジェスト・`supervise` ループ・承認ポリシー・`session_manage`） | `100-4, 101-1, 101-2` |
 | | `101-4` | `kantoku-cli tui`（ゼロ依存 VT 差分レンダラ・対話操作） | `101-3` |
 | | `101-5` | RAG Recall（Worker 生出力の外部ストア索引・断片検索） | `101-2` |
-| | `101-6` | Project Store & Session Planning（ゴール → Session 分割・動的追加・出力接続・入出力ポート） | `100-2, 101-1, 101-3` |
+| | `101-6` | Project Store & Session Planning（ゴール → Session 分割・動的追加・出力接続・入出力ポート・Workspace 起点の移動と接続） | `100-2, 101-1, 101-3` |
 | **Phase 2** | `102-1` | JSONL RPC プロトコル & 共通コマンドディスパッチャ | `101-3` |
 | | `102-2` | Win32 + WebView2 ホストシェル & 埋め込みアセット・ネイティブブリッジ | `102-1` |
 | | `102-3` | 3ペイン・タブ切替 WebView UI（Sessions/Tasks・Chat・Resources/PTY） | `102-2` |
@@ -159,7 +159,7 @@ Depends on: 101-3
 - **作業**:
   - 外部ライブラリなしの VT100/ANSI 差分レンダラ（Win32 Console VT Mode 対応、Alternate Screen、リサイズ追従）を実装する。
   - 上部ヘッダ（モデル・モード・Supervisor/Worker 合算トークン＆キャッシュ率・コンテキスト残量バー・要対応／未読 Session 数）、Session 一覧の状態インジケーター（記号）、中央タイムライン（折りたたみツール結果・Escalation 強調）、下部 Task サマリ＆入力行を実装する。
-  - スラッシュコマンドとオーバーレイ（`/tree`, `/tasks`, `/graph`, `/triage`, `/prune`, `/compact`, `/branch`, `/resume`, `/model`）および Steering / Follow-up 入力を実装する。
+  - スラッシュコマンドとオーバーレイ（`/tree`, `/project`, `/move`, `/connect`, `/tasks`, `/graph`, `/triage`, `/prune`, `/compact`, `/branch`, `/resume`, `/model`）および Steering / Follow-up 入力を実装する。
 - **触ってよいファイル**: `src/tui/**`, `src/cli/**`, `tests/test_tui*.cpp`, `CMakeLists.txt`
 - **完了条件**: 仮想画面バッファテストで差分描画・リサイズ・オーバーレイ切替が pass し、Windows Terminal 上で `kantoku-cli tui` が対話動作する。
 
@@ -179,19 +179,21 @@ Depends on: 101-2
 
 Depends on: 100-2, 101-1, 101-3
 
-- **目的**: ユーザーが Project のゴールを与えると、Supervisor が最初の一手として Project をセッションに分割し、各 Session で Task 分解・投入へ進めるようにする（設計書 6.0 節）。
+- **目的**: Workspace を起点に、Project を任意の区画として切り、Session を自由に移動・接続できるようにする。ゴール付き Project では、Supervisor が最初の一手として Session に分割し、各 Session で Task 分解・投入へ進める（設計書 6.0 節）。
 - **作業**:
-  - `<data-dir>/projects/<project-id>.json`（`goal`, `status`, `sessionPlan[]`, `tasks[]`）の永続化と CRUD、Session ヘッダ・Task への `projectId` 付与を実装する。
-  - `session_manage` に `plan` アクションを追加し、構造化出力 `sessions[]: {purpose, scope, dependsOn}` を厳格パース・検証（上限数・空 `purpose`・循環依存）して Session を一括作成する。
+  - Workspace 起点の起動（Project なしで Session を開始できる）と、`<data-dir>/projects/<project-id>.json`（`title`, 任意の `goal`, `status`, `tasks[]`）の CRUD・統合・アーカイブを実装する。
+  - `<data-dir>/graph.json`（Session ノード・ポート・`edges`）を Workspace 単位で実装し、Session の `projectId`（`null` = Workspace 直下）を正とする。
+  - `session_manage` の `move`（Project 間・Workspace 直下への移動、履歴・出力・接続を保持、`project_move` エントリ記録）と `connect` / `disconnect`（Project をまたぐ接続、循環検出）、`project_*` アクションを実装し、`kantoku-cli project` / `session move` / `session connect` コマンドを接続する。
+  - `session_manage` に `plan` アクションを追加し、ゴール付き Project について構造化出力 `sessions[]: {purpose, scope, ports?}` と `edges[]` を厳格パース・検証（空 `purpose`・重複 `scope`・循環）して Session を一括作成する。
   - Plan のユーザー確認・修正（`plan` の `allow` / `confirm` ポリシー切替）と、`publish_output` 受信・`idle` 移行時の再計画（追加・統合・休眠）を実装する。
   - 実行中の動的 Session 追加（`create` に `projectId`・`ports` を指定、`sessionPlan` に `addedBy: dynamic` で記録）を実装する。
-  - Session 間の出力接続（設計書 6.0.1 節）: 構造化 Session Output（`summary` / `decisions` / `artifacts` / `openIssues`）、版付き `publish_output`、Project の `edges[]`（`from` / `to` / `when`: `first_publish` / `decision:` / `artifact:` / `manual`）に従った `session_input` 注入と下流の起床、新しい版の差分通知、Session DAG の循環検出を実装する。
+  - Session 間の出力接続（設計書 6.0.1 節）: 構造化 Session Output（`summary` / `decisions` / `artifacts` / `openIssues`）、版付き `publish_output`、Workspace の `edges[]`（`from` / `to` / `when`: `first_publish` / `decision:` / `artifact:` / `manual`）に従った `session_input` 注入と下流の起床、新しい版の差分通知、Session DAG の循環検出を実装する。
   - Session ノードの入出力ポート（設計書 6.0.3 節）: 任意の `ports.in[]` / `ports.out[]`（`kind`: `text` / `summary` / `decisions` / `artifact` / `json`、`required` / `glob` / `schema`）、`publish_output` 時のポート振り分け検証と再プロンプト、`required` 入力がそろうまでの待機、ポートなし Session の従来動作（`select` 指定）を実装する。
   - Session 状態インジケーター（設計書 6.0.2 節）: 実行中／要対応／未読／待機／休眠の判定、`lastSeenOutputVersion` による未読管理、`kantoku-cli sessions` の一覧表示（記号 `●` `!` `*` `○`）を実装する。
   - 終わらない Session のライフサイクル（設計書 6.0.2 節）: `active` / `idle` / `dormant` の状態遷移と再開、`idle` 移行時の publish 促し（または自動要約）、ゴール達成条件による Project 完了判定と残り Session の一括 `dormant` 化を実装する。
   - `kantoku-cli supervise --project "<goal>"` を接続する。
 - **触ってよいファイル**: `src/core/project/**`, `src/core/supervisor/**`, `src/core/session/**`, `src/cli/**`, `tests/test_project*.cpp`, `CMakeLists.txt`
-- **完了条件**: モック Provider で「ゴール投入 → Session Plan 生成・検証 → Session 一括作成 → 上流 Output が下流に `session_input` として渡り起床 → 上流の新しい版が差分通知される → 実行中の動的 Session 追加 → `idle` 移行で publish 促し → 再計画 → ゴール達成で Project 完了・残り Session が `dormant`」が通り、ポートの型不一致・必須ポート欠落が再プロンプトされ、不正な Plan・循環する `edges` が拒否される。
+- **完了条件**: Project なしで Session を開始でき、Session の Project 間移動後も履歴・出力・接続が保たれ、Project をまたぐ接続で出力が渡ること。さらにモック Provider で「ゴール投入 → Session Plan 生成・検証 → Session 一括作成 → 上流 Output が下流に `session_input` として渡り起床 → 上流の新しい版が差分通知される → 実行中の動的 Session 追加 → `idle` 移行で publish 促し → 再計画 → ゴール達成で Project 完了・残り Session が `dormant`」が通り、ポートの型不一致・必須ポート欠落が再プロンプトされ、不正な Plan・循環する `edges` が拒否される。
 
 ---
 
@@ -245,6 +247,7 @@ Depends on: 102-3
   - Project の Session グラフを見るだけの Graph 表示（ノード＝Session、エッジ＝ポート接続、状態と最新出力の版を表示）を追加する。
   - `Tasks` タブにチェックボックス・フィルタ・一括アクション（投入・Pause/Resume・Retry・Cancel・Takeover）および新規タスク作成／Markdown インポート UI を実装する。
   - `Sessions` タブの Session 名横に状態インジケーター（緑＝実行中／橙＝要対応／青＝未読／灰＝待機）を表示し、開くと未読を消す。
+  - `Sessions` タブを Project 区画ごとにグループ表示（Workspace 直下は「未分類」）し、ドラッグ＆ドロップで Session の Project 間移動と Session 間接続、Project の作成・名前変更・統合を行えるようにする。
   - `Sessions` タブと各メッセージに `[Branch here]`・Fork・ラベル付け・`[Prune from context]`（`context_edit`）操作を実装する。
   - Escalation 回答フォーム（`expect` 選択＋`rationale` 入力）と破壊的操作の承認モーダルを実装する。
   - ダーク／ライトテーマ CSS とキーボードショートカット（ペイン切替・送信・検索）を整える。
