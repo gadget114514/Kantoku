@@ -64,12 +64,13 @@ Worker（LLM CLI / ビルド / テスト） … 実作業（コード編集・�
 | インターフェース | `kantoku-cli` の CLI（`-p` / `supervise` / 素の行入力 REPL）、`kantoku-cli sessions` の一覧（状態インジケーターを記号で表示） | GUI（§7.1〜7.3）、TUI（§7.4）、JSONL RPC |
 | LLM Provider | OpenAI 互換 API 1 本（ローカル Ollama とクラウドの両方をこれで扱う）、Streaming、Usage 記録 | Anthropic Messages API、モデル一覧検証 |
 | Supervisor ループ | 一手ずつプロトコルの強制（パース・再プロンプト最大 2 回・最大ターン数）、イベント起床（Task 完了 / 失敗）、`SUPERVISOR BRIEF` | Steering / Follow-up キュー、Escalation / Triage カード（失敗はそのまま BRIEF に載せる） |
-| ツール | `read` / `exec` / `task_manage` / `dispatch` / `session_manage`（`plan` / `create` / `publish_output` / `switch`） | `resolve`、`skill_load`、`memory_query`、`fork` / `branch` |
+| ツール | `read` / `exec` / `task_manage` / `dispatch` / `session_manage`（`plan` / `create` / `publish_output` / `switch`） 、`mcp_enable` と有効化した MCP ツール | `resolve`、`skill_load`、`memory_query`、`fork` / `branch` |
 | 承認ポリシー | 破壊的操作（kill / cancel / ワークスペース外書き込み / `archive`）のみ `confirm` 固定 | ツール単位の設定変更 |
 | Session | ツリー型 JSONL（直線履歴のみ使用）、閾値で LLM 要約による `compaction`、`session_output` / `session_input` | 分岐・Fork・`branch_summary`、`context_edit` 自動ルール |
-| Workspace / Project / Session グラフ | Workspace 起点（Project なしで開始可）、Project 区画の作成・移動（`move`）・接続（`connect` / `disconnect`）を CLI コマンドで、Project（任意ゴール）と `graph.json`（`edges`）、`plan` と動的 `create`、版付き `publish_output`、`edges` の `when` は `first_publish` / `manual` のみ、状態は `active` / `idle` / `dormant` | ポート（§6.0.3：MVP ではポートなし＝`select` 指定のみ）、`decision:` / `artifact:` 条件、版の差分通知（MVP は新しい版を丸ごと再注入）、Graph 表示 |
+| Workspace / Project / Session グラフ | Workspace 起点（Project なしで開始可）、Workspace・Project・Session のピン止め（CLI の一覧で先頭表示）、子 Session の作成と親の付け替え（`move --parent`、子孫ごと）・子 → 親の出力の自動受け渡し・親 → 子の `send`、Project 区画の作成・移動（`move`）・接続（`connect` / `disconnect`）を CLI コマンドで、Project（任意ゴール）と `graph.json`（`edges`）、`plan` と動的 `create`、版付き `publish_output`、`edges` の `when` は `first_publish` / `manual` のみ、状態は `active` / `idle` / `dormant` | カスタムポート・型変換・`artifact` 自動書き込み（§6.0.3：MVP は組み込みポートのみ）、`decision:` / `artifact:` 条件、版の差分通知（MVP は新しい版を丸ごと再注入）、Graph 表示 |
 | Task | Task / Card の CRUD、`dependsOn`、状態（`queued` / `running` / `done` / `failed`）、成功検証は `exitCode` と `outputRegex` | `filesNewer` / `outputSchema`、Takeover、Markdown インポート、`paused` 等の制御状態 |
-| 実行 | Local Pipe Runner（Job Object・タイムアウト・UTF-8・ログ全文保存・末尾優先トリミング） | `stream-json` 正規化（Worker の出力は生テキストとして扱う）、Hancho 連携、MCP |
+| 実行 | Local Pipe Runner（Job Object・タイムアウト・UTF-8・ログ全文保存・末尾優先トリミング） | `stream-json` 正規化（Worker の出力は生テキストとして扱う）、Hancho 連携 |
+| MCP | MCP クライアント（stdio、`mcp.json` で設定、`tools/list` / `tools/call`、ツール単位タイムアウト、承認ポリシー適用、出力射影、オンデマンド展開） | Named Pipe 常駐、`progressToken` / キャンセル、ツール一覧キャッシュ、MCP サーバーとしての公開（§9.3） |
 | 圧縮・記憶 | 出力射影（末尾 N 行＋上限バイト＋全文パス）、閾値超過時の LLM 要約 1 戦略 | `ICompactor` 差し替え、圧縮ルーター、RAG、評価器 |
 | その他 | Windows / MSVC のみ | PTY、Linux / macOS |
 
@@ -79,6 +80,44 @@ MVP の既定値（§11 の決定事項のうち MVP で必要なもの）:
 - `plan` は自動実行（`allow`）、1 ターン 1 アクションを常に強制
 - Session 数（作成・保持）は無制限。並行度は LLM 同時リクエスト数 2（Provider ごと）と Worker 同時実行ジョブ数 4 で制御する（§5.4）
 - 圧縮先はメインと同じエンドポイント（別モデル指定のみ可）
+- `roles`（Design / Supervisor / Compaction）は既定で全て同じモデル。役割別のモデル指定は設定で可能
+
+### 1.5 役割と用語（LLM の役割・Hancho）
+
+Kantoku では LLM を「モデルの種類」ではなく「**役割**」で呼び分ける。同じモデルが複数の役割を兼ねてもよく、役割ごとにモデルを割り当てる（`config.json` の `roles`）。
+
+| 用語 | 役割 | 主に使う場所 | 推奨モデル |
+| :--- | :--- | :--- | :--- |
+| **Design LLM** | 考える担当。Project ゴールから設計を起こし、Session Planning（§6.0）、ポート定義の提案（§6.0.3）、Task / Card の分解と仕様（`spec` / `success`）を作る | `session_manage plan`、Project 作成時、再計画時 | 高性能モデル（呼び出し回数は少ない） |
+| **Supervisor LLM** | 判断する担当。各 Session で「次の一手を一つだけ」決める（何を投げるか、失敗をどう解釈するか、計画を変えるか、ユーザーに何を聞くか、何を出力として公開するか）（§3.5） | 各 Session の `supervise` ループ | 中〜高性能、キャッシュが効くモデル（呼び出し回数が多い） |
+| **Worker LLM** | 手を動かす担当。コード編集・ビルド・テストなどの実作業を行う（`claude` / `opencode` / `codex` 等の CLI） | Hancho または Local Pipe Runner の配下 | 安価・高速なモデル |
+| **Compaction LLM** | 圧縮担当。履歴の要約（§4.4） | 圧縮エンドポイント | 安価なモデル／ローカル LLM |
+| **Evaluator LLM**（任意） | 評価担当。重要タスクの結果を評価する（§9.4.1） | `IEvaluator` | 必要時のみ |
+| **Hancho**（班長） | LLM ではなく**実行層**。決められた手順を判断なしで回す（キュー・依存順の実行・タイムアウト・成功検証・決められた回数の再試行・ログ）。Worker LLM を起動・監視する | Hancho 連携モード（§2.2） | — |
+
+**Supervisor LLM と Hancho の境界**
+
+どちらも「Worker を回す」ように見えるが、**判断が要るかどうか**で分ける。事前に書けるルールで決まることは Hancho、中身を読んで決めることは Supervisor LLM が担う。
+
+| 観点 | Supervisor LLM | Hancho |
+| :--- | :--- | :--- |
+| 正体 | LLM（判断する） | 決定的なプログラム（判断しない） |
+| 決めること | 次に何をやるか、どの Worker・モデルに任せるか、失敗の原因の解釈、計画の変更、Escalation するか | なし。渡された指示（コマンド・依存・`success` 条件・再試行回数・タイムアウト）どおりに実行する |
+| 失敗したとき | 原因を読んで、直し方・別の手・中止を決める | `maxAttempts` までは機械的に再試行。尽きたら止めて Triage カードを出し、判断を Supervisor に返す |
+| 待つこと | しない（待機中は LLM を呼ばず眠る） | する（キュー・ジョブ・BT の完了を待ち、イベントで Supervisor を起こす） |
+| 成功の判定 | `success` 条件を決める（Design LLM と共に） | `success` 条件で機械的に判定する |
+| 見る情報 | BRIEF と射影済みの要約だけ | Worker の生出力・ログ全文 |
+| トークン消費 | あり（起床ごとに 1 ターン） | なし |
+| Hancho がない場合 | 変わらない | Kantoku 内蔵の Local Pipe Runner ＋ Task Store が最小限の代わりをする（§2.2） |
+
+- **原則**: Supervisor LLM は「待つ・数える・繰り返す」をしない。Hancho は「読んで解釈する・方針を変える」をしない。
+- **グレーゾーンの扱い**: Hancho の BT の条件分岐や Triage の推奨アクションは、**事前に書かれたルール**なので Hancho 側。推奨に従うかどうかの決定と、ルールにない状況への対応は Supervisor 側。
+- **よくある誤り**: Supervisor が状態確認のためにツールを連打する（→ BRIEF とイベント起床で不要にする、§3.1/§3.2）／Hancho 側で LLM を呼んで失敗を判断させる（→ Triage として Supervisor に返す）。
+
+- **関係**: ユーザー →（ゴール）→ Design LLM が分割・設計 → 各 Session の Supervisor LLM が一手ずつ判断 →（`dispatch`：何をどの条件でやるかを指示）→ Hancho（または Local Pipe Runner）が手順どおりに実行・待機・再試行 → Worker LLM が実作業 →（完了・失敗・Triage のイベント）→ Supervisor LLM が起床して次を判断。
+- **Design と Supervisor を分ける理由**: 設計は回数が少なく質が重要、監督は回数が多くコストとキャッシュが重要なため、モデルを分けると安く・確実になる。MVP では両方に同じモデルを割り当ててもよい（`roles` の既定は全役割で同じモデル）。
+- **切り替えはハーネスが行う**: `plan` や再計画、ポート提案、Task 分解など設計系の一手を実行するときだけ、ハーネスがその 1 ターンを Design LLM で呼ぶ（Supervisor の履歴にはその結果だけを残す）。どの役割で呼んだかは `usage` エントリに記録し、役割別のトークン・コストを表示する。
+- **用語の注意**: 「Task」は Kantoku の Task / Card（§6）、Hancho 側は「Hancho task / job」と呼び分ける。「Worker」は Worker LLM（またはそれを動かすプロセス）を指し、Kantoku の Session は Worker とは呼ばない。
 
 ---
 
@@ -264,6 +303,7 @@ Anthropic / OpenAI 等の Prompt Caching を最大限に効かせるため、リ
 | 実行委譲 | `dispatch`（ジョブ/Worker/Hancho 投入・待機） | 並列投入＋単一 wait を標準サポート |
 | 判断応答 | `resolve`（Escalation 回答 / Triage 決定） | `rationale` 必須 |
 | 知識参照 | `skill_load` / `memory_query` | 必要時のみ詳細ドキュメントをロード |
+| MCP | `mcp_enable`（サーバー単位でツール定義を展開） | 既定はサーバー名と 1 行説明のみ（§9.3） |
 | セッション操作 | `session_manage`（作成/Fork/分岐/切替/要約持ち帰り/アーカイブ） | 初期コンテキストはハーネスが組み立てる（§5.4） |
 
 - MCP サーバーのツールも全件を無条件に LLM へ渡さず、**プロファイルまたはオンデマンド展開**（ツール一覧の要約のみ見せ、必要なサーバーだけ有効化）を可能にする。
@@ -342,6 +382,7 @@ Anthropic / OpenAI 等の Prompt Caching を最大限に効かせるため、リ
 | `compaction` | 履歴圧縮境界と要約 | これ以前を `summary` に置換し `firstKeptEntryId` から保持 |
 | `branch_summary` | 別ブランチからの要約合流 | 知識ブロックとして注入 |
 | `project_move` | Session の所属 Project の変更記録（移動元・移動先・操作者） | モデル入力には含めず、UI・監査に使用 |
+| `parent_change` | 親 Session の付け替え記録（旧親・新親・操作者） | モデル入力には含めず、UI・監査に使用 |
 | `session_input` | 上流 Session の Output（選択部分）の受け取り（§6.0.1） | 知識ブロックとして注入 |
 | `session_output` | この Session の Output（版付き、`publish_output` ごとに追記） | モデル入力には含めず、下流への受け渡しに使用 |
 | `context_edit` | 過去エントリの非破壊除外/置換 | 対象エントリのモデル送信内容のみ上書き |
@@ -361,19 +402,19 @@ Anthropic / OpenAI 等の Prompt Caching を最大限に効かせるため、リ
 
 セッションの作成・分岐・Fork をユーザー操作だけでなく、Supervisor LLM 自身にも行わせる。
 
-- **アクション**: `plan`（ゴール付き Project からの Session 分割、§6.0）/ `create`（動的追加、`projectId` 省略で Workspace 直下）/ `move`（Project 間・Workspace 直下への移動）/ `connect` / `disconnect`（接続の張り替え、§6.0.1）/ `publish_output`（版付き出力、§6.0.1）/ `fork` / `branch` / `switch` / `archive`。
+- **アクション**: `plan`（ゴール付き Project からの Session 分割、§6.0）/ `create`（動的追加、`projectId` 省略で Workspace 直下、`parentSessionId` 指定で子 Session）/ `move`（親の付け替え・Project 間・Workspace 直下への移動、子孫ごと、§6.0.4）/ `send`（親から子への指示）/ `connect` / `disconnect`（接続の張り替え、§6.0.1）/ `publish_output`（版付き出力、§6.0.1）/ `fork` / `branch` / `switch` / `archive`。
   - Project 区画の操作（`project_create` / `project_update` / `project_merge` / `project_archive`）も同じツールに含める。
   - タイトル・タグ・紐付け Task の決定も LLM に任せられる（例: ユーザーの最初の一言から `create` を判断）。
 - **一手ずつとの整合**: セッション操作も 1 ターン 1 アクションの一手として扱う（例:「新セッションを作成し T-15 を紐付ける」で一手）。
 - **初期化はハーネスが行う**: LLM が指定するのは `purpose`（1 行）と `taskIds` などの最小引数のみ。新しいセッションの初期コンテキスト（親セッションの要約、`task_link`、目的）はコード側で組み立てる。
   - LLM に任せるのは判断だけで、組み立てはコードが担う。
 - **ハーネスによる強制**:
-  - **Session 数は制限しない**: 作成数・保持数とも無制限（`idle` / `dormant` の Session は何個あってもよい）。分岐深さのみ上限を設け、超過時は Escalation する。
+  - **Session 数は制限しない**: 作成数・保持数とも無制限（`idle` / `dormant` の Session は何個あってもよい）。分岐深さと、LLM が作る親子階層の深さ（既定 3、§6.0.4）のみ上限を設け、超過時は Escalation する。
 - **並行度は資源側で制御する**: Session 数ではなく、ハーネスが次の 2 つを制御する。
   - **LLM 同時リクエスト数（Provider ごと）**: 既定 2。超えた Session のターンは順番待ちになる（HTTP 同時実行数・レート制限対策）。
   - **Worker 同時実行ジョブ数**: 既定 4。超えた `dispatch` はキューに入る。
 - **増やしすぎへの対処**: 上限で止めず、`SUPERVISOR BRIEF` に「active Session N 個／順番待ち M 件」を載せて LLM の判断材料にする。
-  - 子セッションから親へは `publish_output` による出力（随時・版付き）のみを戻し、会話履歴は渡さない。Session は明示的に終わらない前提のため、`idle` 移行時にハーネスが publish を促す（§6.0.2）。
+  - 子 Session から親へは `publish_output` による出力（随時・版付き）のみを戻し、会話履歴は渡さない（親子関係の詳細は §6.0.4）。Session は明示的に終わらない前提のため、`idle` 移行時にハーネスが publish を促す（§6.0.2）。
   - `archive` / 削除は §3.3 のポリシーで既定 `confirm`。
 - **自動作成のトリガー提案**: 次の状況でハーネスが `SUPERVISOR BRIEF` にセッション作成の提案を載せ、実行するかどうかは LLM が判断する。
   - Compaction が短期間に繰り返されている
@@ -444,29 +485,151 @@ Session は「完了する作業」ではなく「出力を出し続ける文脈
 
 #### 6.0.3 Session ノードと入出力ポート
 
-Session をノードとして扱い、**入力ポートと出力ポート**を定義できるようにする。扱い方はまだ固めず、「ポートは任意・型はゆるく・エッジで接続」だけを決めておく。
+Session をノードとして扱い、**入力ポートと出力ポート**で他の Session とつなぐ。Session 間でやり取りする情報は、すべてポートを通る（親子の受け渡し、`edges`、ユーザーの手入力も同じ仕組みに載せる）。
 
-- **ポート定義**: `ports.in[]` / `ports.out[]` に `name`、`kind`、任意の補足（`required`、`glob`、`schema`）を書く。
-  - `kind`: `text` / `summary` / `decisions` / `artifact` / `json`（`json` のみ任意で JSON Schema を付けられる）。
-- **出力ポートの埋め方**: `publish_output` のたびに LLM が出力をポート名ごとに振り分けて書く。ハーネスは `kind` と必須ポートの有無、`schema` だけを検証し、合わなければ再プロンプトする。
-- **入力ポートの扱い**: `required` の入力ポートがそろうまで、その Session は開始しない（待機）。任意ポートは届いた時点で `session_input` として注入する。新しい版の差分通知は §6.0.1 と同じ。
-- **ポートは省略可能**: ポートのない Session は従来どおり出力全体を 1 つの `summary` として扱う。ポートは `plan` / `create` 時に LLM が提案しても、ユーザーが後から GUI/TUI で足してもよい。
-- **ノードモデルの共通化**: §9.4.2 の差し替え可能コンポーネント（圧縮・ルーター・評価）と同じ「ノード＋エッジ」のデータモデルに載せる。ノードエディタ UI は作らず、Workspace の Session グラフ（Project ごとに囲んで表示）を**見るだけの表示**（GUI: Tasks タブ横の Graph 表示 / TUI: `/graph`）に留める。移動と接続は Sessions タブのドラッグ＆ドロップ（GUI）とコマンド（TUI / CLI）で行う。
+**(1) 組み込みポート（すべての Session が最初から持つ）**
 
-Session のノード情報（ポート）と接続は Workspace 単位の `<data-dir>/graph.json` に、Project の区画情報は `<data-dir>/projects/<project-id>.json` に保存する。Session が「どの Project に属するか」は Session 側の `projectId`（`null` で Workspace 直下）を正とし、移動はこの値の書き換えだけで済む。
+| ポート | 向き | `kind` | 用途 |
+| :--- | :--- | :--- | :--- |
+| `out.summary` | 出力 | `summary` | 結論。ポートを定義しない Session の出力はここに入る |
+| `out.decisions` | 出力 | `decisions` | 決定事項と理由 |
+| `out.artifacts` | 出力 | `artifact`（複数） | 生成ファイル・ログのパス |
+| `out.openIssues` | 出力 | `text`（複数） | 未解決課題 |
+| `in.instructions` | 入力 | `text` | ユーザーや親（`send`）からの指示 |
+| `in.children` | 入力 | `summary`（複数受け） | 子 Session からの上向き出力（§6.0.4） |
+
+- これまでの `select`（`summary` / `decisions` / `artifacts` / `openIssues`）は、組み込み出力ポートの指定と同じ意味になる。
+- 親子の暗黙の接続は「子の `out.summary` / `out.openIssues` → 親の `in.children`」、`send` は「親 → 子の `in.instructions`」として表す。
+
+**(2) カスタムポートの定義**
+
+- `ports.in[]` / `ports.out[]` に `name`、`kind`、補足を書く。
+  - `kind`: `text` / `summary` / `decisions` / `artifact` / `json`
+  - 補足: `required`（入力のみ）、`accept`（入力のみ。`one` = 最新 1 件／`many` = 送り元ごとに並べる。既定 `one`）、`glob`（`artifact` のみ）、`schema`（`json` のみ）、`description`（1 行。LLM に見せる説明）
+- 定義するのは、`plan` / `create` 時の LLM の提案か、ユーザーの GUI/TUI 操作。LLM による実行中の追加・変更は自分の Session に限り、他の Session のポート変更は `confirm`。
+- ポートを消したり `kind` を変えたりして既存の `edges` が合わなくなった場合、その接続は「切断状態」としてグラフ上に残し、BRIEF と状態インジケーター（橙）で知らせる。勝手には消さない。
+
+**(3) 出力ポートへの書き込み**
+
+- `publish_output` は `{"ports": {"<name>": <値>, ...}}` で、**変わったポートだけ**を書けばよい（部分更新）。
+- **版はポート単位**で持つ（`auth_api@v3`）。下流の `when` や差分通知はポートの更新で発火する。
+- **`artifact` ポートはハーネスが自動で埋める**: Worker の実行後、`glob` に合うファイルが作成・更新されていれば、ハーネスがパス・サイズ・ハッシュを書き込んで新しい版にする。LLM のターンを使わない。
+- `idle` 移行時に組み込み `out.summary` が古ければ、publish を促す（§6.0.2）。
+
+**(4) 検証（ハーネスが行う）**
+
+| `kind` | 検証内容 | 不合格時 |
+| :--- | :--- | :--- |
+| `text` | 空でない、上限バイト以内 | 再プロンプト |
+| `summary` | 上限トークン以内（既定 400） | 再プロンプト（要約し直し） |
+| `decisions` | 各項目に `key` と `rationale` がある | 再プロンプト |
+| `artifact` | ファイルが実在し、`glob` に合う | 再プロンプト（自動書き込み時は書き込まない） |
+| `json` | JSON として正しく、`schema` があれば適合 | 再プロンプト |
+
+- 再プロンプトは §3.6 と同じく最大 2 回。超えたら、そのポートだけ書き込まずに Escalation する（他のポートの更新は生かす）。
+
+**(5) 接続時の型の合わせ方**
+
+- 同じ `kind` 同士は常に接続できる。
+- 変換して接続できる組み合わせ: `summary` → `text`、`decisions` → `text` / `summary`（箇条書きに整形）、`json` → `text`（整形表示）。
+- `artifact` は `artifact` にしかつながない（中身を勝手に読み込まない）。
+- `json` 同士で `schema` がある場合は、受け側の必須フィールドが送り側にあるかを接続時に確認し、なければ警告する。
+- 合わない接続は `connect` 時に拒否する。
+
+**(6) 入力ポートでの受け取り**
+
+- 値は `session_input` エントリとして注入する。注入の形は `kind` ごとに決める:
+  - `text` / `summary` / `decisions`: 本文を入れる（上限を超える分は切り詰め、全文の参照先を付ける）。
+  - `artifact`: パス・サイズ・更新時刻だけを入れる。中身が必要なら Session 自身が `read` する。
+  - `json`: 小さければ本文、大きければパスと先頭部分。
+- `accept: one` は新しい値で置き換え、`accept: many` は送り元ごとに最新値を並べる。
+- **`required` 入力**: すべてそろうまで、その Session は LLM ターンを始めない。待機が既定時間（例: 30 分）を超えたら状態インジケーターを橙にして Escalation する。ユーザーは `port set` でその入力に値を手入力して待機を解除できる。
+- どの送り元のどの版を使ったかを `session_input` に記録する（後から「どの情報で判断したか」を追える）。
+
+**(7) その他**
+
+- **ポートは省略可能**: カスタムポートがない Session は、組み込みポートだけで動く。
+- **ノードモデルの共通化**: §9.4.2 の差し替え可能コンポーネント（圧縮・ルーター・評価）と同じ「ノード＋エッジ」のデータモデルに載せる。ノードエディタ UI は作らず、Workspace の Session グラフ（Project ごとに囲んで表示、親子は入れ子、切断状態の接続は赤）を**見るだけの表示**（GUI: Tasks タブ横の Graph 表示 / TUI: `/graph`）に留める。移動と接続は Sessions タブのドラッグ＆ドロップ（GUI）とコマンド（TUI / CLI）で行う。
+- **MVP**: 組み込みポートのみ（カスタムポート・型変換・自動 `artifact` 書き込みは後回し）。
+
+#### 6.0.4 Session の親子関係
+
+Session の中に**子 Session** を作れるようにする。子 Session は親の仕事の一部を別の文脈に切り出したもので、親はその子を監督する立場になる。
+
+**他の関係との違い**
+
+| 関係 | 意味 | 文脈 |
+| :--- | :--- | :--- |
+| 分岐（Branch / Fork, §5.3） | 同じ Session の別の履歴を試す | 分岐点までの履歴を共有 |
+| 接続（edges, §6.0.1） | 対等な Session 間で出力を流す | 共有しない |
+| **親子** | 親が子に仕事を任せ、子の結果を受けて監督する | 共有しない（出力だけが上下に流れる） |
+
+**作成**
+
+- `session_manage create`（`parentSessionId` 付き）で作る。LLM が自分の子を作る場合は `spawn` と記録する（`addedBy: spawn`）。
+- 子の初期コンテキストはハーネスが組み立てる: 親の `purpose`、親が渡す指示 1 行、親の最新出力から選んだ部分、子の `scope`。親の会話履歴は渡さない。
+- 子の `scope` は親の `scope` の範囲内に制限する（範囲外は再プロンプト）。承認ポリシーは親から継承する。
+
+**親子間の情報の流れ**
+
+- **上向き（子 → 親）**: 子の `publish_output` は暗黙の接続（子の `out.summary` / `out.openIssues` → 親の `in.children`、§6.0.3）で親へ `session_input` として届き、親を起床させる。明示の `edges` を張れば他の部分も渡せる。
+- **下向き（親 → 子）**: 親は `session_manage send`（子の `in.instructions` への書き込み）で子に追加指示や方針変更を送れる。子は起床してそれを最新のユーザー入力として扱う。
+- **兄弟間**: 暗黙の接続はない。必要なら親または ユーザーが `connect` で明示的につなぐ。
+- 親の `SUPERVISOR BRIEF` には子の一覧（状態・最新出力の版・要対応の有無）を 1 行ずつ載せる。
+
+**状態とライフサイクル**
+
+- 親子でも Session は終わらない（§6.0.2）。親が `idle` / `dormant` になっても子は動き続け、子の出力が届けば親は起床する。
+- **状態インジケーターの集約**: 子が「要対応（橙）」や「未読（青）」なら、親の点の右肩に小さく同じ色を重ねて示す。折りたたんだ親から子の問題に気づけるようにする。
+- **Project の完了判定**（ゴール付き Project のみ）は子孫を含めて判定し、達成時は子孫もまとめて `dormant` にする。
+- **アーカイブ**: 親を `archive` するときは、子孫もまとめてアーカイブするか、子を祖父母（または Project 直下）へ付け替えるかをユーザーに確認する（`confirm`）。
+- 並行度は親子でも共通の上限（LLM 同時リクエスト数・Worker 同時実行数、§5.4）を使い、親子専用の上限は設けない。LLM が作る階層の深さのみ既定 3 までとし、ユーザーが作る分には制限しない。
+
+**移動（付け替え）**
+
+- `session_manage move` で、Session を別の親の子にする／親から外して Project 直下や Workspace 直下に置く／別の Project へ移す、を行える。**子孫はまとめて一緒に移動する**。
+- 自分の子孫の下へは移動できない（循環禁止）。
+- 移動時のふるまい:
+  - 旧親: 子が外れたことを `session_input` で通知し、BRIEF の子一覧から外す。
+  - 新親: 移ってきた子の最新出力を `session_input` として渡し（追いつき）、以降は暗黙の上向き接続が新親へ向く。
+  - 子本人: 履歴に `parent_change` エントリを記録する。履歴・出力・明示の `edges` はそのまま保たれる。`scope` が新親の範囲外になる場合は警告し、ユーザーに確認する。
+- 操作できる範囲: ユーザーはどの Session でも移動できる。Supervisor LLM は自分の子孫の付け替えのみ `allow`、それ以外への移動は `confirm` とする。
+
+**表示**
+
+- GUI の Sessions タブは「Project → ルート Session → 子 Session」のツリーで表示し、折りたためる。Session を別の Session の上へドラッグすると子に、Project 見出しへドラッグするとその Project のルートになる。
+- TUI / CLI は `/move <session> --parent <session>` / `--project <project>` / `--root` で同じ操作を行う。
+
+#### 6.0.5 ピン止め
+
+よく見る Workspace・Project・Session を一覧の上に固定できるようにする。
+
+- **Workspace のピン止め**: 最近開いた Workspace の一覧（Workspace 切替メニュー、起動時の選択画面、`kantoku-cli workspace list`）で、ピン止めした Workspace を先頭にまとめて表示する。ピン止めした Workspace は、しばらく開かなくても一覧から消えない（最近使った一覧は既定 20 件まで、ピン止めは数えない）。Workspace は複数のディレクトリにまたがるため、この情報は Workspace の `.kantoku/` ではなくユーザー共通設定の `workspaces.json` に保存する。
+
+- **Project のピン止め**: Workspace の Project 一覧で、ピン止めした Project を先頭にまとめて表示する。
+- **Project 内のピン止め**: Project の中で、ピン止めした Session をその Project 内の先頭にまとめて表示する。Workspace 直下（「未分類」）と、子 Session の並び（親の下）でも同じようにピン止めできる。
+- **並び順**: ピン止めした項目どうしの順番はドラッグ（GUI）または `pin --order` で並べ替えられる。ピン止めしていない項目は最終更新順。
+- **ピン止めは表示だけに効く**: 状態（`active` / `idle` / `dormant`）、並行度、Supervisor の判断には影響しない。休眠中の Session をピン止めしても起床しない。
+- **移動したとき**: Session を別の Project や親へ移動しても、ピン止めは保ったまま移動先のピン止めグループの末尾に入る。Project を統合したときも同様。アーカイブするとピン止めは外れる。
+- **誰が操作するか**: ピン止めはユーザーの表示設定なので、ユーザーだけが操作する（Supervisor LLM のツールには含めない）。
+- **操作**: GUI は一覧の項目のピンアイコンまたは右クリック、TUI は `/pin`、CLI は `kantoku-cli workspace pin <path>` / `kantoku-cli project pin <id>` / `kantoku-cli session pin <id>`（`--off` で解除）。
+- **保存先**: Workspace はユーザー共通設定の `workspaces.json`（`path` / `pinned` / `pinOrder` / `lastOpenedAt`）、Project は `projects/<id>.json` の `pinned` / `pinOrder`、Session は `graph.json` のノードの `pinned` / `pinOrder`（並び順はそのノードが属する Project・Workspace 直下・親の中で数える）。
+
+Session のノード情報（ポート）と接続は Workspace 単位の `<data-dir>/graph.json` に、Project の区画情報は `<data-dir>/projects/<project-id>.json` に保存する。Session が「どこに属するか」は、ルート Session の `projectId`（`null` で Workspace 直下）と、子 Session の `parentSessionId` を正とする。子 Session は `projectId` を持たず、親から継承する。移動はこの 2 つの値の書き換えだけで済む。
 
 ```json
 // graph.json（Workspace 単位）
 {
   "nodes": [
-    { "sessionId": "sess_01J...", "projectId": "P-3", "purpose": "Auth リファクタ監督", "scope": ["src/auth/**"], "addedBy": "plan",
+    { "sessionId": "sess_01J...", "projectId": "P-3", "pinned": true, "pinOrder": 0, "purpose": "Auth リファクタ監督", "scope": ["src/auth/**"], "addedBy": "plan",
       "ports": { "in": [],
                  "out": [{ "name": "auth_api", "kind": "summary" },
                          { "name": "verifier_src", "kind": "artifact", "glob": "src/auth/verifier.*" }] } },
     { "sessionId": "sess_01K...", "projectId": "P-3", "purpose": "CLI テスト整備", "scope": ["tests/cli/**"], "addedBy": "plan",
       "ports": { "in":  [{ "name": "auth_api", "kind": "summary", "required": true }],
                  "out": [{ "name": "test_report", "kind": "artifact", "glob": "build/test-report.*" }] } },
-    { "sessionId": "sess_01M...", "projectId": null, "purpose": "LNK2019 原因調査", "scope": ["build/**"], "addedBy": "user" }
+    { "sessionId": "sess_01M...", "projectId": null, "purpose": "LNK2019 原因調査", "scope": ["build/**"], "addedBy": "user" },
+    { "sessionId": "sess_01N...", "parentSessionId": "sess_01J...", "purpose": "verifier の境界整理", "scope": ["src/auth/verifier*"], "addedBy": "spawn" }
   ],
   "edges": [
     { "from": "sess_01J.out.auth_api", "to": "sess_01K.in.auth_api", "when": "artifact:src/auth/verifier.*" },
@@ -477,7 +640,7 @@ Session のノード情報（ポート）と接続は Workspace 単位の `<data
 
 ```json
 // projects/P-3.json（区画）
-{ "id": "P-3", "title": "Auth 刷新", "goal": "認証まわりを刷新し CLI テストを整備する", "status": "running", "tasks": ["T-12", "T-15"] }
+{ "id": "P-3", "title": "Auth 刷新", "pinned": true, "pinOrder": 0, "goal": "認証まわりを刷新し CLI テストを整備する", "status": "running", "tasks": ["T-12", "T-15"] }
 ```
 
 
@@ -599,9 +762,25 @@ Task は `<data-dir>/tasks/<task-id>.json`（および状態遷移ログ `events
 
 | ペイン | タブ構成 | 主な役割 |
 | :--- | :--- | :--- |
-| **左ペイン（管理）** | `Sessions` / `Tasks` | セッション一覧（Project 区画ごとにグループ表示、Workspace 直下は「未分類」、名前横の状態インジケーター §6.0.2、ドラッグ＆ドロップで Project 間移動・Session 間接続）・ツリー分岐管理と、タスク／カード DAG・チェックボックス・依存・状態の管理をタブで切替（未処理バッジ件数をタブに表示） |
+| **左ペイン（管理）** | `Sessions` / `Tasks` | セッション一覧（Project 区画ごとにグループ表示、Workspace 直下は「未分類」、ピン止めした Project・Session を各グループの先頭に表示、親子 Session はツリー表示で折りたたみ可、名前横の状態インジケーター §6.0.2、ドラッグ＆ドロップで Project 間移動・親の付け替え・Session 間接続）・ツリー分岐管理と、タスク／カード DAG・チェックボックス・依存・状態の管理をタブで切替（未処理バッジ件数をタブに表示） |
 | **中央ペイン（主作業）** | `Chat`（固定） | 会話タイムライン（自由な選択コピー・コードコピー対応）、折りたたまれたツール結果、Escalation / 承認カード、および複数行入力欄 |
 | **右ペイン（観測・介入）** | `Resources` / `PTY` | `Resources` で稼働中 Worker・Triage・ログ・関連ファイル・メモリ・トークン内訳を一覧。`PTY` で内蔵 ConPTY / POSIX PTY 端末へ即座に切替・介入 |
+
+#### 7.2.1 ナビゲーション（Workspace / Project / Session）
+
+§6.0 の Workspace 起点・Project 区画・親子 Session・ピン止めは、GUI の基本操作として**必須**とする（Phase 2 の GUI MVP に含める）。
+
+| 要素 | 場所 | 必須の機能 |
+| :--- | :--- | :--- |
+| Workspace 切替 | 上部ヘッダ左端のメニュー／起動時の選択画面 | 最近開いた一覧、ピン止め（先頭固定）、フォルダから開く、新しい Workspace |
+| Project 区画 | 左ペイン `Sessions` タブの見出し | 作成・名前変更・統合・アーカイブ、ピン止め、折りたたみ、ゴールの有無と達成状況の表示 |
+| Session ツリー | 各 Project 見出しの下／「未分類」 | 親子の入れ子表示と折りたたみ、Project 内・親の下でのピン止め、状態インジケーター（子の要対応／未読を親に集約） |
+| 移動・接続 | Session ツリー上のドラッグ＆ドロップ、右クリックメニュー | Project 間移動、親の付け替え（子孫ごと）、ルートへ戻す、Session 間の接続（ポートを選ぶ） |
+| Graph 表示 | `Tasks` タブ横 | Workspace 全体の Session グラフを見るだけの表示（Project で囲む、親子は入れ子、切断状態の接続は赤） |
+
+- 一覧の並びは「ピン止め（手動順）→ それ以外（最終更新順）」で統一する。
+- ヘッダには要対応・未読の Session 数を出し、クリックで該当 Session へジャンプできる。
+- TUI でも同じ操作を `/workspace`・`/project`・`/move`・`/connect`・`/pin`・`/graph` で行える。
 
 ### 7.3 WebView UI 実装のポイント
 
@@ -622,7 +801,7 @@ SSH 越し・リモート Linux/macOS・ターミナル作業中の主力フロ�
   - **上部ヘッダ（1〜2行）**: ワークスペース・Project・モデル・モード（Supervise）・Supervisor/Worker 合算トークン・キャッシュ率・コンテキスト残量バー・要対応／未読 Session 数。
   - **メイン領域**: 会話＆イベントタイムライン（折りたたみツール結果、Escalation / Triage ブロックを強調表示）。
   - **下部フッタ＋入力欄**: 稼働中 Task / Worker の 1 行サマリとプロンプト入力（Steering / Follow-up 対応）。
-  - **モーダル / オーバーレイ**: `/tree`（Session Tree 分岐選択）、`/project`（区画の作成・切替）、`/move`（Session の移動）、`/connect`（Session 間接続）、`/tasks`（Task DAG 一覧・操作）、`/triage`（Triage / Escalation 処理）、`/prune`（過去ツール出力の `context_edit` 除外）。
+  - **モーダル / オーバーレイ**: `/tree`（Session Tree 分岐選択）、`/project`（区画の作成・切替）、`/move`（Session の移動・親の付け替え）、`/connect`（Session 間接続）、`/pin`（Project・Session のピン止め）、`/tasks`（Task DAG 一覧・操作）、`/triage`（Triage / Escalation 処理）、`/prune`（過去ツール出力の `context_edit` 除外）。
 - **`pi` 流のキーボード操作**: `/compact`、`/branch`、`/resume`、`/model`、`/tasks` 等のスラッシュコマンドでマウスなしに全操作を完結できる。
 
 ---
@@ -684,7 +863,7 @@ Hancho の教訓（呼び出しごとに `data-dir` がズレると状態が迷�
 └── skills/                  # ワークスペース固有のオンデマンドスキル（信頼済みのみ読込）
 ```
 
-ユーザー共通設定（API キー参照、プロバイダ定義、テーマ CSS）は OS 標準ディレクトリ（Windows: `%LOCALAPPDATA%\Kantoku\`、Linux: `$XDG_CONFIG_HOME/kantoku/` または `~/.config/kantoku/`、macOS: `~/Library/Application Support/Kantoku/`）に配置する。
+ユーザー共通設定（API キー参照、プロバイダ定義、テーマ CSS、最近開いた Workspace とピン止めの `workspaces.json`）は OS 標準ディレクトリ（Windows: `%LOCALAPPDATA%\Kantoku\`、Linux: `$XDG_CONFIG_HOME/kantoku/` または `~/.config/kantoku/`、macOS: `~/Library/Application Support/Kantoku/`）に配置する。
 
 ### 9.2 4つのインターフェース
 
@@ -695,11 +874,30 @@ Hancho の教訓（呼び出しごとに `data-dir` がズレると状態が迷�
 | **CLI** | `kantoku-cli` | 単発実行・常駐監督・スクリプト連携 | `kantoku-cli -p "..."` / `kantoku-cli supervise --task T-12` |
 | **JSONL RPC** | `kantoku-cli` | 外部ハーネス・自動化からの制御 | `kantoku-cli --mode rpc`（stdin/stdout で JSONL 送受信） |
 
-### 9.3 MCP クライアントと Hancho 連携
+### 9.3 MCP サポートと Hancho 連携
 
-- **常駐トランスポート**: Windows で毎回 MCP サーバーを起動するオーバーヘッドを避けるため、セッション中は stdio 子プロセスを 1 本維持するか、Named Pipe（`\\.\pipe\kantoku-...`）で常駐接続する。
+Kantoku は MCP を **クライアントとサーバーの両方**でサポートする。
+
+**MCP クライアント（外部の MCP サーバーを Supervisor のツールとして使う）**
+
+- **設定**: ユーザー共通（`<user-config>/mcp.json`）と Workspace（`.kantoku/mcp.json`）の 2 段。形式は一般的な `mcpServers` 形式（`command` / `args` / `env`、または `url`）に合わせ、他ツールの設定をそのまま流用できるようにする。Workspace 側の設定は、ユーザーが信頼済みにした Workspace でのみ読み込む。
+- **トランスポート**: stdio（MVP）、Streamable HTTP、Windows Named Pipe（`\\.\pipe\kantoku-...`）による常駐接続。Windows で毎回サーバーを起動するオーバーヘッドを避けるため、stdio 子プロセスは Session をまたいで 1 本維持し、Job Object 配下で管理する。
+- **トークン節約（オンデマンド展開）**: MCP サーバーのツールを全件 LLM に渡さない。Static Prefix にはサーバー名と 1 行説明だけを載せ、Supervisor が `mcp_enable <server>` で必要なサーバーだけを有効化した時点でツール定義を展開する（Prefix を変えないよう、展開したツール定義は履歴側に追記する）。Session ごとに「常に有効」のサーバーをプロファイルで指定することもできる。
+- **安全**: MCP ツールにも §3.3 の `allow` / `confirm` / `deny` ポリシーをツール単位で適用する。既定は、読み取り系とみなせる注釈（`readOnlyHint`）があるものは `allow`、それ以外は `confirm`。
+- **結果の扱い**: MCP ツールの結果も §4.3 の出力射影（フィールド射影・末尾優先トリミング・上限バイト＋全文保存）を通してから LLM に返す。エラーは §3.4 の正規化形式に変換する。
 - **待機系タイムアウト**: `taskqueue_wait` / `bt_wait` / `run_worker` 等の長時間待機ツールは 120 秒固定にせず、ツール単位のタイムアウト設定（最大 86400 秒）と `progressToken` / `notifications/cancelled` に対応する。
-- **Hancho ブリッジ**: ワークスペースに `.hancho/` が存在する場合、Hancho の `task` / `taskqueue` / `bt` / `triage` / `usage` / `memory` を専用アダプタで統合し、Kantoku の Task パネルと `SUPERVISOR BRIEF` に自動反映する。
+- **キャッシュ**: ツール一覧は `notifications/tools/list_changed` を受けるまでキャッシュする。
+- **UI**: 右ペイン `Resources` に MCP サーバーの接続状態（接続中／失敗／無効）と有効化中のツール数を表示する。TUI / CLI は `/mcp`・`kantoku-cli mcp list` で同じ情報を出す。
+
+**MCP サーバー（Kantoku を外部から使う）**
+
+- `kantoku-cli mcp serve`（stdio）で、Kantoku の Workspace・Project・Session・ポートの操作を MCP ツールとして公開する。Claude Code など他のエージェントから、Kantoku に Project を作らせたり、Session の出力を読んだり、`in.instructions` に指示を書き込んだりできる。
+- 公開するツールは JSONL RPC（§9.2）と同じコマンドの一部（`workspace_status` / `project_*` / `session_list` / `session_read_output` / `session_send` / `port_set` など）とし、プロトコルを二重に持たない。
+- 外部からの書き込み系操作にも §3.3 の承認ポリシーを適用する。
+
+**Hancho ブリッジ**
+
+- ワークスペースに `.hancho/` が存在する場合、Hancho の `task` / `taskqueue` / `bt` / `triage` / `usage` / `memory` を専用アダプタ（Hancho の MCP サーバーまたは CLI 経由）で統合し、Kantoku の Task パネルと `SUPERVISOR BRIEF` に自動反映する。
 
 ### 9.4 層構成と拡張構造
 
@@ -730,7 +928,7 @@ Hancho の教訓（呼び出しごとに `data-dir` がズレると状態が迷�
 | **Phase 0** | ビルド基盤とコア骨格 | CMake + MSVC(C++20) ビルド基盤、`platform/` 抽象境界、JSONL Session Store（Tree / Branch / `context_edit` / `compaction`）、基本 LLM Provider（Streaming SSE + Usage 計測） | CLI で会話・分岐・Compaction・トークン集計が動く |
 | **Phase 1** | Supervisor コア・Task 管理 & 最小 TUI | Task Store（DAG / 状態遷移 / 検証条件）、Local Pipe Runner（Job Object 付）、圧縮ダイジェスト注入、出力射影、イベント駆動 `supervise` ループ、`kantoku-cli tui`（依存ゼロ VT レンダラ） | CLI / TUI で「Task 作成 → 並列投入 → 待機 → 失敗検知 → リトライ → 完了」と `/tree`・`/compact` が自律・対話両方で動く |
 | **Phase 2** | OS 標準 WebView GUI（MVP） | Win32 + WebView2 シェル、ネイティブブリッジ（JSON-RPC 共通）、3ペイン・タブ切替構成（左: Sessions/Tasks、中央: Chat、右: Resources/PTY）、折りたたみツール結果、Escalation / Triage カード、トークン＆キャッシュメーター | GUI 上で監督・承認・分岐・コンテキスト剪定・選択コピーが完結する |
-| **Phase 3** | Hancho 連携 & MCP 常駐 | Hancho ブリッジ（Task/Queue/BT/Triage/Usage/Memory 同期）、常駐 MCP クライアント（Named Pipe / 長期タイムアウト / ツールキャッシュ）、承認ポリシー | Hancho 配下の Worker 群を Kantoku から低トークンで統括できる |
+| **Phase 3** | Hancho 連携 & MCP 拡張 | Hancho ブリッジ（Task/Queue/BT/Triage/Usage/Memory 同期）、MCP クライアント拡張（Named Pipe 常駐 / Streamable HTTP / 長期タイムアウト / ツールキャッシュ）、Kantoku の MCP サーバー公開 | Hancho 配下の Worker 群を Kantoku から低トークンで統括できる |
 | **Phase 4** | Optional PTY 内蔵 & マルチプラットフォーム展開 | `kantoku_pty` モジュール（`KANTOKU_ENABLE_PTY`：まず Windows ConPTY）＋右ペイン `PTY` タブ連携、JSONL RPC モード、POSIX 実装（`platform_posix.cpp` + WKWebView / WebKitGTK） | コアの PTY ゼロを維持したまま、必要時のみ対話端末を内蔵でき、Linux/macOS へも展開できる |
 
 ---
@@ -750,4 +948,4 @@ Hancho の教訓（呼び出しごとに `data-dir` がズレると状態が迷�
 9. **圧縮戦略の評価基盤**: 実セッションログのリプレイ評価をどのフェーズで用意するか。
 10. **Session Planning の承認**: Project ゴールからの Session 分割（`plan`）を既定で自動実行するか、ユーザー確認を挟むか。
 11. **並行度と自動作成**: LLM 同時リクエスト数・Worker 同時実行ジョブ数・分岐深さの既定値と、ユーザーの最初の一言から LLM が自動で `create` することを既定で許可するか。
-12. **Session ポートの扱い**: `kind` の種類をどこまで増やすか、LLM によるポート振り分けの検証をどこまで厳しくするか、`required` 入力が来ないときのタイムアウトと Escalation、ユーザーがポートを編集する UI をどうするか。
+12. **Session ポートの既定値**: `summary` の上限トークン（仮 400）、`required` 入力の待機タイムアウト（仮 30 分）、`json` の大小の境目。
