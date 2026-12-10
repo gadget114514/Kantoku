@@ -18,6 +18,7 @@
 | | `101-3` | Supervisor Engine（圧縮ダイジェスト・`supervise` ループ・承認ポリシー・`session_manage`） | `100-4, 101-1, 101-2` |
 | | `101-4` | `kantoku-cli tui`（ゼロ依存 VT 差分レンダラ・対話操作） | `101-3` |
 | | `101-5` | RAG Recall（Worker 生出力の外部ストア索引・断片検索） | `101-2` |
+| | `101-6` | Project Store & Session Planning（ゴール → Session 分割・動的追加・出力接続） | `100-2, 101-1, 101-3` |
 | **Phase 2** | `102-1` | JSONL RPC プロトコル & 共通コマンドディスパッチャ | `101-3` |
 | | `102-2` | Win32 + WebView2 ホストシェル & 埋め込みアセット・ネイティブブリッジ | `102-1` |
 | | `102-3` | 3ペイン・タブ切替 WebView UI（Sessions/Tasks・Chat・Resources/PTY） | `102-2` |
@@ -127,10 +128,10 @@ Depends on: 100-4, 101-1, 101-2
   - `task_manage` / `dispatch` / `resolve` / `memory_query` の Supervisor 組み込みツールとエラー正規化（`error_class`, `next_actions`）を接続する。
   - 「一手ずつ」プロトコルをハーネス側で強制する（設計書 3.5/3.6 節）: 応答の厳格パース、1 ターン 1 アクション検証（複数アクション・スキーマ不一致・空応答の検出）、修正要求の自動再プロンプト（最大 1〜2 回、超過で Escalation）、最大ターン数・連続同一アクション・予算上限によるループ停止。
   - Worker の生出力は Supervisor に直接渡さず、射影・要約した結果のみを次ターンへフィードバックする。
-  - `session_manage` ツール（`create` / `fork` / `branch` / `switch` / `summarize_back` / `archive`）を接続する（設計書 5.4 節）。LLM は `purpose`・`taskIds` 等の最小引数のみ指定し、初期コンテキスト（親要約・`task_link`・目的）はハーネスが組み立てる。同時セッション数・分岐深さの上限超過は Escalation、子セッション完了時の `summarize_back` 必須化、`archive` の `confirm` ポリシー、`actor`・`rationale` 付き監査記録を実装する。
+  - `session_manage` ツール（`create` / `fork` / `branch` / `switch` / `publish_output` / `archive`）を接続する（設計書 5.4 節）。LLM は `purpose`・`taskIds` 等の最小引数のみ指定し、初期コンテキスト（親要約・`task_link`・目的）はハーネスが組み立てる。同時セッション数・分岐深さの上限超過は Escalation、子セッションから親へは `publish_output` の出力のみを戻すこと、`archive` の `confirm` ポリシー、`actor`・`rationale` 付き監査記録を実装する。
   - Compaction の頻発・無関係 Task の混在・調査トークン超過を検出し、`SUPERVISOR BRIEF` にセッション作成提案を載せる。
 - **触ってよいファイル**: `src/core/supervisor/**`, `src/core/tools/**`, `src/cli/**`, `tests/test_supervisor*.cpp`, `CMakeLists.txt`
-- **完了条件**: `kantoku-cli supervise` の自動テストで「Task 作成 → 並列投入 → スリープ待機 → 失敗検知＆起床 → リトライ → 完了」、承認ガード発動、不正応答（複数アクション・パース不能）に対する再プロンプト→Escalation とループ停止条件、および LLM によるセッション作成→子セッション完了→`summarize_back` で親へ要約が戻る流れと上限超過時の Escalation が確認できる。
+- **完了条件**: `kantoku-cli supervise` の自動テストで「Task 作成 → 並列投入 → スリープ待機 → 失敗検知＆起床 → リトライ → 完了」、承認ガード発動、不正応答（複数アクション・パース不能）に対する再プロンプト→Escalation とループ停止条件、および LLM によるセッション作成→子セッションの `publish_output` で親へ要約が戻る流れと上限超過時の Escalation が確認できる。
 
 ## 101-4 kantoku-cli tui（ゼロ依存 VT 差分レンダラ・対話操作）
 
@@ -155,6 +156,22 @@ Depends on: 101-2
   - 埋め込み検索（ローカル埋め込みモデル）を後から差し替えられるよう、検索バックエンドをインターフェース化する。
 - **触ってよいファイル**: `src/core/recall/**`, `src/core/tools/**`, `tests/test_recall*.cpp`, `CMakeLists.txt`
 - **完了条件**: 大量ログに対し、関連断片だけが上限内で返り、全文がコンテキストに入らないことを単体テストで確認できる。
+
+## 101-6 Project Store & Session Planning（ゴール → Session 分割）
+
+Depends on: 100-2, 101-1, 101-3
+
+- **目的**: ユーザーが Project のゴールを与えると、Supervisor が最初の一手として Project をセッションに分割し、各 Session で Task 分解・投入へ進めるようにする（設計書 6.0 節）。
+- **作業**:
+  - `<data-dir>/projects/<project-id>.json`（`goal`, `status`, `sessionPlan[]`, `tasks[]`）の永続化と CRUD、Session ヘッダ・Task への `projectId` 付与を実装する。
+  - `session_manage` に `plan` アクションを追加し、構造化出力 `sessions[]: {purpose, scope, dependsOn}` を厳格パース・検証（上限数・空 `purpose`・循環依存）して Session を一括作成する。
+  - Plan のユーザー確認・修正（`plan` の `allow` / `confirm` ポリシー切替）と、`publish_output` 受信・`idle` 移行時の再計画（追加・統合・休眠）を実装する。
+  - 実行中の動的 Session 追加（`create` に `projectId`・`inputs` を指定、`sessionPlan` に `addedBy: dynamic` で記録）を実装する。
+  - Session 間の出力接続（設計書 6.0.1 節）: 構造化 Session Output（`summary` / `decisions` / `artifacts` / `openIssues`）、版付き `publish_output`、`inputs[]` の `select` / `when`（`first_publish` / `decision:` / `artifact:` / `manual`）に従った `session_input` 注入と下流の起床、新しい版の差分通知、Session DAG の循環検出を実装する。
+  - 終わらない Session のライフサイクル（設計書 6.0.2 節）: `active` / `idle` / `dormant` の状態遷移と再開、`idle` 移行時の publish 促し（または自動要約）、ゴール達成条件による Project 完了判定と残り Session の一括 `dormant` 化を実装する。
+  - `kantoku-cli supervise --project "<goal>"` を接続する。
+- **触ってよいファイル**: `src/core/project/**`, `src/core/supervisor/**`, `src/core/session/**`, `src/cli/**`, `tests/test_project*.cpp`, `CMakeLists.txt`
+- **完了条件**: モック Provider で「ゴール投入 → Session Plan 生成・検証 → Session 一括作成 → 上流 Output が下流に `session_input` として渡り起床 → 上流の新しい版が差分通知される → 実行中の動的 Session 追加 → `idle` 移行で publish 促し → 再計画 → ゴール達成で Project 完了・残り Session が `dormant`」が通り、不正な Plan・循環する `inputs` が拒否される。
 
 ---
 
@@ -190,7 +207,7 @@ Depends on: 102-2
 
 - **目的**: 設計書 7.2 節の 3 ペイン＋左右タブ切替レイアウトとリアルタイムチャット表示を Vanilla HTML/CSS/JS で実装する。
 - **作業**:
-  - 上部ステータスバー（プロジェクト・モデル・モード・Supervisor/Worker 合算 Usage・キャッシュ率・コンテキスト残量バー）を実装する。
+  - 上部ステータスバー（ワークスペース・Project・モデル・モード・Supervisor/Worker 合算 Usage・キャッシュ率・コンテキスト残量バー）を実装する。
   - スプリッタ調整・折りたたみ対応の 3 ペインを実装する:
     - 左ペイン: `Sessions`（一覧＋ツリー分岐）/ `Tasks`（階層・DAG・未処理バッジ）タブ切替
     - 中央ペイン: `Chat`（Markdown サニタイズ描画・コードブロックコピー・`<details>` 折りたたみツール結果・Escalation/承認カード・日本語 IME 対応複数行入力欄・Send/Steer）
@@ -224,7 +241,7 @@ Depends on: 101-2
 - **作業**:
   - セッション内常駐 stdio トランスポートおよび Windows Named Pipe トランスポートを実装する。
   - ツール単位タイムアウト（最大 86400 秒）、`progressToken` 進捗通知、`notifications/cancelled` 送信、トランスポート失敗時リトライを実装する。
-  - ツール一覧キャッシュ（`notifications/tools/list_changed` で無効化）、出力射影（`--fields`, `--max-bytes`）、プロジェクト別設定（信頼済み判定付）を実装する。
+  - ツール一覧キャッシュ（`notifications/tools/list_changed` で無効化）、出力射影（`--fields`, `--max-bytes`）、ワークスペース別設定（信頼済み判定付）を実装する。
 - **触ってよいファイル**: `src/core/mcp/**`, `src/platform/**`, `tests/test_mcp*.cpp`, `CMakeLists.txt`
 - **完了条件**: モック MCP サーバーに対して常駐接続・長時間待機・キャンセル・キャッシュ無効化・出力射影がすべて pass する。
 

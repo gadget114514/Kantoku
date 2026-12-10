@@ -174,7 +174,7 @@ Usage (session): sup=18.4k tok ($0.04, cache 84%) | workers=142.0k tok ($0.19)
 Supervisor が誤って破壊的操作を実行しないよう、ツール単位で `allow` / `confirm` / `deny` ポリシーを設定可能にする（MCP ツール含む）。
 
 - **既定 `confirm`（人間承認待ち）**: `kill_process`, `task_cancel`, `bt_cancel`, `power_suspend`, `session_manage` の `archive` / 削除, ワークスペース外ファイル書き込み、承認外モデル変更。
-- **既定 `allow`（自動許可）**: 読み取り系、タスク作成・更新・依存追加、ジョブ投入、待機、`memory_search`、`session_manage` の `create` / `fork` / `branch` / `switch` / `summarize_back`（§5.4 の上限内に限る）。
+- **既定 `allow`（自動許可）**: 読み取り系、タスク作成・更新・依存追加、ジョブ投入、待機、`memory_search`、`session_manage` の `create` / `fork` / `branch` / `switch` / `publish_output`（§5.4 の上限内に限る）。
 - 承認待ちになると GUI 上に承認カードが表示され、CLI/RPC モードでは承認イベントを出力して待機する。
 
 ### 3.4 起動時ヘルスチェックとエラー正規化
@@ -299,7 +299,7 @@ Anthropic / OpenAI 等の Prompt Caching を最大限に効かせるため、リ
 セッションは 1 ファイル = 1 ツリーの **Append-only JSONL** として保存する。すべてのエントリが `id` と `parentId` を持つため、ファイル分割なしでインプレース分岐（Branch）が可能。
 
 ```json
-{"type":"session","version":1,"id":"sess_01J...","title":"Auth Refactor Supervision","cwd":"D:/wsgit/Proj","createdAt":"2026-12-10T01:20:00Z"}
+{"type":"session","version":1,"id":"sess_01J...","projectId":"P-3","title":"Auth Refactor Supervision","cwd":"D:/wsgit/Proj","createdAt":"2026-12-10T01:20:00Z"}
 {"type":"message","id":"e001","parentId":null,"ts":"...","role":"user","content":"Auth リファクタリングを進めて"}
 {"type":"task_link","id":"e002","parentId":"e001","ts":"...","action":"attach","taskId":"T-12"}
 {"type":"message","id":"e003","parentId":"e002","ts":"...","role":"assistant","model":"claude-sonnet-4-5","content":[...],"usage":{...}}
@@ -316,6 +316,8 @@ Anthropic / OpenAI 等の Prompt Caching を最大限に効かせるため、リ
 | `model_change` | モデル・推論強度の切替記録 | 以降のデフォルトモデルを更新 |
 | `compaction` | 履歴圧縮境界と要約 | これ以前を `summary` に置換し `firstKeptEntryId` から保持 |
 | `branch_summary` | 別ブランチからの要約合流 | 知識ブロックとして注入 |
+| `session_input` | 上流 Session の Output（選択部分）の受け取り（§6.0.1） | 知識ブロックとして注入 |
+| `session_output` | この Session の Output（版付き、`publish_output` ごとに追記） | モデル入力には含めず、下流への受け渡しに使用 |
 | `context_edit` | 過去エントリの非破壊除外/置換 | 対象エントリのモデル送信内容のみ上書き |
 | `task_link` | Task との紐付け・解除・参照 | ダイジェスト生成対象 Task の決定 |
 | `usage` | Worker 消費・Compaction 消費等の付随コスト | モデル入力には含めず、集計のみ反映 |
@@ -325,7 +327,7 @@ Anthropic / OpenAI 等の Prompt Caching を最大限に効かせるため、リ
 
 - **インプレース分岐（Branch）**: 任意の過去ノードを選んで別方針を試す。失敗しても元の枝へ 1 クリックで戻れる。
 - **Fork / Clone**: 現在のアクティブブランチだけを新ファイルへ切り出し、別タスクや別モデルの実験へ転用。
-- **マルチセッション並列管理**: プロジェクトごとに複数セッションを保持し、GUI サイドバーから即座に切替・検索・タグ付け・アーカイブ。
+- **マルチセッション並列管理**: ワークスペースごとに複数セッションを保持し、GUI サイドバーから即座に切替・検索・タグ付け・アーカイブ。
 - **手動コンテキスト剪定**: UI 上で任意の過去メッセージ／ツール出力を選び「今後のコンテキストから除外（`context_edit`）」を 1 クリックで実行可能。
 
 
@@ -333,14 +335,14 @@ Anthropic / OpenAI 等の Prompt Caching を最大限に効かせるため、リ
 
 セッションの作成・分岐・Fork をユーザー操作だけでなく、Supervisor LLM 自身にも行わせる。
 
-- **アクション**: `create` / `fork` / `branch` / `switch` / `summarize_back` / `archive`。
+- **アクション**: `plan`（Project ゴールからの Session 分割、§6.0）/ `create`（動的追加、`inputs` 指定可）/ `publish_output`（版付き出力、§6.0.1）/ `fork` / `branch` / `switch` / `archive`。
   - タイトル・タグ・紐付け Task の決定も LLM に任せられる（例: ユーザーの最初の一言から `create` を判断）。
 - **一手ずつとの整合**: セッション操作も 1 ターン 1 アクションの一手として扱う（例:「新セッションを作成し T-15 を紐付ける」で一手）。
 - **初期化はハーネスが行う**: LLM が指定するのは `purpose`（1 行）と `taskIds` などの最小引数のみ。新しいセッションの初期コンテキスト（親セッションの要約、`task_link`、目的）はコード側で組み立てる。
   - LLM に任せるのは判断だけで、組み立てはコードが担う。
 - **ハーネスによる強制**:
   - 上限: 同時オープンセッション数、分岐深さ、1 Task あたりのセッション数。超過時は実行せず Escalation する。
-  - 子セッション完了時は `summarize_back` を必須とし、親セッションには `branch_summary` として要約のみを戻す。
+  - 子セッションから親へは `publish_output` による出力（随時・版付き）のみを戻し、会話履歴は渡さない。Session は明示的に終わらない前提のため、`idle` 移行時にハーネスが publish を促す（§6.0.2）。
   - `archive` / 削除は §3.3 のポリシーで既定 `confirm`。
 - **自動作成のトリガー提案**: 次の状況でハーネスが `SUPERVISOR BRIEF` にセッション作成の提案を載せ、実行するかどうかは LLM が判断する。
   - Compaction が短期間に繰り返されている
@@ -351,6 +353,62 @@ Anthropic / OpenAI 等の Prompt Caching を最大限に効かせるため、リ
 ---
 
 ## 6. タスク管理設計（自由度重視・Session 疎結合）
+
+### 6.0 作業単位の階層と Session Planning
+
+Kantoku の Task は Hancho の task（ジョブ投入単位）より粒度が大きく、同じ「タスク」と呼ぶと混乱する。そのため、ユーザーが与える最上位の仕事の単位を **Project** と呼び、次の 4 段で扱う。
+
+| 単位 | 粒度 | 誰が作るか | 例 |
+| :--- | :--- | :--- | :--- |
+| **Workspace** | 作業ディレクトリ（`<workspace>/.kantoku/`） | ユーザー | `D:\wsgit\Proj` |
+| **Project** | ゴールを持つ仕事のまとまり（`P-3`） | ユーザーがゴールを与える | 「認証まわりを刷新し CLI テストを整備する」 |
+| **Session** | 1 つの文脈で監督する作業の流れ | Supervisor LLM（Session Planning） | 「Auth リファクタ監督」「CLI テスト整備」 |
+| **Task / Card** | 検証条件付きの作業単位。Hancho task / job に対応 | 各 Session の Supervisor | `T-12.1`「verifier 分離」 |
+
+- **Session Planning**: Project のゴールを与えられた Supervisor は、**最初の一手として Project をセッションに分割する**（`session_manage` の `plan`）。分割基準は「文脈を共有すべき作業かどうか」（Context Partitioning）とし、各 Session には `purpose` と担当範囲を 1 行で付ける。
+- 分割後、各 Session の中で Task / Card への分解と Hancho への投入を行う（§6.1 以降）。
+- **動的な Session 追加**: 最初に全部を分割しきる必要はない。最初の Plan は粗くてよく、作業が進んで新しい作業の流れが必要になった時点で `session_manage create`（`projectId` と `inputs` 付き）で Session を追加する。初期 Plan と動的追加は同じ `sessionPlan` に記録される。
+- **ハーネスによる強制**: Session Plan は構造化出力（`sessions[]: {purpose, scope, dependsOn}`）として厳格にパースし、上限数（§5.4）を超える分割や空の `purpose` は再プロンプトする。Plan 自体はユーザーが GUI/TUI で確認・修正でき、`plan` を `confirm` ポリシーにする設定も選べる。
+- **再計画**: 各 Session の `publish_output` や `idle` 移行を受けて、Project の Supervisor は Session Plan を見直せる（追加・統合・休眠）。
+
+#### 6.0.1 Session 間の出力接続（Session Output → Input）
+
+Session は孤立させず、ある Session の出力を別の Session の入力としてつなげる。
+
+- **Session Output**: Session は区切りごとに `publish_output` で構造化出力の**新しい版**（v1, v2, …）を出す。終了時に一度だけ出すものではない。`summarize_back` は「最後の publish」の別名として残す。
+  - `summary`（結論）、`decisions[]`（決定事項と理由）、`artifacts[]`（生成ファイル・ログのパス）、`openIssues[]`（未解決課題）
+  - 生出力は外部ストアに残し、出力には参照パスだけを入れる（§4.6）。
+- **接続の宣言**: `sessionPlan` の各 Session に `inputs[]`（`from`: 上流 Session、`select`: `summary` / `decisions` / `artifacts` / `openIssues` のどれを渡すか）を持たせる。加えて `when`（受け取り条件）を持たせる。上流の**完了**は待たず、上流が条件を満たす出力を出した時点で下流を開始する。
+  - `when` の例: `first_publish`（最初の出力）、`decision:<key>`（特定の決定事項が入った）、`artifact:<glob>`（特定ファイルが出た）、`manual`（Supervisor が明示的に渡す）
+- **ハーネスによる受け渡し**: 上流の出力が `when` を満たすと、ハーネスが選択された部分だけを下流 Session に `session_input` エントリとして注入し、下流を起床させる。下流の LLM は上流の会話履歴を一切読まない。
+- **版の更新**: 上流が新しい版を出したら、ハーネスは下流に差分（変わった `decisions` / 追加 `artifacts` 等）だけを通知して起床させる。取り込むか無視するかは下流の LLM が判断し、どの版を使ったかを `session_input` に記録する。
+- **構造**: Project 内の Session は出力でつながった DAG になる（Hancho の BT ほど複雑な制御は持たず、依存と受け渡しだけ）。
+
+#### 6.0.2 Session は終わらない（ライフサイクル）
+
+Session は「完了する作業」ではなく「出力を出し続ける文脈」として扱う。実際の使い方では Session ははっきり終わらず、なんとなく使われなくなる。
+
+- **状態**: `done` を持たない。`active` → `idle`（一定時間・一定ターン動きがない）→ `dormant`（休眠）。いずれの状態からでも、ユーザーの入力・`session_input` の到着・Supervisor の `switch` で `active` に戻れる。`archive` だけはユーザーが明示的に行う操作として残す（§3.3 で `confirm`）。
+- **idle 移行時の処理**: 前回の publish 以降に進展があれば、ハーネスは Session に publish を促す（またはハーネスが要約を作って publish する）。出力が古いまま放置されないようにする。
+- **Project の完了判定**: 「全 Session が終わったら」ではなく、**ゴールの達成条件**で判定する（紐付く Task の `success` 条件＋Supervisor の判断）。達成時点で残っている Session はまとめて `dormant` にする。
+
+Project は `<data-dir>/projects/<project-id>.json` に保存する。
+
+```json
+{
+  "id": "P-3",
+  "goal": "認証まわりを刷新し CLI テストを整備する",
+  "status": "running",
+  "sessionPlan": [
+    { "sessionId": "sess_01J...", "purpose": "Auth リファクタ監督", "scope": ["src/auth/**"], "inputs": [], "addedBy": "plan" },
+    { "sessionId": "sess_01K...", "purpose": "CLI テスト整備", "scope": ["tests/cli/**"],
+      "inputs": [{ "from": "sess_01J...", "select": ["summary", "artifacts"], "when": "artifact:src/auth/verifier.*" }], "addedBy": "plan" },
+    { "sessionId": "sess_01M...", "purpose": "LNK2019 原因調査", "scope": ["build/**"],
+      "inputs": [{ "from": "sess_01J...", "select": ["openIssues"], "when": "first_publish" }], "addedBy": "dynamic" }
+  ],
+  "tasks": ["T-12", "T-15"]
+}
+```
 
 ### 6.1 Session と Task の分離モデル
 
@@ -371,6 +429,7 @@ Task は `<data-dir>/tasks/<task-id>.json`（および状態遷移ログ `events
 ```json
 {
   "id": "T-12",
+  "projectId": "P-3",
   "parentId": null,
   "title": "Auth module refactor",
   "status": "running",
@@ -443,7 +502,7 @@ Task は `<data-dir>/tasks/<task-id>.json`（および状態遷移ログ `events
 
 ```text
 +---------------------------------------------------------------------------------+
-| [Kantoku] Project: D:\wsgit\Proj | Model: claude-sonnet-4-5 | Mode: Supervise  |
+| [Kantoku] Workspace: D:\wsgit\Proj | Model: claude-sonnet-4-5 | Mode: Supervise  |
 | Usage: Sup 18.4k (84% cache) | Workers 142.0k | Total $0.23 | Context [====  ] |
 +---------------------+---------------------------------------+-------------------+
 | [Sessions*] [Tasks] | CHAT (Conversation & Event Timeline)  | [Resources*] [PTY]|
@@ -489,7 +548,7 @@ SSH 越し・リモート Linux/macOS・ターミナル作業中の主力フロ�
 
 - **依存ゼロの VT 差分レンダラ**: `ncurses` 等の外部ライブラリを使わず、Windows 10/11 の Virtual Terminal Processing と POSIX 端末の両方で動く ANSI/VT シーケンス＋差分更新で実装する。
 - **画面構成（単一端末・オーバーレイ切替）**:
-  - **上部ヘッダ（1〜2行）**: プロジェクト・モデル・モード（Supervise）・Supervisor/Worker 合算トークン・キャッシュ率・コンテキスト残量バー。
+  - **上部ヘッダ（1〜2行）**: ワークスペース・Project・モデル・モード（Supervise）・Supervisor/Worker 合算トークン・キャッシュ率・コンテキスト残量バー。
   - **メイン領域**: 会話＆イベントタイムライン（折りたたみツール結果、Escalation / Triage ブロックを強調表示）。
   - **下部フッタ＋入力欄**: 稼働中 Task / Worker の 1 行サマリとプロンプト入力（Steering / Follow-up 対応）。
   - **モーダル / オーバーレイ**: `/tree`（Session Tree 分岐選択）、`/tasks`（Task DAG 一覧・操作）、`/triage`（Triage / Escalation 処理）、`/prune`（過去ツール出力の `context_edit` 除外）。
@@ -530,13 +589,15 @@ Hancho での実戦知見（`20261209-core.md`）に基づき、**コアの自�
 
 ## 9. データ配置・設定・プロトコル
 
-### 9.1 プロジェクト単位の固定 `data-dir`
+### 9.1 ワークスペース単位の固定 `data-dir`
 
-Hancho の教訓（呼び出しごとに `data-dir` がズレると状態が迷子になる）に従い、プロジェクトルート配下に `.kantoku/` を固定し、UI ヘッダにも常に解決済みパスを表示する。
+Hancho の教訓（呼び出しごとに `data-dir` がズレると状態が迷子になる）に従い、ワークスペースルート（作業ディレクトリ）配下に `.kantoku/` を固定し、UI ヘッダにも常に解決済みパスを表示する。
 
 ```text
-<project>/.kantoku/
-├── config.json              # プロジェクト固有設定（モデル、Hancho連携、ポリシー）
+<workspace>/.kantoku/
+├── config.json              # ワークスペース固有設定（モデル、Hancho連携、ポリシー）
+├── projects/
+│   └── <project-id>.json    # Project（ゴール・Session Plan・紐付く Session / Task）
 ├── sessions/
 │   └── <ts>_<session-id>.jsonl
 ├── tasks/
@@ -548,7 +609,7 @@ Hancho の教訓（呼び出しごとに `data-dir` がズレると状態が迷�
 │   └── proc_<id>.stream.jsonl
 ├── memory/
 │   └── notes.jsonl          # 失敗知見・決定理由の蓄積
-└── skills/                  # プロジェクト固有のオンデマンドスキル（信頼済みのみ読込）
+└── skills/                  # ワークスペース固有のオンデマンドスキル（信頼済みのみ読込）
 ```
 
 ユーザー共通設定（API キー参照、プロバイダ定義、テーマ CSS）は OS 標準ディレクトリ（Windows: `%LOCALAPPDATA%\Kantoku\`、Linux: `$XDG_CONFIG_HOME/kantoku/` または `~/.config/kantoku/`、macOS: `~/Library/Application Support/Kantoku/`）に配置する。
@@ -557,8 +618,8 @@ Hancho の教訓（呼び出しごとに `data-dir` がズレると状態が迷�
 
 | インターフェース | バイナリ | 用途 | 起動例 |
 | :--- | :--- | :--- | :--- |
-| **GUI** | `kantoku` | ローカル PC での常用監督・3ペイン視覚把握・マウス操作 | `kantoku.exe [--dir <project>] [--session <id>]` |
-| **TUI** | `kantoku-cli` | ターミナル・SSH・Linux/macOS での対話監督（依存ゼロ） | `kantoku-cli tui [--dir <project>] [--session <id>]` |
+| **GUI** | `kantoku` | ローカル PC での常用監督・3ペイン視覚把握・マウス操作 | `kantoku.exe [--dir <workspace>] [--session <id>]` |
+| **TUI** | `kantoku-cli` | ターミナル・SSH・Linux/macOS での対話監督（依存ゼロ） | `kantoku-cli tui [--dir <workspace>] [--session <id>]` |
 | **CLI** | `kantoku-cli` | 単発実行・常駐監督・スクリプト連携 | `kantoku-cli -p "..."` / `kantoku-cli supervise --task T-12` |
 | **JSONL RPC** | `kantoku-cli` | 外部ハーネス・自動化からの制御 | `kantoku-cli --mode rpc`（stdin/stdout で JSONL 送受信） |
 
@@ -566,7 +627,7 @@ Hancho の教訓（呼び出しごとに `data-dir` がズレると状態が迷�
 
 - **常駐トランスポート**: Windows で毎回 MCP サーバーを起動するオーバーヘッドを避けるため、セッション中は stdio 子プロセスを 1 本維持するか、Named Pipe（`\\.\pipe\kantoku-...`）で常駐接続する。
 - **待機系タイムアウト**: `taskqueue_wait` / `bt_wait` / `run_worker` 等の長時間待機ツールは 120 秒固定にせず、ツール単位のタイムアウト設定（最大 86400 秒）と `progressToken` / `notifications/cancelled` に対応する。
-- **Hancho ブリッジ**: プロジェクトに `.hancho/` が存在する場合、Hancho の `task` / `taskqueue` / `bt` / `triage` / `usage` / `memory` を専用アダプタで統合し、Kantoku の Task パネルと `SUPERVISOR BRIEF` に自動反映する。
+- **Hancho ブリッジ**: ワークスペースに `.hancho/` が存在する場合、Hancho の `task` / `taskqueue` / `bt` / `triage` / `usage` / `memory` を専用アダプタで統合し、Kantoku の Task パネルと `SUPERVISOR BRIEF` に自動反映する。
 
 ### 9.4 層構成と拡張構造
 
@@ -615,4 +676,5 @@ Hancho の教訓（呼び出しごとに `data-dir` がズレると状態が迷�
 7. **「一手ずつ」の厳格度**: 1 ターン 1 アクションを常に強制するか、読み取り系ツールのみ複数呼び出しを許可するか。
 8. **RAG インデックス方式**: BM25 のみで開始するか、最初からローカル埋め込みを併用するか。
 9. **圧縮戦略の評価基盤**: 実セッションログのリプレイ評価をどのフェーズで用意するか。
-10. **`session_manage` の上限値**: 同時オープンセッション数・分岐深さの既定値と、ユーザーの最初の一言から LLM が自動で `create` することを既定で許可するか。
+10. **Session Planning の承認**: Project ゴールからの Session 分割（`plan`）を既定で自動実行するか、ユーザー確認を挟むか。
+11. **`session_manage` の上限値**: 同時オープンセッション数・分岐深さの既定値と、ユーザーの最初の一言から LLM が自動で `create` することを既定で許可するか。
