@@ -1,0 +1,3980 @@
+// Kantoku GUI entry point: wires the JSON-RPC bridge to the three-pane shell
+// (design 7.2).  Vanilla ES modules, no framework and no network access.
+
+import { RpcClient, RPC_ERROR_CODES } from "./js/bridge.js";
+import { h, showToast } from "./js/dom.js";
+import {
+  basename,
+  cacheRate,
+  contextUsed,
+  formatCost,
+  formatTokens,
+  percent,
+  relativeTime,
+  truncate,
+} from "./js/format.js";
+import { buildSessionTree, flattenVisibleSessionTree } from "./js/session-tree.js";
+import { buildTaskForest } from "./js/task-tree.js";
+import { TASK_ACTIONS, planBulkAction, taskActionPlan, toggleTaskPlan } from "./js/task-actions.js";
+import { ChatView } from "./js/chat.js";
+import { SessionsView } from "./js/sessions.js";
+import { TasksView } from "./js/tasks.js";
+import { ResourcesView } from "./js/resources.js";
+import { GraphView } from "./js/graph-view.js";
+import { createPtyPanel } from "./js/pty.js";
+import { createPaneController } from "./js/splitters.js";
+import { openMenu } from "./js/menu.js";
+import { confirmDialog, formModal, openModal } from "./js/modal.js";
+import { ShortcutRegistry } from "./js/shortcuts.js";
+import { reorderIds } from "./js/order.js";
+import { installDemoBridge } from "./js/demo.js";
+import { t, getLocale, setLocale, applyTranslations } from "./js/i18n.js";
+
+const CONTEXT_WINDOW_TOKENS = 200000;
+const WORKSPACE_STORAGE_KEY = "kantoku.workspaces.v1";
+const COLLAPSE_STORAGE_KEY = "kantoku.collapse.v1";
+const THEME_STORAGE_KEY = "kantoku.theme.v1";
+const POLL_INTERVAL_MS = 30000;
+
+const $ = (id) => document.getElementById(id);
+
+// Development preview: `?demo=1` installs an in-memory transport only when the
+// real WebView2 bridge is absent.
+installDemoBridge();
+
+const rpc = new RpcClient();
+
+const state = {
+  connection: "pending",
+  workspace: null,
+  projects: [],
+  sessions: [],
+  graphNodes: [],
+  graphEdges: [],
+  tasks: [],
+  taskSummary: null,
+  escalations: [],
+  approvals: [],
+  triage: [],
+  mcp: { available: false, servers: [], error: "" },
+  usage: null,
+  serverInfo: null,
+  agentStatus: null,
+  activeSessionId: "",
+  activeSession: null,
+  collapsedProjects: new Set(),
+  collapsedSessions: new Set(),
+  leftTree: null,
+  taskForest: null,
+};
+
+let jumpCursor = 0;
+let sending = false;
+let selectionToken = 0;
+let leftTabs = null;
+let rightTabs = null;
+let panes = null;
+const shortcuts = new ShortcutRegistry();
+const seenApprovalIds = new Set();
+let autoOpenNextApproval = false;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function debounce(fn, wait = 150) {
+  let timer = 0;
+  return (...args) => {
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => fn(...args), wait);
+  };
+}
+
+async function call(method, params = {}, options = {}) {
+  return rpc.request(method, params, options);
+}
+
+async function attempt(method, params = {}, options = {}) {
+  try {
+    return { ok: true, value: await call(method, params, options) };
+  } catch (error) {
+    return { ok: false, error };
+  }
+}
+
+function describeError(error) {
+  if (!error) return "Unknown error";
+  return error.message || String(error);
+}
+
+function loadCollapsed() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(COLLAPSE_STORAGE_KEY) || "null");
+    if (stored && typeof stored === "object") {
+      state.collapsedProjects = new Set(stored.projects || []);
+      state.collapsedSessions = new Set(stored.sessions || []);
+    }
+  } catch {
+    // Ignore corrupt storage.
+  }
+}
+
+function saveCollapsed() {
+  try {
+    localStorage.setItem(
+      COLLAPSE_STORAGE_KEY,
+      JSON.stringify({
+        projects: [...state.collapsedProjects],
+        sessions: [...state.collapsedSessions],
+      }),
+    );
+  } catch {
+    // Storage unavailable; collapse state stays in memory.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace registry (recent + pinned Workspaces, kept in the WebView profile)
+// ---------------------------------------------------------------------------
+
+function loadWorkspaceRegistry() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(WORKSPACE_STORAGE_KEY) || "null");
+    if (stored && Array.isArray(stored.entries)) return stored;
+  } catch {
+    // Ignore corrupt storage.
+  }
+  return { entries: [] };
+}
+
+function saveWorkspaceRegistry(registry) {
+  try {
+    localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(registry));
+  } catch {
+    // Storage unavailable.
+  }
+}
+
+const LAST_SESSION_STORAGE_KEY = "kantoku.lastActiveSession.v1";
+const SESSION_UI_STORAGE_KEY = "kantoku.sessionUiState.v1";
+
+function workspaceStorageKey() {
+  return state.workspace?.workspace || "default";
+}
+
+function loadLastActiveSessionMap() {
+  try {
+    const map = JSON.parse(localStorage.getItem(LAST_SESSION_STORAGE_KEY) || "null");
+    return map && typeof map === "object" ? map : {};
+  } catch {
+    return {};
+  }
+}
+
+function loadLastActiveSession() {
+  return loadLastActiveSessionMap()[workspaceStorageKey()] || "";
+}
+
+function loadSessionUiMap() {
+  const base =
+    state.diskGuiState?.sessions && typeof state.diskGuiState.sessions === "object"
+      ? state.diskGuiState.sessions
+      : {};
+  try {
+    const map = JSON.parse(localStorage.getItem(SESSION_UI_STORAGE_KEY) || "null");
+    return map && typeof map === "object" ? { ...base, ...map } : { ...base };
+  } catch {
+    return { ...base };
+  }
+}
+
+const INPUT_HISTORY_STORAGE_KEY = "kantoku.inputHistory.v1";
+const AUTO_CONTEXT_STORAGE_KEY = "kantoku.autoContext.v1";
+const GLOBAL_PERMISSIONS_STORAGE_KEY = "kantoku.globalPermissions.v1";
+const PROJECT_SETTINGS_STORAGE_KEY = "kantoku.projectSettings.v1";
+
+function loadGlobalPermissions() {
+  const disk =
+    state.diskGuiState?.globalPermissions && typeof state.diskGuiState.globalPermissions === "object"
+      ? state.diskGuiState.globalPermissions
+      : {};
+  try {
+    const stored = JSON.parse(localStorage.getItem(GLOBAL_PERMISSIONS_STORAGE_KEY) || "null");
+    if (stored && typeof stored === "object") {
+      return {
+        readDirs: Array.isArray(stored.readDirs) ? stored.readDirs : (disk.readDirs || []),
+        writeDirs: Array.isArray(stored.writeDirs) ? stored.writeDirs : (disk.writeDirs || []),
+        denyDirs: Array.isArray(stored.denyDirs) ? stored.denyDirs : (disk.denyDirs || []),
+      };
+    }
+  } catch {
+    // Ignore.
+  }
+  return {
+    readDirs: Array.isArray(disk.readDirs) ? disk.readDirs : [],
+    writeDirs: Array.isArray(disk.writeDirs) ? disk.writeDirs : [],
+    denyDirs: Array.isArray(disk.denyDirs) ? disk.denyDirs : [],
+  };
+}
+
+function saveGlobalPermissions(next) {
+  const clean = {
+    readDirs: [...new Set((next?.readDirs || []).filter(Boolean))],
+    writeDirs: [...new Set((next?.writeDirs || []).filter(Boolean))],
+    denyDirs: [...new Set((next?.denyDirs || []).filter(Boolean))],
+  };
+  if (state.diskGuiState) state.diskGuiState.globalPermissions = clean;
+  try {
+    localStorage.setItem(GLOBAL_PERMISSIONS_STORAGE_KEY, JSON.stringify(clean));
+  } catch {
+    // Ignore.
+  }
+  persistGuiStateToDisk();
+}
+
+function loadProjectSettingsMap() {
+  const disk =
+    state.diskGuiState?.projectSettings && typeof state.diskGuiState.projectSettings === "object"
+      ? state.diskGuiState.projectSettings
+      : {};
+  try {
+    const stored = JSON.parse(localStorage.getItem(PROJECT_SETTINGS_STORAGE_KEY) || "null");
+    return stored && typeof stored === "object" ? { ...disk, ...stored } : { ...disk };
+  } catch {
+    return { ...disk };
+  }
+}
+
+function loadProjectSettings(projectId) {
+  if (!projectId) return { readDirs: [], writeDirs: [], denyDirs: [] };
+  const entry = loadProjectSettingsMap()[projectId] || {};
+  return {
+    readDirs: Array.isArray(entry.readDirs) ? entry.readDirs : [],
+    writeDirs: Array.isArray(entry.writeDirs) ? entry.writeDirs : [],
+    denyDirs: Array.isArray(entry.denyDirs) ? entry.denyDirs : [],
+  };
+}
+
+function saveProjectSettings(projectId, next) {
+  if (!projectId) return;
+  const map = loadProjectSettingsMap();
+  map[projectId] = {
+    readDirs: [...new Set((next?.readDirs || []).filter(Boolean))],
+    writeDirs: [...new Set((next?.writeDirs || []).filter(Boolean))],
+    denyDirs: [...new Set((next?.denyDirs || []).filter(Boolean))],
+  };
+  if (state.diskGuiState) state.diskGuiState.projectSettings = map;
+  try {
+    localStorage.setItem(PROJECT_SETTINGS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore.
+  }
+  persistGuiStateToDisk();
+}
+
+const DEFAULT_AUTO_CONTEXT = {
+  includeWorkspaceFolders: true,
+  includeMode: false,
+  includeAttachments: true,
+  includeSessionInfo: false,
+  includeTimestamp: false,
+  includeClaudeMd: true,
+  customText: "",
+};
+
+function loadAutoContext() {
+  const diskObj =
+    state.diskGuiState?.autoContext && typeof state.diskGuiState.autoContext === "object"
+      ? state.diskGuiState.autoContext
+      : {};
+  try {
+    const stored = JSON.parse(localStorage.getItem(AUTO_CONTEXT_STORAGE_KEY) || "null");
+    if (stored && typeof stored === "object") {
+      return { ...DEFAULT_AUTO_CONTEXT, ...diskObj, ...stored };
+    }
+  } catch {
+    // Ignore corrupt storage.
+  }
+  return { ...DEFAULT_AUTO_CONTEXT, ...diskObj };
+}
+
+function saveAutoContext(next) {
+  const clean = {
+    includeWorkspaceFolders: Boolean(next?.includeWorkspaceFolders),
+    includeMode: Boolean(next?.includeMode),
+    includeAttachments: Boolean(next?.includeAttachments),
+    includeSessionInfo: Boolean(next?.includeSessionInfo),
+    includeTimestamp: Boolean(next?.includeTimestamp),
+    includeClaudeMd: Boolean(next?.includeClaudeMd),
+    customText: String(next?.customText || ""),
+  };
+  if (state.diskGuiState) state.diskGuiState.autoContext = clean;
+  try {
+    localStorage.setItem(AUTO_CONTEXT_STORAGE_KEY, JSON.stringify(clean));
+  } catch {
+    // Storage unavailable.
+  }
+  persistGuiStateToDisk();
+}
+
+function loadInputHistory() {
+  const diskList = Array.isArray(state.diskGuiState?.inputHistory)
+    ? state.diskGuiState.inputHistory
+    : [];
+  try {
+    const stored = JSON.parse(localStorage.getItem(INPUT_HISTORY_STORAGE_KEY) || "null");
+    if (Array.isArray(stored) && stored.length > 0) return stored;
+  } catch {
+    // Ignore corrupt storage.
+  }
+  return diskList;
+}
+
+function saveInputHistory(list) {
+  const clean = [...new Set((list || []).map((s) => String(s)).filter(Boolean))].slice(0, 50);
+  if (state.diskGuiState) state.diskGuiState.inputHistory = clean;
+  try {
+    localStorage.setItem(INPUT_HISTORY_STORAGE_KEY, JSON.stringify(clean));
+  } catch {
+    // Storage unavailable.
+  }
+  persistGuiStateToDisk();
+}
+
+function recordInputHistory(text) {
+  const value = String(text || "").trim();
+  if (!value) return;
+  const current = loadInputHistory().filter((item) => item !== value);
+  current.unshift(value);
+  saveInputHistory(current);
+}
+
+const persistGuiStateToDisk = debounce(() => {
+  if (!rpc.available) return;
+  attempt("gui.state.save", {
+    lastActiveSessions: loadLastActiveSessionMap(),
+    sessions: loadSessionUiMap(),
+    inputHistory: loadInputHistory(),
+    autoContext: loadAutoContext(),
+    globalPermissions: loadGlobalPermissions(),
+    projectSettings: loadProjectSettingsMap(),
+  }).catch(() => {});
+}, 150);
+
+async function loadGuiStateFromDisk() {
+  if (!rpc.available) return;
+  const res = await attempt("gui.state.get");
+  if (!res.ok || !res.value?.state) return;
+  const disk = res.value.state;
+  try {
+    if (disk.lastActiveSessions && typeof disk.lastActiveSessions === "object") {
+      const mergedLast = {
+        ...disk.lastActiveSessions,
+        ...loadLastActiveSessionMap(),
+      };
+      localStorage.setItem(LAST_SESSION_STORAGE_KEY, JSON.stringify(mergedLast));
+    }
+    if (disk.sessions && typeof disk.sessions === "object") {
+      const mergedUi = {
+        ...disk.sessions,
+        ...loadSessionUiMap(),
+      };
+      localStorage.setItem(SESSION_UI_STORAGE_KEY, JSON.stringify(mergedUi));
+    }
+    if (Array.isArray(disk.inputHistory) && disk.inputHistory.length > 0) {
+      const mergedHistory = [...new Set([...loadInputHistory(), ...disk.inputHistory])].slice(0, 50);
+      localStorage.setItem(INPUT_HISTORY_STORAGE_KEY, JSON.stringify(mergedHistory));
+    }
+    if (disk.autoContext && typeof disk.autoContext === "object" && Object.keys(disk.autoContext).length > 0) {
+      const mergedAuto = { ...DEFAULT_AUTO_CONTEXT, ...disk.autoContext };
+      localStorage.setItem(AUTO_CONTEXT_STORAGE_KEY, JSON.stringify(mergedAuto));
+    }
+    if (disk.globalPermissions && typeof disk.globalPermissions === "object") {
+      localStorage.setItem(GLOBAL_PERMISSIONS_STORAGE_KEY, JSON.stringify(disk.globalPermissions));
+    }
+    if (disk.projectSettings && typeof disk.projectSettings === "object") {
+      localStorage.setItem(PROJECT_SETTINGS_STORAGE_KEY, JSON.stringify(disk.projectSettings));
+    }
+  } catch {
+    // Ignore localStorage failures; disk state still guides startup if needed.
+  }
+  state.diskGuiState = disk;
+}
+
+function saveLastActiveSession(sessionId) {
+  if (!sessionId) return;
+  try {
+    const next = loadLastActiveSessionMap();
+    next[workspaceStorageKey()] = sessionId;
+    localStorage.setItem(LAST_SESSION_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Storage unavailable.
+  }
+  persistGuiStateToDisk();
+}
+
+function saveCurrentSessionUiState(sessionId = state.activeSessionId) {
+  if (!sessionId) return;
+  try {
+    const map = loadSessionUiMap();
+    const input = $("composer-input");
+    const timeline = chat?.timeline;
+    const maxScroll = timeline ? Math.max(0, timeline.scrollHeight - timeline.clientHeight) : 0;
+    const scrollTop = timeline ? timeline.scrollTop : 0;
+    const atBottom = timeline ? maxScroll - scrollTop < 24 : true;
+    map[sessionId] = {
+      draft: input ? input.value : "",
+      attachments: currentAttachments(sessionId),
+      leftTab: leftTabs?.activeTab ? leftTabs.activeTab() : "sessions",
+      rightTab: rightTabs?.activeTab ? rightTabs.activeTab() : "resources",
+      scrollTop,
+      atBottom,
+    };
+    localStorage.setItem(SESSION_UI_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Storage unavailable.
+  }
+  persistGuiStateToDisk();
+}
+
+function restoreSessionUiState(sessionId, { applyTabs = true } = {}) {
+  if (!sessionId) return;
+  const saved = loadSessionUiMap()[sessionId];
+  const input = $("composer-input");
+  if (input) {
+    input.value = saved?.draft || "";
+    autosizeComposer();
+  }
+  if (!state.sessionAttachments) state.sessionAttachments = {};
+  state.sessionAttachments[sessionId] = Array.isArray(saved?.attachments)
+    ? [...saved.attachments]
+    : [];
+  renderAttachments();
+  if (applyTabs && saved) {
+    if (saved.leftTab && leftTabs?.activate) leftTabs.activate(saved.leftTab);
+    if (saved.rightTab && rightTabs?.activate) rightTabs.activate(saved.rightTab);
+  }
+}
+
+function restoreSessionScroll(sessionId) {
+  const timeline = chat?.timeline;
+  if (!sessionId || !timeline) return;
+  const saved = loadSessionUiMap()[sessionId];
+  if (!saved) return;
+  window.requestAnimationFrame(() => {
+    if (saved.atBottom) {
+      timeline.scrollTop = timeline.scrollHeight;
+    } else if (typeof saved.scrollTop === "number") {
+      timeline.scrollTop = saved.scrollTop;
+    }
+  });
+}
+
+// Drag & drop reordering of the pinned Workspace group (the menu is the
+// Workspace list; pinned entries are draggable).
+function reorderWorkspacePin(fromKey, toKey) {
+  const fromPath = String(fromKey || "").replace(/^ws:/, "");
+  const toPath = String(toKey || "").replace(/^ws:/, "");
+  if (!fromPath || !toPath || fromPath === toPath) return;
+  const registry = loadWorkspaceRegistry();
+  const pinned = registry.entries
+    .filter((entry) => entry.pinned)
+    .sort((a, b) => (Number(a.pinOrder) || 0) - (Number(b.pinOrder) || 0));
+  const fromIndex = pinned.findIndex((entry) => entry.path === fromPath);
+  const toIndex = pinned.findIndex((entry) => entry.path === toPath);
+  if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) return;
+  const [moved] = pinned.splice(fromIndex, 1);
+  pinned.splice(toIndex, 0, moved);
+  pinned.forEach((entry, index) => {
+    entry.pinOrder = index + 1;
+  });
+  saveWorkspaceRegistry(registry);
+}
+
+// ---------------------------------------------------------------------------
+// Theme (dark by default, honours the OS preference on first launch)
+// ---------------------------------------------------------------------------
+
+function applyTheme(theme) {
+  state.theme = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = state.theme;
+  const button = $("theme-toggle");
+  if (button) {
+    button.textContent = state.theme === "dark" ? "☾" : "☀";
+    button.title =
+      state.theme === "dark" ? "Switch to the light theme" : "Switch to the dark theme";
+  }
+}
+
+function loadTheme() {
+  let stored = "";
+  try {
+    stored = localStorage.getItem(THEME_STORAGE_KEY) || "";
+  } catch {
+    // Storage unavailable.
+  }
+  if (!stored) {
+    stored = window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  }
+  applyTheme(stored);
+}
+
+function toggleTheme() {
+  const next = state.theme === "dark" ? "light" : "dark";
+  applyTheme(next);
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, next);
+  } catch {
+    // Theme stays for this run only.
+  }
+}
+
+function recordWorkspace(path) {
+  if (!path) return;
+  const registry = loadWorkspaceRegistry();
+  const now = new Date().toISOString();
+  const existing = registry.entries.find((entry) => entry.path === path);
+  if (existing) {
+    existing.lastOpenedAt = now;
+  } else {
+    registry.entries.push({ path, pinned: false, pinOrder: 0, lastOpenedAt: now });
+  }
+  registry.entries.sort((a, b) =>
+    String(b.lastOpenedAt || "").localeCompare(String(a.lastOpenedAt || "")),
+  );
+  registry.entries = registry.entries.slice(0, 20);
+  saveWorkspaceRegistry(registry);
+}
+
+function orderedWorkspaces() {
+  const current = state.workspace?.workspace || "";
+  const registry = loadWorkspaceRegistry();
+  const entries = registry.entries.map((entry) => ({ ...entry }));
+  if (current && !entries.some((entry) => entry.path === current)) {
+    entries.push({ path: current, pinned: true, pinOrder: -1, lastOpenedAt: new Date().toISOString() });
+  }
+  entries.sort((a, b) => {
+    if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+    if (a.pinned && a.pinOrder !== b.pinOrder) return a.pinOrder - b.pinOrder;
+    return String(b.lastOpenedAt || "").localeCompare(String(a.lastOpenedAt || ""));
+  });
+  return { current, entries };
+}
+
+function setWorkspacePinned(path, pinned) {
+  const registry = loadWorkspaceRegistry();
+  let entry = registry.entries.find((item) => item.path === path);
+  if (!entry) {
+    entry = { path, pinned: false, pinOrder: 0, lastOpenedAt: new Date().toISOString() };
+    registry.entries.push(entry);
+  }
+  entry.pinned = pinned;
+  if (pinned) {
+    entry.pinOrder =
+      registry.entries.reduce((max, item) => Math.max(max, Number(item.pinOrder) || 0), 0) + 1;
+  }
+  saveWorkspaceRegistry(registry);
+  syncWorkspacePin();
+  if (rpc.available) {
+    attempt("workspace.pin", { path, pinned }).catch(() => {});
+  }
+}
+
+async function syncWorkspaceRegistryFromDisk() {
+  if (!rpc.available) return;
+  const res = await attempt("workspace.list");
+  if (!res.ok || !Array.isArray(res.value?.workspaces)) return;
+  saveWorkspaceRegistry({ entries: res.value.workspaces });
+  syncWorkspacePin();
+}
+
+function syncWorkspacePin() {
+  const button = $("workspace-pin");
+  if (!button) return;
+  const path = state.workspace?.workspace || "";
+  const entry = loadWorkspaceRegistry().entries.find((item) => item.path === path);
+  const pinned = Boolean(entry?.pinned);
+  button.textContent = pinned ? "★" : "☆";
+  button.classList.toggle("pinned", pinned);
+  button.title = pinned ? "Unpin workspace" : "Pin workspace";
+  button.setAttribute("aria-label", pinned ? "Unpin workspace" : "Pin workspace");
+  button.disabled = !path;
+}
+
+function openWorkspaceMenu(anchor) {
+  const { current, entries } = orderedWorkspaces();
+  const items = [
+    { heading: "Workspace" },
+    ...entries.map((entry) => ({
+      icon: entry.pinned ? "★" : "•",
+      label: basename(entry.path) || entry.path,
+      hint: entry.path === current ? "current" : relativeTime(entry.lastOpenedAt),
+      title: entry.pinned
+        ? `${entry.path}\nDrag onto another pinned workspace to reorder`
+        : entry.path,
+      draggable: Boolean(entry.pinned),
+      dragKey: `ws:${entry.path}`,
+      onReorder: (from, to) => {
+        reorderWorkspacePin(from, to);
+        openWorkspaceMenu(anchor);
+      },
+      submenu: [
+        ...(entry.path === current
+          ? []
+          : [
+              {
+                label: "Open",
+                onSelect: () => requestWorkspaceSwitch(entry.path),
+              },
+            ]),
+        {
+          label: entry.pinned ? "Unpin" : "Pin to top",
+          onSelect: () => {
+            setWorkspacePinned(entry.path, !entry.pinned);
+            openWorkspaceMenu(anchor);
+          },
+        },
+        ...(entry.path === current
+          ? []
+          : [
+              {
+                label: "Remove from recents",
+                danger: true,
+                onSelect: () => {
+                  const registry = loadWorkspaceRegistry();
+                  registry.entries = registry.entries.filter((item) => item.path !== entry.path);
+                  saveWorkspaceRegistry(registry);
+                },
+              },
+            ]),
+      ],
+    })),
+    "separator",
+    {
+      icon: "＋",
+      label: "Open folder…",
+      hint: "webview",
+      onSelect: () => requestWorkspaceSwitch(""),
+    },
+    {
+      icon: "＋",
+      label: "New workspace…",
+      hint: "webview",
+      onSelect: () => requestWorkspaceSwitch("", { create: true }),
+    },
+  ];
+  openMenu(anchor, items);
+}
+
+function requestWorkspaceSwitch(path = "", { create = false } = {}) {
+  if (rpc.available) {
+    return rpc
+      .request("gui.workspace.open", { create })
+      .then((result) => {
+        if (result && result.opened) {
+          showToast(`Opening Workspace ${result.path || path}…`, { kind: "info" });
+          return;
+        }
+        if (result && result.opened === false) return; // cancelled
+        fallbackWorkspaceNotice(path);
+      })
+      .catch((error) => {
+        if (
+          error.code === RPC_ERROR_CODES.METHOD_NOT_FOUND ||
+          error.code === RPC_ERROR_CODES.UNSUPPORTED
+        ) {
+          fallbackWorkspaceNotice(path);
+        } else {
+          showToast(describeError(error), { kind: "error" });
+        }
+      });
+  }
+  fallbackWorkspaceNotice(path);
+  return Promise.resolve();
+}
+
+function fallbackWorkspaceNotice(path) {
+  showToast(
+    path
+      ? `Switching Workspace needs a restart: kantoku.exe --dir "${path}"`
+      : "Opening another folder needs a restart: kantoku.exe --dir <path>",
+    { kind: "info", timeout: 6500 },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Data loading
+// ---------------------------------------------------------------------------
+
+function applyWorkspaceStatus(value) {
+  if (value) state.workspace = value;
+}
+
+async function refreshWorkspaceData({ reloadActive = false } = {}) {
+  const [status, projects, sessions, graph, tasks, escalations, triage, mcp, usage, approvals, agent, memory, skills] =
+    await Promise.all([
+      attempt("workspace.status"),
+      attempt("project.list"),
+      attempt("session.list"),
+      attempt("workspace.graph"),
+      attempt("task.list"),
+      attempt("escalate.list", { openOnly: true }),
+      attempt("triage.list"),
+      attempt("mcp.list"),
+      attempt("usage.get"),
+      attempt("approval.list"),
+      attempt("agent.status"),
+      attempt("memory.query", { limit: 12 }),
+      attempt("skill.list"),
+    ]);
+
+  if (status.ok) applyWorkspaceStatus(status.value);
+  if (projects.ok) state.projects = projects.value.projects || [];
+  if (sessions.ok) state.sessions = sessions.value.sessions || [];
+  if (graph.ok) {
+    state.graphNodes = graph.value.nodes || [];
+    state.graphEdges = graph.value.edges || [];
+  }
+  if (tasks.ok) {
+    state.tasks = tasks.value.tasks || [];
+    state.taskSummary = tasks.value.summary || null;
+  }
+  if (escalations.ok) state.escalations = escalations.value.escalations || [];
+  if (triage.ok) state.triage = triage.value.triage || [];
+  if (mcp.ok) state.mcp = { available: true, servers: mcp.value.servers || [], error: "" };
+  else state.mcp = { available: false, servers: [], error: describeError(mcp.error) };
+  if (usage.ok) state.usage = usage.value;
+  if (approvals.ok) state.approvals = approvals.value.pending || [];
+  if (agent.ok) state.agentStatus = agent.value;
+  if (memory.ok) state.memoryHits = memory.value.fragments || [];
+  if (skills.ok) state.skills = skills.value.skills || [];
+
+  if (!state.activeSessionId || !state.sessions.some((item) => item.sessionId === state.activeSessionId)) {
+    const preferred = pickInitialSession();
+    if (preferred) {
+      state.activeSessionId = preferred;
+      saveLastActiveSession(preferred);
+      restoreSessionUiState(preferred, {
+        applyTabs: !new URLSearchParams(window.location.search).get("tab"),
+      });
+      await loadActiveSession({ seen: true });
+    }
+  } else if (reloadActive) {
+    await loadActiveSession({ seen: false });
+  }
+  renderAll();
+}
+
+function pickInitialSession() {
+  if (state.sessions.length === 0) return "";
+  const byId = new Map(state.sessions.map((item) => [item.sessionId, item]));
+  const lastActive =
+    loadLastActiveSession() ||
+    state.diskGuiState?.lastActiveSessions?.[workspaceStorageKey()] ||
+    "";
+  if (lastActive && byId.has(lastActive)) return lastActive;
+  const workspaceDefault = state.workspace?.sessionId;
+  if (workspaceDefault && byId.has(workspaceDefault)) return workspaceDefault;
+  const attention = state.sessions.find((item) => item.attention);
+  if (attention) return attention.sessionId;
+  const unread = state.sessions.find((item) => item.unread);
+  if (unread) return unread.sessionId;
+  return state.sessions[0].sessionId;
+}
+
+async function loadActiveSession({ seen = false } = {}) {
+  const id = state.activeSessionId;
+  if (!id) {
+    state.activeSession = null;
+    return;
+  }
+  const token = ++selectionToken;
+  if (seen) {
+    attempt("session.use", { sessionId: id }).then((result) => {
+      if (result.ok) refreshSessionsDebounced();
+    });
+  }
+  const [detail, read] = await Promise.all([
+    attempt("session.get", { sessionId: id }),
+    attempt("session.read", { sessionId: id, limit: 300 }),
+  ]);
+  if (token !== selectionToken) return;
+  if (!detail.ok) {
+    state.activeSession = null;
+    chat.setTitle("Session unavailable");
+    chat.clear();
+    chat.showError(describeError(detail.error), detail.error?.data || null);
+    return;
+  }
+  state.activeSession = detail.value;
+  if (read.ok) {
+    const entries = read.value.entries || [];
+    chat.loadSession({
+      sessionId: id,
+      header: detail.value.session,
+      entries,
+      escalations: state.escalations.filter((item) => !item.answered),
+      approvals: state.approvals,
+    });
+    if (Number(read.value.matched) > entries.length && entries.length > 0) {
+      chat.prependTruncationNotice(
+        entries.length,
+        Number(read.value.matched),
+        detail.value.path || "",
+      );
+    }
+    chat.setTitle(
+      detail.value.info?.purpose || detail.value.session?.title || id,
+      sessionMetaSummary(),
+    );
+    restoreSessionScroll(id);
+  } else {
+    chat.loadSession({ sessionId: id, header: detail.value.session, entries: [] });
+    chat.showError(describeError(read.error), read.error?.data || null);
+  }
+}
+
+async function selectSession(id, { seen = true } = {}) {
+  if (!id) return;
+  const changed = state.activeSessionId !== id;
+  if (changed && state.activeSessionId) {
+    saveCurrentSessionUiState(state.activeSessionId);
+  }
+  state.activeSessionId = id;
+  saveLastActiveSession(id);
+  if (changed) {
+    state.activeSession = null;
+    chat.setTitle("Loading…");
+    chat.clear();
+    restoreSessionUiState(id);
+  }
+  renderHeader();
+  renderSessions();
+  await loadActiveSession({ seen });
+  renderAll();
+}
+
+async function reloadActiveSessionEntries() {
+  if (!state.activeSessionId) return;
+  const read = await attempt("session.read", {
+    sessionId: state.activeSessionId,
+    limit: 300,
+  });
+  if (!read.ok) return;
+  const entries = read.value.entries || [];
+  chat.loadSession({
+    sessionId: state.activeSessionId,
+    header: state.activeSession?.session || null,
+    entries,
+    escalations: state.escalations.filter((item) => !item.answered),
+    approvals: state.approvals,
+  });
+  if (Number(read.value.matched) > entries.length && entries.length > 0) {
+    chat.prependTruncationNotice(
+      entries.length,
+      Number(read.value.matched),
+      state.activeSession?.path || "",
+    );
+  }
+}
+
+const refreshSessionsNow = async () => {
+  const [projects, sessions, graph, status] = await Promise.all([
+    attempt("project.list"),
+    attempt("session.list"),
+    attempt("workspace.graph"),
+    attempt("workspace.status"),
+  ]);
+  if (projects.ok) state.projects = projects.value.projects || [];
+  if (sessions.ok) state.sessions = sessions.value.sessions || [];
+  if (graph.ok) {
+    state.graphNodes = graph.value.nodes || [];
+    state.graphEdges = graph.value.edges || [];
+  }
+  if (status.ok) applyWorkspaceStatus(status.value);
+  renderAll();
+};
+const refreshSessionsDebounced = debounce(refreshSessionsNow, 150);
+
+const refreshTasksNow = async () => {
+  const [tasks, triage] = await Promise.all([attempt("task.list"), attempt("triage.list")]);
+  if (tasks.ok) {
+    state.tasks = tasks.value.tasks || [];
+    state.taskSummary = tasks.value.summary || null;
+  }
+  if (triage.ok) state.triage = triage.value.triage || [];
+  renderAll();
+};
+const refreshTasksDebounced = debounce(refreshTasksNow, 150);
+
+const refreshEscalationsNow = async () => {
+  const [escalations, approvals] = await Promise.all([
+    attempt("escalate.list", { openOnly: true }),
+    attempt("approval.list"),
+  ]);
+  if (escalations.ok) state.escalations = escalations.value.escalations || [];
+  if (approvals.ok) state.approvals = approvals.value.pending || [];
+  renderAll();
+  if (autoOpenNextApproval) {
+    autoOpenNextApproval = false;
+    maybeOpenApproval();
+  }
+};
+const refreshEscalationsDebounced = debounce(refreshEscalationsNow, 150);
+
+const refreshTriageNow = async () => {
+  const triage = await attempt("triage.list");
+  if (triage.ok) state.triage = triage.value.triage || [];
+  renderAll();
+};
+const refreshTriageDebounced = debounce(refreshTriageNow, 150);
+
+const refreshMcpNow = async () => {
+  const mcp = await attempt("mcp.list");
+  if (mcp.ok) state.mcp = { available: true, servers: mcp.value.servers || [], error: "" };
+  renderAll();
+};
+const refreshMcpDebounced = debounce(refreshMcpNow, 150);
+
+const refreshUsageDebounced = debounce(async () => {
+  const usage = await attempt("usage.get");
+  if (usage.ok) state.usage = usage.value;
+  renderHeader();
+  renderResources();
+}, 400);
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+function renderAll() {
+  state.leftTree = buildSessionTree({
+    projects: state.projects,
+    sessions: state.sessions,
+    graphNodes: state.graphNodes,
+    tasks: state.tasks,
+    collapsedProjects: state.collapsedProjects,
+    collapsedSessions: state.collapsedSessions,
+  });
+  state.taskForest = buildTaskForest(state.tasks);
+  renderHeader();
+  renderSessions();
+  renderTasks();
+  renderResources();
+  renderGraph();
+  renderBadges();
+}
+
+function loadSessionPrefs() {
+  try {
+    const raw = window.localStorage.getItem("kantoku.sessionPrefs.v1");
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveSessionPref(sessionId, pref) {
+  if (!sessionId) return;
+  state.sessionPrefs = {
+    ...(state.sessionPrefs || loadSessionPrefs()),
+    [sessionId]: pref,
+  };
+  try {
+    window.localStorage.setItem(
+      "kantoku.sessionPrefs.v1",
+      JSON.stringify(state.sessionPrefs),
+    );
+  } catch {
+    // Ignore storage failures in restricted WebView environments.
+  }
+}
+
+function currentSessionPref() {
+  const id = state.activeSessionId;
+  if (!id) return null;
+  if (!state.sessionPrefs) state.sessionPrefs = loadSessionPrefs();
+  return state.sessionPrefs[id] || null;
+}
+
+function sessionFolderPath() {
+  const folders = sessionFoldersList();
+  return folders[0] || "";
+}
+
+function sessionFoldersList() {
+  const pref = currentSessionPref();
+  const base =
+    state.activeSession?.session?.cwd ||
+    state.activeSession?.info?.cwd ||
+    state.workspace?.workspace ||
+    "";
+  const raw = Array.isArray(pref?.folders) && pref.folders.length > 0
+    ? pref.folders
+    : [pref?.cwd || base];
+  return [...new Set(raw.map((item) => String(item || "").trim()).filter(Boolean))];
+}
+
+function sessionModeLabel() {
+  const raw =
+    currentSessionPref()?.mode ||
+    state.activeSession?.execution?.mode ||
+    state.activeSession?.info?.mode ||
+    state.activeSession?.session?.mode ||
+    "";
+  if (String(raw).toLowerCase() === "plan") {
+    return "Plan";
+  }
+  if (String(raw).toLowerCase() === "build") {
+    return "Build";
+  }
+  return raw ? String(raw) : "Build";
+}
+
+function sessionProviderLabel() {
+  return (
+    currentSessionPref()?.provider ||
+    state.providerConfig?.providerKind ||
+    "opencode"
+  );
+}
+
+function sessionModelLabel() {
+  return (
+    currentSessionPref()?.model ||
+    state.activeSession?.execution?.model ||
+    state.activeSession?.model ||
+    state.providerConfig?.model ||
+    state.workspace?.model ||
+    "default"
+  );
+}
+
+function sessionMetaSummary() {
+  const folders = sessionFoldersList();
+  const primary = basename(folders[0] || "") || "–";
+  const folder = folders.length > 1 ? `${primary} (+${folders.length - 1})` : primary;
+  const mode = sessionModeLabel();
+  const provider = sessionProviderLabel();
+  const model = sessionModelLabel();
+  const parts = [folder, mode, `${provider}/${model}`];
+  const project = activeProjectTitle();
+  if (project && project !== "All projects") {
+    parts.push(project);
+  }
+  return parts.join(" · ");
+}
+
+function renderHeader() {
+  const workspacePath = state.workspace?.workspace || "";
+  $("workspace-name").textContent = basename(workspacePath) || "Workspace";
+  $("workspace-button").title = workspacePath || "Workspace";
+  syncWorkspacePin();
+  $("header-project").textContent = activeProjectTitle();
+  $("header-project").title = activeProjectId() || "No project";
+  const metaEl = $("chat-meta");
+  if (metaEl) {
+    const folders = sessionFoldersList();
+    metaEl.textContent = sessionMetaSummary();
+    metaEl.classList.toggle("clickable", Boolean(state.activeSessionId));
+    metaEl.title = `Folders (click to manage):\n${
+      folders.length ? folders.map((f) => `- ${f}`).join("\n") : "- –"
+    }\nMode: ${sessionModeLabel()}\nProvider: ${sessionProviderLabel()}\nModel: ${sessionModelLabel()}`;
+  }
+
+  const totals = state.usage?.totals || null;
+  $("header-usage").textContent = totals ? formatTokens(totals.totalTokens) : "–";
+  $("header-cache").textContent = totals ? `${cacheRate(totals)}%` : "–";
+  $("header-cost").textContent = totals ? formatCost(totals.cost) : "–";
+  const roles = state.usage?.byRole || {};
+  const breakdown = Object.entries(roles)
+    .map(([role, value]) => `${role} ${formatTokens(value.totalTokens)}`)
+    .join(" · ");
+  $("header-usage").parentElement.title = totals
+    ? `Supervisor + Workers: ${formatTokens(totals.totalTokens)} tokens · cache ${cacheRate(totals)}% · ${formatCost(totals.cost)}${breakdown ? `\n${breakdown}` : ""}`
+    : "Token usage";
+
+  // Context remaining is about the open session, not the whole Workspace.
+  const activeUsage = state.activeSession?.usage || null;
+  const used = activeUsage ? Number(activeUsage.totalTokens) || 0 : contextUsed(totals);
+  const ratio = percent(used, CONTEXT_WINDOW_TOKENS);
+  const remaining = Math.max(0, CONTEXT_WINDOW_TOKENS - used);
+  $("context-fill").style.setProperty("--ratio", `${ratio}%`);
+  $("context-fill").classList.toggle("hot", ratio >= 90);
+  $("context-value").textContent =
+    used > CONTEXT_WINDOW_TOKENS ? "over" : `${formatTokens(remaining)} left`;
+  $("context-bar").title = `Context: ${formatTokens(used)} used of ${formatTokens(CONTEXT_WINDOW_TOKENS)} (${ratio}%)`;
+
+  const totalsTree = state.leftTree?.totals || { attention: 0, unread: 0 };
+  const attentionChip = $("attention-chip");
+  const unreadChip = $("unread-chip");
+  attentionChip.textContent = `! ${totalsTree.attention}`;
+  unreadChip.textContent = `● ${totalsTree.unread}`;
+  attentionChip.classList.toggle("empty", totalsTree.attention === 0);
+  unreadChip.classList.toggle("empty", totalsTree.unread === 0);
+
+  const dot = $("connection-dot");
+  dot.className = `conn ${state.connection}`;
+  const serverName = state.serverInfo?.name || "kantoku";
+  const protocol = state.serverInfo?.protocolVersion || state.workspace?.protocolVersion || "";
+  dot.title =
+    state.connection === "ok"
+      ? `${serverName} connected${protocol ? ` · protocol ${protocol}` : ""}`
+      : state.connection === "offline"
+        ? "Native bridge unavailable (open in kantoku.exe)"
+        : state.connection === "bad"
+          ? "Native bridge error"
+          : "Connecting…";
+}
+
+function activeProjectId() {
+  return (
+    state.activeSession?.info?.projectId ||
+    state.activeSession?.node?.projectId ||
+    ""
+  );
+}
+
+function activeProjectTitle() {
+  if (!state.activeSessionId) return "All projects";
+  const id = activeProjectId();
+  if (!id) return "Unclassified";
+  return state.projects.find((project) => project.id === id)?.title || id;
+}
+
+function renderSessions() {
+  sessionsView.render(state.leftTree, { activeSessionId: state.activeSessionId });
+}
+
+function renderTasks() {
+  if (!state.taskForest) return;
+  tasksView.render(state.taskForest);
+}
+
+function renderResources() {
+  resourcesView.render({
+    mcp: state.mcp,
+    sessions: state.sessions,
+    activeSession: state.activeSession,
+    triage: state.triage,
+    usage: state.usage,
+    tasks: state.tasks,
+    agentStatus: state.agentStatus,
+    workspace: state.workspace,
+    graphNodes: state.graphNodes,
+    approvals: state.approvals,
+    memoryHits: state.memoryHits || [],
+    skills: state.skills || [],
+  });
+}
+
+function renderGraph() {
+  graphView.render({
+    nodes: state.graphNodes,
+    edges: state.graphEdges,
+    projects: state.projects,
+    activeSessionId: state.activeSessionId,
+  });
+}
+
+function renderBadges() {
+  const totals = state.leftTree?.totals || { attention: 0, unread: 0 };
+  const sessionBadge = $("sessions-badge");
+  const count = totals.attention + totals.unread;
+  sessionBadge.textContent = count ? String(count) : "";
+  sessionBadge.hidden = count === 0;
+  sessionBadge.classList.toggle("attention", totals.attention > 0);
+
+  const open = state.taskSummary?.open ?? state.taskForest?.summary?.open ?? 0;
+  const taskBadge = $("tasks-badge");
+  taskBadge.textContent = open ? String(open) : "";
+  taskBadge.hidden = open === 0;
+
+  $("new-session-button").disabled = !rpc.available;
+  $("send-button").disabled = !state.activeSessionId || sending;
+  $("send-button").textContent = sending ? "Sending…" : "Send";
+  $("steer-button").disabled = !state.activeSessionId;
+  updateComposerHint();
+}
+
+function updateComposerHint() {
+  const hint = $("composer-hint");
+  if (!rpc.available) hint.textContent = "Native bridge unavailable";
+  else if (!state.activeSessionId) hint.textContent = "Select a session";
+  else if (sending) hint.textContent = "Running… use Steer to inject";
+  else hint.textContent = "Enter to send · Shift+Enter for a newline";
+}
+
+function jumpTo(kind) {
+  const flat = flattenVisibleSessionTree(state.leftTree?.groups || []).filter(
+    (row) => row.type === "session",
+  );
+  const candidates = flat.filter((row) =>
+    kind === "attention" ? row.session.subtreeAttention : row.session.subtreeUnread,
+  );
+  if (candidates.length === 0) {
+    showToast(kind === "attention" ? "Nothing needs attention" : "No unread sessions");
+    return;
+  }
+  jumpCursor = (jumpCursor + 1) % candidates.length;
+  const target = candidates[jumpCursor].session;
+  expandAncestors(target);
+  selectSession(target.id);
+}
+
+function expandAncestors(session) {
+  let changed = false;
+  let cursor = session;
+  while (cursor) {
+    if (cursor.parentId) {
+      if (state.collapsedSessions.delete(cursor.parentId)) changed = true;
+      cursor = state.leftTree?.byId.get(cursor.parentId) || null;
+    } else {
+      if (state.collapsedProjects.delete(cursor.projectId)) changed = true;
+      cursor = null;
+    }
+  }
+  if (changed) {
+    saveCollapsed();
+    renderAll();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Menus for Projects and Sessions
+// ---------------------------------------------------------------------------
+
+function projectMenu(group, anchor, action = "") {
+  const project = state.projects.find((item) => item.id === group.id);
+  if (!project) {
+    openMenu(anchor, [
+      { heading: group.title },
+      { label: "New project…", onSelect: () => createProjectInline() },
+    ]);
+    return;
+  }
+  if (action === "pin") {
+    call("project.pin", { projectId: project.id, pinned: !project.pinned })
+      .then(() => refreshSessionsDebounced())
+      .catch((error) => showToast(describeError(error), { kind: "error" }));
+    return;
+  }
+  const otherProjects = state.projects.filter((item) => item.id !== project.id);
+  openMenu(anchor, [
+    { heading: `${project.title} · ${project.id}` },
+    {
+      label: "View session graph",
+      icon: "◉",
+      onSelect: () => {
+        rightTabs.activate("graph");
+        graphView.setProjectFilter(project.id);
+      },
+    },
+    { label: project.pinned ? "Unpin project" : "Pin project", icon: "★", onSelect: () =>
+        call("project.pin", { projectId: project.id, pinned: !project.pinned })
+          .then(() => refreshSessionsDebounced())
+          .catch((error) => showToast(describeError(error), { kind: "error" })) },
+    { label: "Project Settings…", icon: "⚙", onSelect: () => openProjectSettingsDialog(project) },
+    { label: "Rename…", icon: "✎", onSelect: () => renameProjectInline(group) },
+    ...(otherProjects.length
+      ? [{
+          label: "Merge into…",
+          icon: "⇄",
+          submenu: otherProjects.map((other) => ({
+            label: other.title,
+            hint: other.id,
+            onSelect: () =>
+              call("project.merge", { sourceId: project.id, targetId: other.id })
+                .then(() => refreshSessionsDebounced())
+                .catch((error) => showToast(describeError(error), { kind: "error" })),
+          })),
+        }]
+      : []),
+    { label: "Archive project", icon: "⌫", danger: true, onSelect: () =>
+        call("project.archive", { projectId: project.id })
+          .then(() => refreshSessionsDebounced())
+          .catch((error) => showToast(describeError(error), { kind: "error" })) },
+    "separator",
+    { label: "New project…", icon: "＋", onSelect: () => createProjectInline() },
+  ]);
+}
+
+function renameProjectInline(group) {
+  const container = $("session-tree");
+  const form = h(
+    "form",
+    { class: "inline-form" },
+    h("input", {
+      type: "text",
+      class: "text-input",
+      value: group.title,
+      "aria-label": "Project title",
+    }),
+    h("button", { type: "submit", class: "small primary", text: "Rename" }),
+    h("button", { type: "button", class: "small ghost", text: "Cancel" }),
+  );
+  const [input, , cancel] = [form.querySelector("input"), null, form.querySelectorAll("button")[1]];
+  cancel.addEventListener("click", () => form.remove());
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const title = input.value.trim();
+    form.remove();
+    if (!title || title === group.title) return;
+    try {
+      await call("project.update", { projectId: group.id, title });
+      await refreshSessionsNow();
+    } catch (error) {
+      showToast(describeError(error), { kind: "error" });
+    }
+  });
+  container.prepend(form);
+  input.focus();
+  input.select();
+}
+
+function createProjectInline() {
+  const container = $("session-tree");
+  const form = h(
+    "form",
+    { class: "inline-form" },
+    h("input", {
+      type: "text",
+      class: "text-input",
+      placeholder: "New project title",
+      "aria-label": "New project title",
+    }),
+    h("button", { type: "submit", class: "small primary", text: "Create" }),
+    h("button", { type: "button", class: "small ghost", text: "Cancel" }),
+  );
+  const input = form.querySelector("input");
+  form.querySelectorAll("button")[1].addEventListener("click", () => form.remove());
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const title = input.value.trim();
+    if (!title) return;
+    form.remove();
+    try {
+      await call("project.create", { title });
+      await refreshSessionsNow();
+    } catch (error) {
+      showToast(describeError(error), { kind: "error" });
+    }
+  });
+  container.prepend(form);
+  input.focus();
+}
+
+function sessionMenu(session, anchor) {
+  const pinned = Boolean(session.pinned);
+  const projectChoices = [
+    { label: "Unclassified", hint: "workspace root", onSelect: () => moveSession(session.id, { projectId: "" }) },
+    ...state.projects.map((project) => ({
+      label: project.title,
+      hint: project.id,
+      onSelect: () => moveSession(session.id, { projectId: project.id }),
+    })),
+  ];
+  const parentChoices = [
+    {
+      label: "Project root",
+      hint: "no parent",
+      onSelect: () => moveSession(session.id, { projectId: session.projectId || "" }),
+    },
+    ...state.sessions
+      .filter((item) => item.sessionId !== session.id)
+      .slice(0, 40)
+      .map((item) => ({
+        label: truncate(item.purpose || item.sessionId, 30),
+        hint: item.sessionId,
+        onSelect: () => moveSession(session.id, { parentSessionId: item.sessionId }),
+      })),
+  ];
+  const connectChoices = state.sessions
+    .filter((item) => item.sessionId !== session.id)
+    .slice(0, 40)
+    .map((item) => ({
+      label: truncate(item.purpose || item.sessionId, 30),
+      hint: item.sessionId,
+      onSelect: () => runAction("session.connect", {
+        fromSession: session.id,
+        toSession: item.sessionId,
+      }),
+    }));
+
+  openMenu(anchor, [
+    { heading: truncate(session.title, 40) },
+    { label: "Open", icon: "↗", onSelect: () => selectSession(session.id) },
+    {
+      label: pinned ? "Unpin session" : "Pin session",
+      icon: "★",
+      onSelect: () => runAction("session.pin", { sessionId: session.id, pinned: !pinned }),
+    },
+    {
+      label: "New child session",
+      icon: "＋",
+      onSelect: () => createSession({ parentSessionId: session.id, purpose: "Child session" }),
+    },
+    {
+      label: "Fork session",
+      icon: "⑃",
+      onSelect: async () => {
+        if (session.id !== state.activeSessionId) await selectSession(session.id, { seen: false });
+        await forkSession();
+      },
+    },
+    ...(session.id === state.activeSessionId && state.activeSession?.activeLeaf
+      ? [
+          {
+            label: "Label active leaf…",
+            icon: "🏷",
+            onSelect: () => labelEntry(state.activeSession.activeLeaf),
+          },
+          {
+            label: "Branch at active leaf",
+            icon: "⑂",
+            onSelect: () => branchSession(state.activeSession.activeLeaf),
+          },
+          {
+            label: "Prune active leaf…",
+            icon: "✂",
+            onSelect: () => pruneEntry(state.activeSession.activeLeaf),
+          },
+        ]
+      : []),
+    "separator",
+    { label: "Move to project…", icon: "▣", submenu: projectChoices },
+    { label: "Change parent…", icon: "⑂", submenu: parentChoices },
+    ...(connectChoices.length
+      ? [{ label: "Connect to session…", icon: "⇢", submenu: connectChoices }]
+      : []),
+    "separator",
+    {
+      label: "Archive session",
+      icon: "⌫",
+      danger: true,
+      onSelect: async () => {
+        const ok = await confirmDialog({
+          title: `Archive ${session.id}?`,
+          message: "The session disappears from the tree; its log stays on disk.",
+          confirmLabel: "Archive",
+          danger: true,
+        });
+        if (ok) runAction("session.archive", { sessionId: session.id, approved: true });
+      },
+    },
+  ]);
+}
+
+async function moveSession(sessionId, target) {
+  try {
+    await call("session.move", { sessionId, approved: true, ...target });
+    await refreshSessionsNow();
+    if (state.activeSessionId === sessionId) await selectSession(sessionId, { seen: false });
+  } catch (error) {
+    showToast(describeError(error), { kind: "error" });
+  }
+}
+
+async function runAction(method, params) {
+  try {
+    await call(method, params);
+    await refreshSessionsNow();
+  } catch (error) {
+    showToast(describeError(error), { kind: "error" });
+  }
+}
+
+async function createSession({
+  parentSessionId = "",
+  projectId,
+  purpose = "New session",
+  cwd = "",
+  folders = [],
+  mode = "build",
+  writableDir = "",
+  provider = "",
+  model = "",
+  apiKeySpec = "",
+}) {
+  const cleanFolders = [
+    ...new Set(
+      (Array.isArray(folders) && folders.length > 0 ? folders : [cwd])
+        .map((item) => String(item || "").trim())
+        .filter(Boolean),
+    ),
+  ];
+  const primaryCwd = cleanFolders[0] || cwd || state.workspace?.workspace || "";
+  const params = { purpose };
+  if (parentSessionId) params.parentSessionId = parentSessionId;
+  else if (projectId !== undefined) params.projectId = projectId;
+  if (primaryCwd) params.cwd = primaryCwd;
+  if (cleanFolders.length > 0) params.folders = cleanFolders;
+  if (mode) params.mode = mode;
+  if (mode === "plan" && writableDir) params.writableDir = writableDir;
+  if (provider) params.provider = provider;
+  if (model) params.model = model;
+  if (apiKeySpec) params.apiKeySpec = apiKeySpec;
+  try {
+    const result = await call("session.create", params);
+    if (result?.sessionId) {
+      saveSessionPref(result.sessionId, {
+        cwd: primaryCwd,
+        folders: cleanFolders.length > 0 ? cleanFolders : primaryCwd ? [primaryCwd] : [],
+        mode: mode || "build",
+        writableDir: mode === "plan" ? writableDir : "",
+        provider: provider || "opencode",
+        model: model || sessionModelLabel(),
+        apiKeySpec: apiKeySpec || "",
+      });
+    }
+    await refreshSessionsNow();
+    if (result?.sessionId) await selectSession(result.sessionId);
+  } catch (error) {
+    showToast(describeError(error), { kind: "error" });
+  }
+}
+
+function openSessionFoldersDialog() {
+  if (!state.activeSessionId) {
+    showToast("Select a session first", { kind: "info" });
+    return;
+  }
+  const current = sessionFoldersList();
+  formModal({
+    title: "Session Folders",
+    subtitle: "Manage one or more workspace folders for the active session.",
+    submitLabel: "Save Folders",
+    fields: [
+      {
+        name: "folders",
+        label: "Folders",
+        type: "folders",
+        browseLabel: "Browse…",
+        value: current,
+        placeholder: state.workspace?.workspace || "D:\\wsgit\\Kantoku",
+        required: true,
+        onBrowse: async (initialDir) => {
+          const picked = await attempt("gui.folder.pick", {
+            title: "Add folder to session",
+            initialDir: initialDir || state.workspace?.workspace || "",
+          });
+          if (picked.ok && picked.value?.path) return picked.value.path;
+          if (!picked.ok) showToast(describeError(picked.error), { kind: "error" });
+          return "";
+        },
+      },
+    ],
+    onSubmit: async (values) => {
+      const folders = (values.folders || []).map((f) => f.trim()).filter(Boolean);
+      const pref = currentSessionPref() || {};
+      saveSessionPref(state.activeSessionId, {
+        ...pref,
+        cwd: folders[0] || "",
+        folders,
+      });
+      renderHeader();
+      chat.setTitle(
+        state.activeSession?.info?.purpose ||
+          state.activeSession?.session?.title ||
+          state.activeSessionId,
+        sessionMetaSummary(),
+      );
+      showToast(`Saved ${folders.length} folder${folders.length === 1 ? "" : "s"}`);
+    },
+  });
+}
+
+function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
+  const defaultProvider = state.providerConfig?.providerKind || "opencode";
+  const defaultModel =
+    state.providerConfig?.model ||
+    (state.workspace?.model && state.workspace.model !== "default"
+      ? state.workspace.model
+      : "subq-savant-1.4-free");
+  const modelSuggestions = [
+    ...new Set([
+      defaultModel,
+      "subq-savant-1.4-free",
+      "deepseek-v4.1-flash",
+      "iceman-contributor-free",
+      "big-pickle",
+      "mimo-v2.6-flash-free",
+      "deepseek-v4.1-flash-free",
+      "gpt-4o-mini",
+      "claude-sonnet-4-5",
+    ]),
+  ];
+  formModal({
+    title: "New Session",
+    subtitle: "Choose title, folder, mode, provider, and model.",
+    submitLabel: "Start Session",
+    fields: [
+      {
+        name: "purpose",
+        label: "Title",
+        value: "",
+        placeholder: "New session (blank = 'New session')",
+      },
+      {
+        name: "folders",
+        label: "Folders",
+        type: "folders",
+        browseLabel: "Browse…",
+        value: state.workspace?.workspace ? [state.workspace.workspace] : [],
+        placeholder: "D:\\wsgit\\Kantoku",
+        hint: "Add one or more folders for this session.",
+        required: true,
+        onBrowse: async (initialDir) => {
+          const picked = await attempt("gui.folder.pick", {
+            title: "Add session folder",
+            initialDir: initialDir || state.workspace?.workspace || "",
+          });
+          if (picked.ok && picked.value?.path) {
+            return picked.value.path;
+          } else if (!picked.ok) {
+            showToast(describeError(picked.error), { kind: "error" });
+          }
+          return "";
+        },
+      },
+      {
+        name: "mode",
+        label: "Mode",
+        type: "select",
+        value: "build",
+        options: [
+          { value: "build", label: "Build" },
+          { value: "plan", label: "Plan" },
+        ],
+      },
+      {
+        name: "writableDir",
+        label: "Writable folder (Plan mode)",
+        type: "folder",
+        browseLabel: "Browse…",
+        value: state.workspace?.workspace || "",
+        placeholder: "D:\\wsgit\\Kantoku\\doc",
+        hint: "Folder where Plan mode is allowed to write plans/docs.",
+        visibleWhen: (values) => values.mode === "plan",
+        onBrowse: async (input) => {
+          const picked = await attempt("gui.folder.pick", {
+            title: "Select writable folder for Plan mode",
+            initialDir: input.value.trim(),
+          });
+          if (picked.ok && picked.value?.path) {
+            input.value = picked.value.path;
+          } else if (!picked.ok) {
+            showToast(describeError(picked.error), { kind: "error" });
+          }
+        },
+      },
+      {
+        name: "provider",
+        label: "Provider",
+        type: "select",
+        value: defaultProvider,
+        options: [
+          { value: "opencode", label: "opencode" },
+          { value: "opencode-go", label: "opencode-go" },
+          { value: "openai", label: "openai" },
+          { value: "anthropic", label: "anthropic" },
+        ],
+      },
+      {
+        name: "model",
+        label: "Model",
+        value: defaultModel,
+        suggestions: modelSuggestions,
+        placeholder: "subq-savant-1.4-free",
+        required: true,
+      },
+    ],
+    onSubmit: async (values) => {
+      const folders = (values.folders || []).map((f) => f.trim()).filter(Boolean);
+      await createSession({
+        parentSessionId,
+        projectId,
+        purpose: values.purpose.trim() || "New session",
+        cwd: folders[0] || "",
+        folders,
+        mode: values.mode || "build",
+        writableDir: values.mode === "plan" ? values.writableDir.trim() : "",
+        provider: values.provider || defaultProvider,
+        model: values.model.trim(),
+      });
+    },
+  });
+}
+
+async function loadProviderConfig() {
+  const res = await attempt("gui.config.get", {});
+  if (res.ok && res.value) {
+    state.providerConfig = res.value;
+    renderHeader();
+  }
+}
+
+function createPermissionTreeEditor({
+  initialRoots = [],
+  readDirs = [],
+  writeDirs = [],
+  denyDirs = [],
+} = {}) {
+  const readSet = new Set(readDirs);
+  const writeSet = new Set(writeDirs);
+  const denySet = new Set(denyDirs);
+  const roots = [
+    ...new Set([
+      ...initialRoots,
+      ...readSet,
+      ...writeSet,
+      ...denySet,
+    ].filter(Boolean)),
+  ];
+  const expanded = new Set();
+  const childrenCache = new Map();
+  const treeBox = h("div", { class: "perm-tree" });
+
+  const cycleRead = (dirPath) => {
+    if (denySet.has(dirPath)) {
+      denySet.delete(dirPath);
+      readSet.add(dirPath);
+    } else if (readSet.has(dirPath)) {
+      readSet.delete(dirPath);
+      writeSet.delete(dirPath);
+      denySet.add(dirPath);
+    } else {
+      readSet.add(dirPath);
+    }
+  };
+  const cycleWrite = (dirPath) => {
+    if (writeSet.has(dirPath)) {
+      writeSet.delete(dirPath);
+    } else {
+      denySet.delete(dirPath);
+      readSet.add(dirPath);
+      writeSet.add(dirPath);
+    }
+  };
+
+  const renderTree = () => {
+    const rows = [];
+    const appendNode = (dirPath, name, depth, hasChildren) => {
+      const isExpanded = expanded.has(dirPath);
+      const isDenied = denySet.has(dirPath);
+      const isRead = !isDenied && readSet.has(dirPath);
+      const isWrite = !isDenied && writeSet.has(dirPath);
+      const caret = h("button", {
+        type: "button",
+        class: "perm-caret",
+        text: hasChildren ? (isExpanded ? "▾" : "▸") : "·",
+        onClick: async () => {
+          if (!hasChildren) return;
+          if (expanded.has(dirPath)) {
+            expanded.delete(dirPath);
+            renderTree();
+            return;
+          }
+          if (!childrenCache.has(dirPath)) {
+            const res = await attempt("gui.dir.list", { path: dirPath });
+            childrenCache.set(dirPath, res.ok ? res.value?.dirs || [] : []);
+          }
+          expanded.add(dirPath);
+          renderTree();
+        },
+      });
+      const readBtn = h("button", {
+        type: "button",
+        class: `perm-badge${isDenied ? " deny" : isRead ? " allow" : ""}`,
+        text: isDenied ? "R:✕" : isRead ? "R:✓" : "R:—",
+        title: "Cycle Read: Allow / Deny / Inherit",
+        onClick: () => {
+          cycleRead(dirPath);
+          renderTree();
+        },
+      });
+      const writeBtn = h("button", {
+        type: "button",
+        class: `perm-badge${isDenied ? " deny" : isWrite ? " allow" : ""}`,
+        text: isDenied ? "W:✕" : isWrite ? "W:✓" : "W:—",
+        title: "Toggle Write: Allow / Inherit",
+        onClick: () => {
+          cycleWrite(dirPath);
+          renderTree();
+        },
+      });
+      rows.push(
+        h(
+          "div",
+          { class: "perm-row", style: `padding-left: ${4 + depth * 16}px`, title: dirPath },
+          caret,
+          h("span", { class: "perm-name", text: name }),
+          readBtn,
+          writeBtn,
+        ),
+      );
+      if (isExpanded) {
+        for (const child of childrenCache.get(dirPath) || []) {
+          appendNode(child.path, child.name, depth + 1, child.hasChildren);
+        }
+      }
+    };
+    for (const root of roots) {
+      appendNode(root, root, 0, true);
+    }
+    treeBox.replaceChildren(...rows);
+  };
+  renderTree();
+
+  const addRootBtn = h("button", {
+    type: "button",
+    class: "ghost small",
+    text: "+ Add Root Folder…",
+    onClick: async () => {
+      const picked = await attempt("gui.folder.pick", {
+        title: "Add folder to permissions tree",
+        initialDir: sessionFolderPath() || state.workspace?.workspace || "",
+      });
+      if (picked.ok && picked.value?.path && !roots.includes(picked.value.path)) {
+        roots.push(picked.value.path);
+        renderTree();
+      }
+    },
+  });
+
+  const node = h(
+    "div",
+    { class: "modal-form" },
+    h("div", { class: "field-hint", text: "R:✓ = Read allowed · W:✓ = Write allowed · ✕ = Explicitly blocked · — = Inherit" }),
+    treeBox,
+    h("div", { class: "field-row" }, addRootBtn),
+  );
+  return {
+    node,
+    values: () => ({
+      readDirs: [...readSet],
+      writeDirs: [...writeSet],
+      denyDirs: [...denySet],
+    }),
+  };
+}
+
+async function openPermissionsDialog() {
+  if (!state.activeSessionId) {
+    showToast("Select a session first", { kind: "info" });
+    return;
+  }
+  const pref = currentSessionPref() || {};
+  const defaultRoots = sessionFoldersList();
+  const editor = createPermissionTreeEditor({
+    initialRoots: defaultRoots,
+    readDirs: Array.isArray(pref.readDirs) && pref.readDirs.length > 0 ? pref.readDirs : defaultRoots,
+    writeDirs:
+      Array.isArray(pref.writeDirs) && pref.writeDirs.length > 0
+        ? pref.writeDirs
+        : pref.mode === "plan" && pref.writableDir
+          ? [pref.writableDir]
+          : defaultRoots,
+    denyDirs: Array.isArray(pref.denyDirs) ? pref.denyDirs : [],
+  });
+
+  const modal = openModal({
+    title: "Session Folder Permissions (Read / Write)",
+    subtitle: "Overrides for this session. Expand ▸ on demand.",
+    width: "min(680px, 92vw)",
+    body: editor.node,
+    actions: [
+      { label: "Cancel", className: "ghost small", onSelect: () => modal.close("cancel") },
+      {
+        label: "Save",
+        className: "primary small",
+        onSelect: () => {
+          saveSessionPref(state.activeSessionId, {
+            ...pref,
+            ...editor.values(),
+          });
+          modal.close("save");
+          showToast("Saved session folder permissions");
+        },
+      },
+    ],
+  });
+}
+
+function openProjectSettingsDialog(project) {
+  if (!project) {
+    showToast("Select a project first", { kind: "info" });
+    return;
+  }
+  const current = loadProjectSettings(project.id);
+  const titleInput = h("input", {
+    type: "text",
+    class: "text-input",
+    value: project.title || "",
+    placeholder: "Project title",
+  });
+  const wsRoot = state.workspace?.workspace ? [state.workspace.workspace] : [];
+  const editor = createPermissionTreeEditor({
+    initialRoots: wsRoot,
+    readDirs: current.readDirs,
+    writeDirs: current.writeDirs,
+    denyDirs: current.denyDirs,
+  });
+  const body = h(
+    "div",
+    { class: "modal-form" },
+    h("div", { class: "field" }, h("label", { class: "field-label", text: "Project Title" }), titleInput),
+    h("div", { class: "field" }, h("label", { class: "field-label", text: "Project File Permissions" }), editor.node),
+  );
+  const modal = openModal({
+    title: `Project Settings — ${project.title || project.id}`,
+    subtitle: "Per-project title and Read/Write folder permissions.",
+    width: "min(700px, 92vw)",
+    body,
+    actions: [
+      { label: "Cancel", className: "ghost small", onSelect: () => modal.close("cancel") },
+      {
+        label: "Save",
+        className: "primary small",
+        onSelect: async () => {
+          const nextTitle = titleInput.value.trim();
+          if (nextTitle && nextTitle !== project.title) {
+            try {
+              await call("project.update", { projectId: project.id, title: nextTitle });
+              await refreshSessionsNow();
+            } catch (error) {
+              showToast(describeError(error), { kind: "error" });
+              return;
+            }
+          }
+          saveProjectSettings(project.id, editor.values());
+          modal.close("save");
+          showToast(`Saved settings for project: ${nextTitle || project.title || project.id}`);
+        },
+      },
+    ],
+  });
+}
+
+async function openSettingsDialog() {
+  await loadProviderConfig();
+  const current = state.providerConfig || {
+    providerKind: "opencode",
+    baseUrl: "https://opencode.ai/zen/v1",
+    model: "subq-savant-1.4-free",
+    apiKeySpec: "opencode:opencode",
+    apiKeyResolved: false,
+  };
+  const modelSuggestions = [
+    ...new Set([
+      current.model || "subq-savant-1.4-free",
+      "subq-savant-1.4-free",
+      "deepseek-v4.1-flash",
+      "iceman-contributor-free",
+      "big-pickle",
+      "mimo-v2.6-flash-free",
+      "deepseek-v4.1-flash-free",
+      "gpt-4o-mini",
+      "claude-sonnet-4-5",
+    ]),
+  ];
+  const apiKeySuggestions = [
+    "opencode:opencode",
+    "opencode:opencode-go",
+    "env:OPENCODE_API_KEY",
+    "env:OPENCODE_GO_API_KEY",
+    "env:OPENAI_API_KEY",
+    "env:ANTHROPIC_API_KEY",
+    "cred:kantoku-opencode",
+    "cred:kantoku-opencode-go",
+  ];
+  const autoCfg = loadAutoContext();
+  const globalPerm = loadGlobalPermissions();
+
+  const tabBar = h("div", { class: "modal-tabs", role: "tablist" });
+  const providerTabBtn = h("button", {
+    type: "button",
+    class: "modal-tab active",
+    role: "tab",
+    "aria-selected": "true",
+    text: t("settings.tab.provider", "Provider Setting"),
+  });
+  const autoTabBtn = h("button", {
+    type: "button",
+    class: "modal-tab",
+    role: "tab",
+    "aria-selected": "false",
+    text: t("settings.tab.autoSend", "Session Auto-Send"),
+  });
+  const permTabBtn = h("button", {
+    type: "button",
+    class: "modal-tab",
+    role: "tab",
+    "aria-selected": "false",
+    text: t("settings.tab.permissions", "Global File Permissions"),
+  });
+  tabBar.append(providerTabBtn, autoTabBtn, permTabBtn);
+
+  const providerSelect = h(
+    "select",
+    { class: "select" },
+    [
+      { value: "opencode", label: "opencode (https://opencode.ai/zen/v1)" },
+      { value: "opencode-go", label: "opencode-go (https://opencode.ai/zen/go/v1)" },
+      { value: "openai", label: "openai (OpenAI / compatible)" },
+      { value: "anthropic", label: "anthropic (Claude)" },
+    ].map((opt) =>
+      h("option", {
+        value: opt.value,
+        text: opt.label,
+        selected: opt.value === (current.providerKind || "opencode"),
+      }),
+    ),
+  );
+  const baseUrlInput = h("input", {
+    type: "text",
+    class: "text-input",
+    value: current.baseUrl || "https://opencode.ai/zen/v1",
+    placeholder: "https://opencode.ai/zen/v1",
+  });
+  const modelListId = `settings-models-${Math.random().toString(36).slice(2, 8)}`;
+  const modelInput = h("input", {
+    type: "text",
+    class: "text-input",
+    value: current.model || "subq-savant-1.4-free",
+    list: modelListId,
+  });
+  const modelDatalist = h(
+    "datalist",
+    { id: modelListId },
+    modelSuggestions.map((item) => h("option", { value: String(item) })),
+  );
+  const keyListId = `settings-keys-${Math.random().toString(36).slice(2, 8)}`;
+  const keyInput = h("input", {
+    type: "text",
+    class: "text-input",
+    value: current.apiKeySpec || "opencode:opencode",
+    list: keyListId,
+    placeholder: "opencode:opencode / env:VAR / cred:NAME / or paste key",
+  });
+  const keyDatalist = h(
+    "datalist",
+    { id: keyListId },
+    apiKeySuggestions.map((item) => h("option", { value: String(item) })),
+  );
+
+  const langSelect = h(
+    "select",
+    { class: "select" },
+    [
+      { value: "en", label: "English" },
+      { value: "ja", label: "日本語 (Japanese)" },
+      { value: "es", label: "Español (Spanish)" },
+    ].map((opt) =>
+      h("option", {
+        value: opt.value,
+        text: opt.label,
+        selected: opt.value === getLocale(),
+      }),
+    ),
+  );
+  langSelect.addEventListener("change", () => setLocale(langSelect.value));
+
+  const providerPanel = h(
+    "div",
+    { class: "modal-form" },
+    h("div", { class: "field" }, h("label", { class: "field-label", text: t("settings.language", "UI Language") }), langSelect),
+    h("div", { class: "field" }, h("label", { class: "field-label", text: "Provider" }), providerSelect),
+    h("div", { class: "field" }, h("label", { class: "field-label", text: "Base URL" }), baseUrlInput),
+    h("div", { class: "field" }, h("label", { class: "field-label", text: "Default Model" }), modelInput, modelDatalist),
+    h(
+      "div",
+      { class: "field" },
+      h("label", { class: "field-label", text: "API Key or Reference" }),
+      keyInput,
+      keyDatalist,
+      h("div", {
+        class: "field-hint",
+        text: "Paste a raw key to save it securely in Windows Credential Manager, or use env:VAR / cred:NAME / opencode:opencode.",
+      }),
+    ),
+  );
+
+  const mkCheck = (labelText, checked, hint = "") => {
+    const input = h("input", { type: "checkbox", checked: Boolean(checked) });
+    return {
+      input,
+      node: h(
+        "div",
+        { class: "field field-inline" },
+        input,
+        h("span", { class: "field-label-inline", text: labelText }),
+        hint ? h("div", { class: "field-hint", text: hint }) : null,
+      ),
+    };
+  };
+  const chkFolders = mkCheck("Session folders ([Session folders])", autoCfg.includeWorkspaceFolders);
+  const chkMode = mkCheck("Session mode & Plan writable folder ([Session mode])", autoCfg.includeMode);
+  const chkAttach = mkCheck("Attached file paths ([Attached files])", autoCfg.includeAttachments);
+  const chkSessionInfo = mkCheck("Session title & provider/model ([Session info])", autoCfg.includeSessionInfo);
+  const chkTimestamp = mkCheck("Current local date & time ([Timestamp])", autoCfg.includeTimestamp);
+  const chkClaudeMd = mkCheck("Read CLAUDE.md in workspace if present ([CLAUDE.md])", autoCfg.includeClaudeMd);
+  const customTextArea = h("textarea", {
+    class: "text-input",
+    rows: 5,
+    placeholder: "Optional fixed instructions or context automatically prepended to every prompt…",
+    text: autoCfg.customText || "",
+  });
+
+  const autoPanel = h(
+    "div",
+    { class: "modal-form", hidden: true },
+    h("div", {
+      class: "field-hint",
+      text: "Choose which metadata/text blocks are automatically prepended when sending a prompt:",
+    }),
+    chkFolders.node,
+    chkMode.node,
+    chkAttach.node,
+    chkSessionInfo.node,
+    chkTimestamp.node,
+    chkClaudeMd.node,
+    h(
+      "div",
+      { class: "field" },
+      h("label", { class: "field-label", text: "Custom auto-sent text" }),
+      customTextArea,
+    ),
+  );
+
+  const globalPermEditor = createPermissionTreeEditor({
+    initialRoots: state.workspace?.workspace ? [state.workspace.workspace] : [],
+    readDirs: globalPerm.readDirs,
+    writeDirs: globalPerm.writeDirs,
+    denyDirs: globalPerm.denyDirs,
+  });
+  const permPanel = h("div", { class: "modal-form", hidden: true }, globalPermEditor.node);
+
+  const setActiveTab = (which) => {
+    providerTabBtn.classList.toggle("active", which === "provider");
+    providerTabBtn.setAttribute("aria-selected", String(which === "provider"));
+    autoTabBtn.classList.toggle("active", which === "auto");
+    autoTabBtn.setAttribute("aria-selected", String(which === "auto"));
+    permTabBtn.classList.toggle("active", which === "perm");
+    permTabBtn.setAttribute("aria-selected", String(which === "perm"));
+    providerPanel.hidden = which !== "provider";
+    autoPanel.hidden = which !== "auto";
+    permPanel.hidden = which !== "perm";
+  };
+  providerTabBtn.addEventListener("click", () => setActiveTab("provider"));
+  autoTabBtn.addEventListener("click", () => setActiveTab("auto"));
+  permTabBtn.addEventListener("click", () => setActiveTab("perm"));
+
+  const body = h("div", {}, tabBar, providerPanel, autoPanel, permPanel);
+  const modal = openModal({
+    title: "Global Settings",
+    subtitle: current.apiKeyResolved
+      ? "API key is currently resolved."
+      : "API key is not resolved yet — set a reference or paste a key.",
+    width: "min(740px, 92vw)",
+    className: "settings-modal",
+    body,
+    actions: [
+      { label: "Cancel", className: "ghost small", onSelect: () => modal.close("cancel") },
+      {
+        label: "Save",
+        className: "primary small",
+        onSelect: async () => {
+          if (!modelInput.value.trim()) {
+            setActiveTab("provider");
+            modelInput.focus();
+            showToast("Default Model is required", { kind: "error" });
+            return;
+          }
+          saveGlobalPermissions(globalPermEditor.values());
+          saveAutoContext({
+            includeWorkspaceFolders: chkFolders.input.checked,
+            includeMode: chkMode.input.checked,
+            includeAttachments: chkAttach.input.checked,
+            includeSessionInfo: chkSessionInfo.input.checked,
+            includeTimestamp: chkTimestamp.input.checked,
+            includeClaudeMd: chkClaudeMd.input.checked,
+            customText: customTextArea.value,
+          });
+          try {
+            const saved = await call("gui.config.save", {
+              providerKind: providerSelect.value,
+              baseUrl: baseUrlInput.value.trim(),
+              model: modelInput.value.trim(),
+              apiKeyInput: keyInput.value.trim(),
+            });
+            state.providerConfig = saved;
+            if (state.workspace) {
+              state.workspace.model = saved.model || state.workspace.model;
+            }
+            renderHeader();
+            modal.close("save");
+            showToast(
+              saved.apiKeyResolved
+                ? `Saved (${saved.providerKind} / ${saved.model})`
+                : `Saved (${saved.providerKind} / ${saved.model}) — API key unresolved`,
+              { kind: saved.apiKeyResolved ? "info" : "error" },
+            );
+          } catch (error) {
+            showToast(describeError(error), { kind: "error" });
+          }
+        },
+      },
+    ],
+  });
+
+  if (providerSelect && baseUrlInput && modelInput && keyInput) {
+    providerSelect.addEventListener("change", () => {
+      if (providerSelect.value === "opencode") {
+        baseUrlInput.value = "https://opencode.ai/zen/v1";
+        if (!modelInput.value || modelInput.value === "gpt-4o-mini" || modelInput.value === "deepseek-v4.1-flash") {
+          modelInput.value = "subq-savant-1.4-free";
+        }
+        if (!keyInput.value || keyInput.value.startsWith("env:") || keyInput.value === "opencode:opencode-go") {
+          keyInput.value = "opencode:opencode";
+        }
+      } else if (providerSelect.value === "opencode-go") {
+        baseUrlInput.value = "https://opencode.ai/zen/go/v1";
+        if (!modelInput.value || modelInput.value === "gpt-4o-mini" || modelInput.value === "subq-savant-1.4-free") {
+          modelInput.value = "deepseek-v4.1-flash";
+        }
+        if (!keyInput.value || keyInput.value.startsWith("env:") || keyInput.value === "opencode:opencode") {
+          keyInput.value = "opencode:opencode-go";
+        }
+      } else if (providerSelect.value === "anthropic") {
+        baseUrlInput.value = "https://api.anthropic.com";
+        if (keyInput.value === "opencode:opencode" || keyInput.value === "opencode:opencode-go") {
+          keyInput.value = "env:ANTHROPIC_API_KEY";
+        }
+      } else {
+        baseUrlInput.value = "https://api.openai.com/v1";
+        if (keyInput.value === "opencode:opencode" || keyInput.value === "opencode:opencode-go") {
+          keyInput.value = "env:OPENAI_API_KEY";
+        }
+      }
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Session branching / fork / labels / context_edit pruning
+// ---------------------------------------------------------------------------
+
+async function branchSession(entryId) {
+  if (!state.activeSessionId || !entryId) return;
+  try {
+    await call("session.branch", { sessionId: state.activeSessionId, entryId });
+    showToast("Branched here; the active leaf moved to this message");
+    await loadActiveSession({ seen: false });
+    await refreshSessionsNow();
+  } catch (error) {
+    showToast(describeError(error), { kind: "error" });
+  }
+}
+
+async function forkSession(entryId = "") {
+  if (!state.activeSessionId) return;
+  const params = { sessionId: state.activeSessionId };
+  if (entryId) params.entryId = entryId;
+  try {
+    const result = await call("session.fork", params);
+    showToast("Session forked");
+    await refreshSessionsNow();
+    if (result?.sessionId) await selectSession(result.sessionId);
+  } catch (error) {
+    showToast(describeError(error), { kind: "error" });
+  }
+}
+
+function labelEntry(entryId) {
+  if (!state.activeSessionId || !entryId) return;
+  formModal({
+    title: "Label entry",
+    subtitle: entryId,
+    fields: [
+      {
+        name: "note",
+        label: "Label",
+        placeholder: "e.g. keep for the final summary",
+        required: true,
+      },
+    ],
+    submitLabel: "Add label",
+    onSubmit: async (values) => {
+      await call("gui.session.label", {
+        sessionId: state.activeSessionId,
+        targetId: entryId,
+        note: values.note,
+      });
+      showToast("Label added");
+      await loadActiveSession({ seen: false });
+    },
+  });
+}
+
+async function pruneEntry(entryId) {
+  if (!state.activeSessionId || !entryId) return;
+  const ok = await confirmDialog({
+    title: "Prune from context?",
+    message:
+      "The entry stays in the session log, but it is excluded from the model context from now on (context_edit).",
+    details: entryId,
+    confirmLabel: "Prune",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await call("gui.context.prune", {
+      sessionId: state.activeSessionId,
+      targetId: entryId,
+      exclude: true,
+    });
+    showToast("Pruned from context");
+    await loadActiveSession({ seen: false });
+  } catch (error) {
+    showToast(describeError(error), { kind: "error" });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Task operations (checkbox, bulk bar, per-task menu, create/import)
+// ---------------------------------------------------------------------------
+
+function parseList(text) {
+  return String(text || "")
+    .split(/[,\n]/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+async function applyTaskPlan(taskId, plan) {
+  return attempt("task.status", {
+    taskId,
+    status: plan.status,
+    complete: Boolean(plan.complete),
+    actor: "user",
+    reason: plan.reason || "GUI action",
+  });
+}
+
+async function runTaskAction(actionId, task) {
+  const action = TASK_ACTIONS.find((item) => item.id === actionId);
+  const plan = taskActionPlan(actionId, task);
+  if (!plan) {
+    showToast(`${action?.label || actionId} does not apply to ${task.id}`, { kind: "info" });
+    return;
+  }
+  if (actionId === "cancel" || actionId === "takeover") {
+    const ok = await confirmDialog({
+      title: `${action.label} ${task.id}?`,
+      message:
+        actionId === "cancel"
+          ? `${task.title || task.id} will be cancelled.`
+          : `${task.title || task.id} will be marked done as a manual takeover.`,
+      confirmLabel: action.label,
+      danger: actionId === "cancel",
+    });
+    if (!ok) return;
+  }
+  const result = await applyTaskPlan(task.id, plan);
+  if (!result.ok) showToast(describeError(result.error), { kind: "error" });
+  await refreshTasksNow();
+}
+
+async function runBulkTaskAction(actionId, taskIds) {
+  const action = TASK_ACTIONS.find((item) => item.id === actionId);
+  const tasks = taskIds.map((id) => state.tasks.find((task) => task.id === id)).filter(Boolean);
+  const { applicable, skipped } = planBulkAction(actionId, tasks);
+  if (applicable.length === 0) {
+    showToast(`No selected task supports ${action?.label || actionId}`, { kind: "info" });
+    return;
+  }
+  if (actionId === "cancel") {
+    const ok = await confirmDialog({
+      title: `Cancel ${applicable.length} task${applicable.length === 1 ? "" : "s"}?`,
+      message: "Cancelled tasks stop being scheduled.",
+      confirmLabel: "Cancel tasks",
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  let failed = 0;
+  for (const { task, plan } of applicable) {
+    const result = await applyTaskPlan(task.id, plan);
+    if (!result.ok) failed += 1;
+  }
+  await refreshTasksNow();
+  tasksView.clearSelection();
+  showToast(
+    `${action?.label || actionId}: ${applicable.length - failed} updated${
+      skipped.length ? ` · ${skipped.length} skipped` : ""
+    }${failed ? ` · ${failed} failed` : ""}`,
+    { kind: failed ? "error" : "info" },
+  );
+}
+
+async function toggleTask(task, done) {
+  const plan = toggleTaskPlan(task, done);
+  if (!plan) {
+    await refreshTasksNow();
+    return;
+  }
+  const result = await applyTaskPlan(task.id, plan);
+  if (!result.ok) showToast(describeError(result.error), { kind: "error" });
+  await refreshTasksNow();
+}
+
+function openTaskForm({ parent = null, task = null } = {}) {
+  const editing = Boolean(task);
+  const fields = [
+    { name: "title", label: "Title", required: true, value: task?.title || "" },
+    {
+      name: "priority",
+      label: "Priority",
+      type: "number",
+      value: task?.priority ?? 0,
+      min: 0,
+      max: 9,
+    },
+    {
+      name: "labels",
+      label: "Labels",
+      placeholder: "comma separated",
+      value: (task?.labels || []).join(", "),
+    },
+  ];
+  if (!editing) {
+    fields.splice(
+      1,
+      0,
+      {
+        name: "projectId",
+        label: "Project",
+        type: "select",
+        value: parent ? parent.projectId || "" : activeProjectId() || "",
+        options: [
+          { value: "", label: "(no project)" },
+          ...state.projects.map((project) => ({ value: project.id, label: project.title })),
+        ],
+      },
+      {
+        name: "parentId",
+        label: "Parent task",
+        type: "select",
+        value: parent?.id || "",
+        options: [
+          { value: "", label: "(root task)" },
+          ...state.tasks.map((item) => ({
+            value: item.id,
+            label: `${item.id} · ${truncate(item.title || "", 40)}`,
+          })),
+        ],
+      },
+    );
+    fields.push(
+      {
+        name: "dependsOn",
+        label: "Depends on",
+        placeholder: "comma separated task ids",
+      },
+      {
+        name: "spec",
+        label: "Spec",
+        type: "textarea",
+        rows: 3,
+        placeholder: "Free text or a JSON object",
+      },
+    );
+  }
+  formModal({
+    title: editing ? `Edit ${task.id}` : parent ? `New child of ${parent.id}` : "New task",
+    fields,
+    submitLabel: editing ? "Update" : "Create",
+    onSubmit: async (values) => {
+      if (editing) {
+        const params = { taskId: task.id, title: values.title };
+        params.priority = Number(values.priority) || 0;
+        params.labels = parseList(values.labels);
+        await call("task.update", params);
+        showToast(`Updated ${task.id}`);
+      } else {
+        const params = { title: values.title, priority: Number(values.priority) || 0 };
+        if (values.projectId) params.projectId = values.projectId;
+        if (values.parentId) params.parentId = values.parentId;
+        const labels = parseList(values.labels);
+        if (labels.length) params.labels = labels;
+        const dependencies = parseList(values.dependsOn);
+        if (dependencies.length) params.dependsOn = dependencies;
+        if (String(values.spec || "").trim()) {
+          try {
+            params.spec = JSON.parse(values.spec);
+          } catch {
+            params.spec = { text: values.spec };
+          }
+        }
+        const created = await call("task.create", params);
+        showToast(`Created ${created.id}`);
+      }
+      await refreshTasksNow();
+    },
+  });
+}
+
+function openTaskImport() {
+  formModal({
+    title: "Import Markdown cards",
+    subtitle: "Each card starts with a heading such as “## T-10 Title” and may declare “Depends on: T-1”.",
+    width: "560px",
+    fields: [
+      {
+        name: "markdown",
+        label: "Markdown",
+        type: "textarea",
+        rows: 14,
+        required: true,
+        placeholder: "## T-10 First card\nDepends on: T-1\n\nBody…",
+      },
+      {
+        name: "overwrite",
+        label: "Overwrite tasks with the same id",
+        type: "checkbox",
+        value: false,
+      },
+    ],
+    submitLabel: "Import",
+    onSubmit: async (values) => {
+      const result = await call("task.import", {
+        markdown: values.markdown,
+        overwrite: Boolean(values.overwrite),
+      });
+      if (!result.ok && result.errors?.length) {
+        throw new Error(result.errors.join("\n"));
+      }
+      showToast(`Imported ${result.importedIds?.length || 0} task(s)`);
+      if (result.errors?.length) {
+        showToast(`${result.errors.length} card(s) had errors`, { kind: "error" });
+      }
+      await refreshTasksNow();
+    },
+  });
+}
+
+function taskMenu(task, anchor) {
+  const actions = TASK_ACTIONS.filter((action) => taskActionPlan(action.id, task));
+  openMenu(anchor, [
+    { heading: `${task.id} · ${task.status}` },
+    ...actions.map((action) => ({
+      label: action.label,
+      icon: action.icon,
+      danger: action.danger,
+      onSelect: () => runTaskAction(action.id, task),
+    })),
+    "separator",
+    { label: "Edit…", icon: "✎", onSelect: () => openTaskForm({ task }) },
+    { label: "New child…", icon: "＋", onSelect: () => openTaskForm({ parent: task }) },
+    {
+      label: "Delete",
+      icon: "⌫",
+      danger: true,
+      onSelect: async () => {
+        const ok = await confirmDialog({
+          title: `Delete ${task.id}?`,
+          message: "The task file is removed. This cannot be undone.",
+          confirmLabel: "Delete",
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await call("task.delete", { taskId: task.id });
+          await refreshTasksNow();
+        } catch (error) {
+          showToast(describeError(error), { kind: "error" });
+        }
+      },
+    },
+  ]);
+}
+
+// ---------------------------------------------------------------------------
+// Pinned group ordering
+// ---------------------------------------------------------------------------
+
+async function reorderPinned(kind, fromId, toId) {
+  try {
+    if (kind === "session") {
+      const ids = state.graphNodes
+        .filter((item) => item.pinned)
+        .sort((a, b) => (a.pinOrder || 0) - (b.pinOrder || 0))
+        .map((item) => item.sessionId);
+      const ordered = reorderIds(ids, fromId, toId);
+      for (const [index, id] of ordered.entries()) {
+        await call("session.pin", { sessionId: id, pinned: true, order: index + 1 });
+      }
+    } else {
+      const ids = state.projects
+        .filter((item) => item.pinned)
+        .sort((a, b) => (a.pinOrder || 0) - (b.pinOrder || 0))
+        .map((item) => item.id);
+      const ordered = reorderIds(ids, fromId, toId);
+      for (const [index, id] of ordered.entries()) {
+        await call("project.pin", { projectId: id, pinned: true, order: index + 1 });
+      }
+    }
+    await refreshSessionsNow();
+  } catch (error) {
+    showToast(describeError(error), { kind: "error" });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Approvals
+// ---------------------------------------------------------------------------
+
+async function decideApproval(approvalId, decision) {
+  await call("approval.decide", { approvalId, decision });
+  await refreshEscalationsNow();
+}
+
+function openApprovalModal(request) {
+  if (!request) return;
+  const body = h("div", { class: "approval-body" });
+  if (request.reason) body.append(h("div", { class: "card-question", text: request.reason }));
+  body.append(
+    h("div", { class: "approval-meta" },
+      request.tool ? h("span", { class: "chip", text: request.tool }) : null,
+      request.sessionId ? h("span", { class: "chip muted", text: request.sessionId }) : null,
+      h("span", { class: "chip muted", text: request.id }),
+    ),
+  );
+  if (request.arguments) {
+    body.append(
+      h("pre", { class: "json" },
+        h("code", { text: JSON.stringify(request.arguments, null, 2) }),
+      ),
+    );
+  }
+  const modal = openModal({
+    title: "Approval required",
+    subtitle: "A destructive or privileged operation is waiting.",
+    className: "approval-modal",
+    body,
+    actions: [
+      {
+        label: "Deny",
+        className: "ghost small",
+        onSelect: async () => {
+          await decideApproval(request.id, "denied");
+          modal.close();
+        },
+      },
+      {
+        label: "Approve (Session)",
+        className: "primary small",
+        autofocus: true,
+        onSelect: async () => {
+          await decideApproval(request.id, "approved");
+          modal.close();
+        },
+      },
+      ...(request.arguments?.folder
+        ? [
+            {
+              label: "Always Allow Folder",
+              className: "primary small",
+              onSelect: async () => {
+                const folder = String(request.arguments.folder);
+                const sid = request.sessionId || state.activeSessionId;
+                if (sid && folder) {
+                  const pref = (state.sessionPrefs && state.sessionPrefs[sid]) || {};
+                  const baseFolders = Array.isArray(pref.folders) && pref.folders.length > 0
+                    ? pref.folders
+                    : sessionFoldersList();
+                  const readDirs = [...new Set([...(pref.readDirs || baseFolders), folder])];
+                  const isWrite = request.tool === "write" || request.tool === "edit";
+                  const writeDirs = isWrite
+                    ? [...new Set([...(pref.writeDirs || baseFolders), folder])]
+                    : pref.writeDirs;
+                  saveSessionPref(sid, {
+                    ...pref,
+                    readDirs,
+                    ...(writeDirs ? { writeDirs } : {}),
+                  });
+                }
+                await decideApproval(request.id, "approved");
+                modal.close();
+                showToast(`Permanently allowed folder: ${folder}`);
+              },
+            },
+          ]
+        : []),
+      { label: "Later", className: "ghost small", onSelect: () => modal.close("later") },
+    ],
+  });
+}
+
+function maybeOpenApproval() {
+  const next = state.approvals.find((request) => !seenApprovalIds.has(request.id));
+  if (!next) return;
+  seenApprovalIds.add(next.id);
+  openApprovalModal(next);
+}
+
+// ---------------------------------------------------------------------------
+// Composer
+// ---------------------------------------------------------------------------
+
+function currentAttachments(sessionId = state.activeSessionId) {
+  if (!sessionId) return [];
+  if (!state.sessionAttachments) state.sessionAttachments = {};
+  return state.sessionAttachments[sessionId] || [];
+}
+
+function setAttachments(paths, sessionId = state.activeSessionId) {
+  if (!sessionId) return;
+  if (!state.sessionAttachments) state.sessionAttachments = {};
+  state.sessionAttachments[sessionId] = [
+    ...new Set((paths || []).map((item) => String(item || "").trim()).filter(Boolean)),
+  ];
+  renderAttachments();
+  saveCurrentSessionUiState(sessionId);
+}
+
+function renderAttachments() {
+  const box = $("composer-attachments");
+  if (!box) return;
+  const list = currentAttachments();
+  if (list.length === 0) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  box.hidden = false;
+  box.replaceChildren(
+    ...list.map((filePath, index) =>
+      h(
+        "span",
+        { class: "attachment-chip", title: filePath },
+        h("span", { class: "attachment-chip-name", text: `📎 ${basename(filePath)}` }),
+        h("button", {
+          type: "button",
+          class: "attachment-chip-remove",
+          title: "Remove attachment",
+          "aria-label": `Remove ${basename(filePath)}`,
+          text: "×",
+          onClick: () => {
+            const next = [...list];
+            next.splice(index, 1);
+            setAttachments(next);
+          },
+        }),
+      ),
+    ),
+  );
+}
+
+async function pickAttachments() {
+  if (!state.activeSessionId) {
+    showToast("Select a session first", { kind: "info" });
+    return;
+  }
+  const res = await attempt("gui.file.pick", {
+    title: "Select files to attach",
+    initialDir: sessionFolderPath() || state.workspace?.workspace || "",
+    multiple: true,
+  });
+  if (res.ok && Array.isArray(res.value?.paths) && res.value.paths.length > 0) {
+    setAttachments([...currentAttachments(), ...res.value.paths]);
+  } else if (!res.ok) {
+    showToast(describeError(res.error), { kind: "error" });
+  }
+}
+
+const SLASH_COMMANDS = [
+  { cmd: "/help", desc: "Show available slash commands", takesArgs: false },
+  { cmd: "/new", desc: "Create a new session", takesArgs: false },
+  { cmd: "/attach", desc: "Attach one or more files to the prompt", takesArgs: false },
+  { cmd: "/folder", desc: "Manage session folders (/folder or /folder add <path>)", takesArgs: true },
+  { cmd: "/permissions", desc: "Open Read/Write folder permissions tree", takesArgs: false },
+  { cmd: "/mode", desc: "Switch mode: /mode build | /mode plan", takesArgs: true },
+  { cmd: "/model", desc: "Set active session model: /model <name>", takesArgs: true },
+  { cmd: "/models", desc: "List available models from the active provider", takesArgs: false },
+  { cmd: "/provider", desc: "Set provider: /provider <opencode|opencode-go|openai|anthropic>", takesArgs: true },
+  { cmd: "/mcp", desc: "MCP subcommands: /mcp <list|enable|disable|register> ...", takesArgs: true },
+  { cmd: "/skill", desc: "Skill subcommands: /skill <list|load <name>>", takesArgs: true },
+  { cmd: "/settings", desc: "Open provider settings dialog", takesArgs: false },
+  { cmd: "/clear", desc: "Clear composer draft and attachments", takesArgs: false },
+  { cmd: "/cancel", desc: "Cancel the currently running agent turn", takesArgs: false },
+];
+
+let slashSelection = 0;
+
+function matchingSlashCommands(text) {
+  const trimmed = String(text || "").trimStart();
+  if (!trimmed.startsWith("/") || trimmed.includes("\n")) return [];
+  const firstToken = trimmed.split(/\s+/)[0].toLowerCase();
+  if (trimmed.includes(" ")) {
+    return SLASH_COMMANDS.filter((item) => item.cmd === firstToken);
+  }
+  return SLASH_COMMANDS.filter((item) => item.cmd.startsWith(firstToken));
+}
+
+function hideSlashMenu() {
+  const menu = $("slash-menu");
+  if (!menu) return;
+  menu.hidden = true;
+  menu.replaceChildren();
+}
+
+function applySlashSuggestion(item, { executeIfNoArgs = false } = {}) {
+  const input = $("composer-input");
+  if (!input || !item) return;
+  hideSlashMenu();
+  if (!item.takesArgs && executeIfNoArgs) {
+    input.value = "";
+    autosizeComposer();
+    runSlashCommand(item.cmd);
+    return;
+  }
+  input.value = item.takesArgs ? `${item.cmd} ` : item.cmd;
+  autosizeComposer();
+  input.focus();
+}
+
+function renderSlashMenu() {
+  const menu = $("slash-menu");
+  const input = $("composer-input");
+  if (!menu || !input) return;
+  const matches = matchingSlashCommands(input.value);
+  if (matches.length === 0) {
+    hideSlashMenu();
+    return;
+  }
+  if (slashSelection >= matches.length) slashSelection = 0;
+  menu.hidden = false;
+  menu.replaceChildren(
+    ...matches.map((item, idx) =>
+      h(
+        "button",
+        {
+          type: "button",
+          class: `slash-item${idx === slashSelection ? " active" : ""}`,
+          role: "option",
+          "aria-selected": String(idx === slashSelection),
+          onMouseDown: (event) => {
+            event.preventDefault();
+            applySlashSuggestion(item, { executeIfNoArgs: true });
+          },
+        },
+        h("span", { class: "slash-cmd", text: item.cmd }),
+        h("span", { class: "slash-desc", text: item.desc }),
+      ),
+    ),
+  );
+}
+
+async function runSlashCommand(rawText) {
+  const trimmed = String(rawText || "").trim();
+  const spaceIdx = trimmed.search(/\s/);
+  const cmd = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase();
+  const arg = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
+
+  if (cmd === "/help") {
+    const lines = SLASH_COMMANDS.map((c) => `${c.cmd} — ${c.desc}`).join("\n");
+    chat.appendNoticeEvent({ name: "commands", text: lines });
+    return true;
+  }
+  if (cmd === "/new") {
+    openNewSessionDialog({ projectId: activeProjectId() });
+    return true;
+  }
+  if (cmd === "/attach") {
+    await pickAttachments();
+    return true;
+  }
+  if (cmd === "/settings") {
+    await openSettingsDialog();
+    return true;
+  }
+  if (cmd === "/clear") {
+    const input = $("composer-input");
+    if (input) {
+      input.value = "";
+      autosizeComposer();
+    }
+    setAttachments([]);
+    saveCurrentSessionUiState();
+    showToast("Cleared composer and attachments");
+    return true;
+  }
+  if (cmd === "/cancel") {
+    if (!state.activeSessionId) return true;
+    const res = await attempt("agent.cancel", { sessionId: state.activeSessionId });
+    if (res.ok) showToast("Cancellation requested");
+    else showToast(describeError(res.error), { kind: "error" });
+    return true;
+  }
+  if (cmd === "/folder") {
+    if (!state.activeSessionId) {
+      showToast("Select a session first", { kind: "info" });
+      return true;
+    }
+    if (arg.toLowerCase().startsWith("add ")) {
+      const folder = arg.slice(4).trim();
+      if (folder) {
+        const folders = [...new Set([...sessionFoldersList(), folder])];
+        const pref = currentSessionPref() || {};
+        saveSessionPref(state.activeSessionId, { ...pref, cwd: folders[0], folders });
+        renderHeader();
+        showToast(`Added folder: ${folder}`);
+        return true;
+      }
+    }
+    openSessionFoldersDialog();
+    return true;
+  }
+  if (cmd === "/permissions") {
+    await openPermissionsDialog();
+    return true;
+  }
+  if (cmd === "/mode") {
+    if (!state.activeSessionId) {
+      showToast("Select a session first", { kind: "info" });
+      return true;
+    }
+    const nextMode =
+      arg.toLowerCase() === "plan" || arg.toLowerCase() === "build"
+        ? arg.toLowerCase()
+        : sessionModeLabel().toLowerCase() === "plan"
+          ? "build"
+          : "plan";
+    const pref = currentSessionPref() || {};
+    saveSessionPref(state.activeSessionId, { ...pref, mode: nextMode });
+    renderHeader();
+    showToast(`Mode set to ${nextMode}`);
+    return true;
+  }
+  if (cmd === "/model") {
+    if (!state.activeSessionId) {
+      showToast("Select a session first", { kind: "info" });
+      return true;
+    }
+    if (!arg) {
+      showToast(`Current model: ${sessionModelLabel()}`);
+      return true;
+    }
+    const pref = currentSessionPref() || {};
+    saveSessionPref(state.activeSessionId, { ...pref, model: arg });
+    renderHeader();
+    showToast(`Model set to ${arg}`);
+    return true;
+  }
+  if (cmd === "/models") {
+    const provider = sessionProviderLabel();
+    const res = await attempt("gui.models.list", { provider });
+    if (!res.ok) {
+      showToast(describeError(res.error), { kind: "error" });
+      return true;
+    }
+    const models = res.value?.models || [];
+    const currentModel = sessionModelLabel();
+    if (!res.value?.ok && models.length === 0) {
+      chat.appendNoticeEvent({
+        name: `models (${provider})`,
+        text: `Failed to fetch models: ${res.value?.error || "unknown error"}\nCurrent model: ${currentModel}`,
+      });
+      return true;
+    }
+    const text =
+      models.length === 0
+        ? `(no models returned)\nCurrent model: ${currentModel}`
+        : `Current: ${currentModel}\n\n${models.map((m) => `- ${m}`).join("\n")}`;
+    chat.appendNoticeEvent({ name: `models (${res.value?.providerKind || provider})`, text });
+    return true;
+  }
+  if (cmd === "/provider") {
+    if (!state.activeSessionId) {
+      showToast("Select a session first", { kind: "info" });
+      return true;
+    }
+    const valid = ["opencode", "opencode-go", "openai", "anthropic"];
+    const nextProvider = arg.toLowerCase();
+    if (!valid.includes(nextProvider)) {
+      showToast(`Providers: ${valid.join(", ")}`, { kind: "info" });
+      return true;
+    }
+    const pref = currentSessionPref() || {};
+    saveSessionPref(state.activeSessionId, { ...pref, provider: nextProvider });
+    renderHeader();
+    showToast(`Provider set to ${nextProvider}`);
+    return true;
+  }
+  if (cmd === "/mcp") {
+    const parts = arg ? arg.match(/(?:[^\s"]+|"[^"]*")+/g) || [] : [];
+    const stripQuotes = (s) => s.replace(/^"(.*)"$/, "$1");
+    const sub = (parts[0] || "list").toLowerCase();
+    if (sub === "list") {
+      const res = await attempt("mcp.list");
+      if (!res.ok) {
+        showToast(describeError(res.error), { kind: "error" });
+        return true;
+      }
+      const servers = res.value?.servers || [];
+      const text =
+        servers.length === 0
+          ? "(no MCP servers configured)"
+          : servers
+              .map(
+                (s) =>
+                  `${s.name} [${s.transport}] ${s.enabled ? "enabled" : "disabled"}${s.toolCount ? ` (${s.toolCount} tools)` : ""}`,
+              )
+              .join("\n");
+      chat.appendNoticeEvent({ name: "mcp", text });
+      return true;
+    }
+    if (sub === "enable" || sub === "disable") {
+      const server = stripQuotes(parts[1] || "");
+      if (!server) {
+        showToast(`Usage: /mcp ${sub} <server>`, { kind: "info" });
+        return true;
+      }
+      const res = await attempt(`mcp.${sub}`, { server });
+      if (res.ok) {
+        showToast(`MCP ${server} ${sub}d`);
+        await refreshWorkspaceData();
+      } else {
+        showToast(describeError(res.error), { kind: "error" });
+      }
+      return true;
+    }
+    if (sub === "register") {
+      const name = stripQuotes(parts[1] || "");
+      const target = stripQuotes(parts[2] || "");
+      const extraArgs = parts.slice(3).map(stripQuotes);
+      if (!name || !target) {
+        showToast("Usage: /mcp register <name> <command-or-url> [args...]", {
+          kind: "info",
+        });
+        return true;
+      }
+      const params =
+        target.startsWith("http://") || target.startsWith("https://")
+          ? { name, url: target, enable: true }
+          : { name, command: target, args: extraArgs, enable: true };
+      const res = await attempt("mcp.register", params);
+      if (res.ok) {
+        showToast(`Registered & enabled MCP: ${name}`);
+        await refreshWorkspaceData();
+      } else {
+        showToast(describeError(res.error), { kind: "error" });
+      }
+      return true;
+    }
+    showToast("Usage: /mcp <list|enable|disable|register>", { kind: "info" });
+    return true;
+  }
+  if (cmd === "/skill") {
+    const parts = arg ? arg.match(/(?:[^\s"]+|"[^"]*")+/g) || [] : [];
+    const stripQuotes = (s) => s.replace(/^"(.*)"$/, "$1");
+    const sub = (parts[0] || "list").toLowerCase();
+    if (sub === "list") {
+      const res = await attempt("skill.list");
+      if (!res.ok) {
+        showToast(describeError(res.error), { kind: "error" });
+        return true;
+      }
+      const skills = res.value?.skills || [];
+      const text =
+        skills.length === 0
+          ? "(no skills found)"
+          : skills.map((s) => `- ${s.name}: ${s.description || ""}`).join("\n");
+      chat.appendNoticeEvent({ name: "skills", text });
+      return true;
+    }
+    if (sub === "load") {
+      const name = stripQuotes(parts[1] || "");
+      if (!name) {
+        showToast("Usage: /skill load <name>", { kind: "info" });
+        return true;
+      }
+      const res = await attempt("skill.load", { name });
+      if (!res.ok) {
+        showToast(describeError(res.error), { kind: "error" });
+        return true;
+      }
+      chat.appendNoticeEvent({ name: `skill:${name}`, text: res.value?.content || "" });
+      return true;
+    }
+    showToast("Usage: /skill <list|load <name>>", { kind: "info" });
+    return true;
+  }
+  showToast(`Unknown command: ${cmd} (type /help)`, { kind: "info" });
+  return true;
+}
+
+function autosizeComposer() {
+  const input = $("composer-input");
+  input.style.height = "auto";
+  input.style.height = `${Math.min(220, Math.max(38, input.scrollHeight))}px`;
+}
+
+function hideHistoryMenu() {
+  const menu = $("history-menu");
+  if (!menu) return;
+  menu.hidden = true;
+  menu.replaceChildren();
+}
+
+function toggleHistoryMenu() {
+  const menu = $("history-menu");
+  const input = $("composer-input");
+  if (!menu || !input) return;
+  if (!menu.hidden) {
+    hideHistoryMenu();
+    return;
+  }
+  hideSlashMenu();
+  const items = loadInputHistory();
+  const header = h(
+    "div",
+    { class: "history-head" },
+    h("span", { text: `Input history (${items.length})` }),
+    items.length > 0
+      ? h("button", {
+          type: "button",
+          class: "ghost tiny-chip",
+          text: "Clear",
+          onClick: (event) => {
+            event.stopPropagation();
+            saveInputHistory([]);
+            toggleHistoryMenu();
+          },
+        })
+      : null,
+  );
+  const rows =
+    items.length > 0
+      ? items.map((entry) =>
+          h(
+            "button",
+            {
+              type: "button",
+              class: "history-item",
+              title: entry,
+              onClick: () => {
+                input.value = entry;
+                autosizeComposer();
+                saveCurrentSessionUiState();
+                hideHistoryMenu();
+                input.focus();
+              },
+            },
+            h("span", { class: "history-item-text", text: entry.replace(/\s+/g, " ") }),
+          ),
+        )
+      : [h("div", { class: "history-empty", text: "No input history yet." })];
+  menu.replaceChildren(header, ...rows);
+  menu.hidden = false;
+}
+
+async function submitComposer(steer = false) {
+  const input = $("composer-input");
+  const text = input.value.trim();
+  const attachments = currentAttachments();
+  if ((!text && attachments.length === 0) || !state.activeSessionId) return;
+  if (text) recordInputHistory(text);
+  hideHistoryMenu();
+
+  if (!steer && text.startsWith("/") && attachments.length === 0) {
+    hideSlashMenu();
+    input.value = "";
+    autosizeComposer();
+    saveCurrentSessionUiState();
+    await runSlashCommand(text);
+    return;
+  }
+
+  if (!steer && sending) {
+    showToast("A run is already in progress; use Steer", { kind: "info" });
+    return;
+  }
+  hideSlashMenu();
+  input.value = "";
+  autosizeComposer();
+  const sessionId = state.activeSessionId;
+
+  const displayText =
+    attachments.length > 0
+      ? `${attachments.map((p) => `[Attached: ${p}]`).join("\n")}${text ? `\n\n${text}` : ""}`
+      : text;
+
+  const folders = sessionFoldersList();
+  const autoCfg = loadAutoContext();
+  const contextBlocks = [];
+  if (autoCfg.includeSessionInfo) {
+    const title =
+      state.activeSession?.info?.purpose ||
+      state.activeSession?.session?.title ||
+      sessionId;
+    contextBlocks.push(
+      `[Session info]\ntitle: ${title}\nprovider: ${sessionProviderLabel()}\nmodel: ${sessionModelLabel()}`,
+    );
+  }
+  if (autoCfg.includeMode) {
+    const mode = sessionModeLabel();
+    const writable = currentSessionPref()?.writableDir || "";
+    contextBlocks.push(
+      `[Session mode]\nmode: ${mode}${mode.toLowerCase() === "plan" && writable ? `\nwritableDir: ${writable}` : ""}`,
+    );
+  }
+  if (autoCfg.includeWorkspaceFolders && folders.length > 0) {
+    contextBlocks.push(`[Session folders]\n${folders.map((f) => `- ${f}`).join("\n")}`);
+  }
+  if (autoCfg.includeAttachments && attachments.length > 0) {
+    contextBlocks.push(`[Attached files]\n${attachments.map((f) => `- ${f}`).join("\n")}`);
+  }
+  if (autoCfg.includeTimestamp) {
+    contextBlocks.push(`[Timestamp]\n${new Date().toLocaleString()}`);
+  }
+  if (autoCfg.includeClaudeMd) {
+    const claudeRes = await attempt("gui.claude_md.read", {
+      dir: sessionFolderPath() || state.workspace?.workspace || "",
+    });
+    if (claudeRes.ok && claudeRes.value?.found && claudeRes.value?.content) {
+      contextBlocks.push(
+        `[CLAUDE.md (${claudeRes.value.path})]\n${claudeRes.value.content}`,
+      );
+    }
+  }
+  if (autoCfg.customText && autoCfg.customText.trim()) {
+    contextBlocks.push(autoCfg.customText.trim());
+  }
+  const promptBody =
+    contextBlocks.length > 0
+      ? `${contextBlocks.join("\n\n")}\n\n${text || "Please inspect the attached files."}`
+      : text;
+
+  setAttachments([], sessionId);
+
+  if (steer) {
+    const result = await attempt("agent.steer", { text: promptBody, sessionId });
+    if (result.ok) {
+      chat.appendNoticeEvent({ name: "steering", text: displayText });
+      showToast("Steering message queued");
+    } else {
+      showToast(describeError(result.error), { kind: "error" });
+    }
+    return;
+  }
+
+  chat.appendModel({
+    kind: "message",
+    role: "user",
+    roleLabel: "User",
+    blocks: [{ type: "text", text: displayText }],
+    model: "",
+    usage: null,
+    ts: new Date().toISOString(),
+    id: "",
+    text: displayText,
+  });
+  const pendingModel = sessionModelLabel();
+  chat.showPending(
+    pendingModel && pendingModel !== "default"
+      ? `Waiting for ${sessionProviderLabel()}/${pendingModel}…`
+      : "Waiting for response…",
+  );
+  sending = true;
+  renderBadges();
+  let pendingError = null;
+  let deliveredNotice = false;
+  try {
+    const promptParams = { prompt: promptBody, sessionId };
+    const allowedDirs = [...folders];
+    if (
+      currentSessionPref()?.mode === "plan" &&
+      currentSessionPref()?.writableDir
+    ) {
+      allowedDirs.push(currentSessionPref().writableDir);
+    }
+    if (allowedDirs.length > 0) {
+      promptParams.allowedDirs = [...new Set(allowedDirs)];
+    }
+    const globalPerm = loadGlobalPermissions();
+    const projId = activeProjectId();
+    const projPerm = loadProjectSettings(projId);
+    const readDirs =
+      Array.isArray(pref?.readDirs) && pref.readDirs.length > 0
+        ? pref.readDirs
+        : projPerm.readDirs.length > 0
+          ? projPerm.readDirs
+          : globalPerm.readDirs;
+    const writeDirs =
+      Array.isArray(pref?.writeDirs) && pref.writeDirs.length > 0
+        ? pref.writeDirs
+        : String(pref?.mode || "").toLowerCase() === "plan" && pref?.writableDir
+          ? [pref.writableDir]
+          : projPerm.writeDirs.length > 0
+            ? projPerm.writeDirs
+            : globalPerm.writeDirs;
+    const denyDirs = [
+      ...new Set([
+        ...(globalPerm.denyDirs || []),
+        ...(projPerm.denyDirs || []),
+        ...(Array.isArray(pref?.denyDirs) ? pref.denyDirs : []),
+      ]),
+    ];
+    if (readDirs.length > 0) {
+      promptParams.allowedReadDirs = [...new Set([...readDirs, ...folders])];
+    }
+    if (writeDirs.length > 0) {
+      promptParams.allowedWriteDirs = [...new Set(writeDirs)];
+    }
+    if (denyDirs.length > 0) {
+      promptParams.deniedDirs = denyDirs;
+    }
+    const pref = currentSessionPref();
+    const selectedModel = sessionModelLabel();
+    if (selectedModel && selectedModel !== "default") {
+      promptParams.model = selectedModel;
+    }
+    if (pref?.provider) {
+      promptParams.provider = pref.provider;
+    }
+    if (pref?.apiKeySpec) {
+      promptParams.apiKeySpec = pref.apiKeySpec;
+    }
+    const promptResult = await call("agent.prompt", promptParams, { timeoutMs: 30 * 60 * 1000 });
+    if (promptResult?.status === "error" || promptResult?.error) {
+      pendingError = {
+        message: promptResult.error || "Agent run failed",
+        detail: promptResult,
+      };
+    }
+  } catch (error) {
+    if (error.code === RPC_ERROR_CODES.UNSUPPORTED) {
+      const fallback = await attempt("session.send", { sessionId, message: promptBody });
+      if (fallback.ok) {
+        deliveredNotice = true;
+      } else {
+        pendingError = { message: describeError(fallback.error), detail: fallback.error?.data || null };
+      }
+    } else if (error.code === RPC_ERROR_CODES.BUSY) {
+      pendingError = { message: "The agent is already running. Use Steer to inject a message.", detail: error.data || null };
+    } else {
+      pendingError = { message: describeError(error), detail: error.data || null };
+    }
+  } finally {
+    sending = false;
+    chat.clearPending();
+    renderBadges();
+    await reloadActiveSessionEntries();
+    refreshUsageDebounced();
+    if (deliveredNotice) {
+      chat.appendNoticeEvent({
+        name: "delivered",
+        text: "The agent runtime is not configured in this host; the message was written to the session input port.",
+      });
+    }
+    if (pendingError) {
+      chat.showError(pendingError.message, pendingError.detail);
+      showToast(pendingError.message, { kind: "error" });
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tabs and panes
+// ---------------------------------------------------------------------------
+
+function setupTabs(tabbar, panels, { onActivate = null } = {}) {
+  const buttons = [...tabbar.querySelectorAll("[data-tab]")];
+  let currentTab = buttons[0]?.dataset.tab || Object.keys(panels)[0];
+  const activate = (name) => {
+    currentTab = name;
+    for (const button of buttons) {
+      const selected = button.dataset.tab === name;
+      button.classList.toggle("active", selected);
+      button.setAttribute("aria-selected", String(selected));
+    }
+    for (const [key, panel] of Object.entries(panels)) {
+      panel.classList.toggle("hidden", key !== name);
+    }
+    if (onActivate) onActivate(name);
+  };
+  for (const button of buttons) {
+    button.addEventListener("click", () => activate(button.dataset.tab));
+  }
+  activate(currentTab);
+  return { activate, activeTab: () => currentTab };
+}
+
+function setupPanes() {
+  const workspace = $("workspace");
+  const left = createPaneController({
+    workspace,
+    pane: $("pane-left"),
+    handle: $("splitter-left"),
+    side: "left",
+    storageKey: "kantoku.pane.left",
+    initial: 280,
+    minimum: 200,
+    maximum: 560,
+  });
+  const right = createPaneController({
+    workspace,
+    pane: $("pane-right"),
+    handle: $("splitter-right"),
+    side: "right",
+    storageKey: "kantoku.pane.right",
+    initial: 330,
+    minimum: 240,
+    maximum: 640,
+  });
+  for (const button of document.querySelectorAll("[data-collapse]")) {
+    button.addEventListener("click", () => {
+      if (button.dataset.collapse === "left") left.toggle();
+      else right.toggle();
+    });
+  }
+  return { left, right };
+}
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+function subscribeEvents() {
+  rpc.on("server.ready", () => {
+    state.connection = "ok";
+    renderHeader();
+  });
+  rpc.on("server.shutdown", () => {
+    state.connection = "offline";
+    renderHeader();
+  });
+  rpc.on("session.*", () => refreshSessionsDebounced());
+  rpc.on("project.*", () => refreshSessionsDebounced());
+  rpc.on("task.*", () => refreshTasksDebounced());
+  rpc.on("escalation.*", () => refreshEscalationsDebounced());
+  rpc.on("triage.*", () => refreshTriageDebounced());
+  rpc.on("mcp.*", () => refreshMcpDebounced());
+  rpc.on("approval.*", () => {
+    autoOpenNextApproval = true;
+    refreshEscalationsDebounced();
+  });
+  rpc.on("agent.*", handleAgentEvent);
+}
+
+function handleAgentEvent(params) {
+  const type = String(params.type || "");
+  const sessionId = String(params.sessionId || "");
+  if (sessionId && state.activeSessionId && sessionId !== state.activeSessionId) {
+    return;
+  }
+  switch (type) {
+    case "agent.text_delta":
+      chat.appendDelta(params);
+      break;
+    case "agent.tool_call":
+      chat.appendToolCall(params);
+      break;
+    case "agent.tool_result":
+      chat.appendToolResult(params);
+      break;
+    case "agent.notice":
+      chat.appendNoticeEvent(params);
+      break;
+    case "agent.compaction":
+      chat.appendCompactionEvent(params);
+      break;
+    case "agent.usage":
+      refreshUsageDebounced();
+      break;
+    case "agent.done":
+      chat.endStream(params);
+      refreshUsageDebounced();
+      refreshTasksDebounced();
+      break;
+    default:
+      break;
+  }
+}
+
+async function refreshLight() {
+  const [status, usage, agent] = await Promise.all([
+    attempt("workspace.status"),
+    attempt("usage.get"),
+    attempt("agent.status"),
+  ]);
+  if (status.ok) applyWorkspaceStatus(status.value);
+  if (usage.ok) state.usage = usage.value;
+  if (agent.ok) state.agentStatus = agent.value;
+  renderHeader();
+}
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+
+const chat = new ChatView({
+  timeline: $("chat-timeline"),
+  onBranch: (entryId) => branchSession(entryId),
+  onFork: (entryId) => forkSession(entryId),
+  onLabel: (entryId) => labelEntry(entryId),
+  onPrune: (entryId) => pruneEntry(entryId),
+  onEscalateAnswer: async (params) => {
+    await call("escalate.answer", params);
+    await refreshEscalationsNow();
+    showToast("Escalation answered");
+  },
+  onApprovalDecide: async (params) => {
+    await call("approval.decide", params);
+    await refreshEscalationsNow();
+  },
+});
+
+const sessionsView = new SessionsView({
+  container: $("session-tree"),
+  onSelect: (id) => selectSession(id),
+  onSessionMenu: (session, anchor) => sessionMenu(session, anchor),
+  onProjectMenu: (group, anchor, action) => projectMenu(group, anchor, action),
+  onToggleSession: (id) => {
+    if (state.collapsedSessions.has(id)) state.collapsedSessions.delete(id);
+    else state.collapsedSessions.add(id);
+    saveCollapsed();
+    renderSessions();
+  },
+  onToggleProject: (id) => {
+    if (state.collapsedProjects.has(id)) state.collapsedProjects.delete(id);
+    else state.collapsedProjects.add(id);
+    saveCollapsed();
+    renderSessions();
+  },
+  onDropSession: (sessionId, target) => moveSession(sessionId, target),
+  onPin: (session, pinned) =>
+    runAction("session.pin", { sessionId: session.id, pinned }),
+  onReorderPin: (kind, fromId, toId) => reorderPinned(kind, fromId, toId),
+});
+
+const tasksView = new TasksView({
+  container: $("task-tree"),
+  summaryLabel: $("task-summary-label"),
+  filterInput: $("task-filter"),
+  statusSelect: $("task-status-filter"),
+  bulkBar: $("task-bulk-bar"),
+  onToggle: (task, done) => toggleTask(task, done),
+  onBulkAction: (actionId, taskIds) => runBulkTaskAction(actionId, taskIds),
+  onTaskAction: (actionId, task) => runTaskAction(actionId, task),
+  onTaskMenu: (task, anchor) => taskMenu(task, anchor),
+  onCreateChild: (task) => openTaskForm({ parent: task }),
+});
+
+const resourcesView = new ResourcesView({
+  container: $("resources"),
+  onMcpToggle: async (server, enable) => {
+    await call(enable ? "mcp.enable" : "mcp.disable", { server });
+    await refreshMcpNow();
+  },
+  onTriageResolve: async (params) => {
+    await call("triage.resolve", params);
+    await refreshTriageNow();
+    await refreshTasksNow();
+  },
+  onSelectSession: (id) => selectSession(id),
+  onReviewApproval: (request) => openApprovalModal(request),
+  onOpenPty: (session) => ptyPanel.openForSession(session),
+});
+
+const graphView = new GraphView({
+  container: $("graph-view"),
+  onSelectSession: (id) => selectSession(id),
+});
+
+const ptyPanel = createPtyPanel($("pty-host"), {
+  rpc,
+  onRequestTab: () => rightTabs?.activate("pty"),
+});
+
+// ---------------------------------------------------------------------------
+// Global search, pane focus and keyboard shortcuts
+// ---------------------------------------------------------------------------
+
+function focusPane(which) {
+  if (which === "left") {
+    const active = $("pane-left").querySelector(".session-row.active");
+    const first = $("pane-left").querySelector(".session-row, .task-row");
+    (active || first || $("pane-left").querySelector(".tab"))?.focus();
+    return;
+  }
+  if (which === "right") {
+    const visible = [...$("pane-right").querySelectorAll(".pane-body:not(.hidden)")];
+    const target = visible[0]?.querySelector(
+      "button:not([disabled]), [tabindex], summary, .graph-node",
+    );
+    (target || $("pane-right").querySelector(".tab.active"))?.focus();
+  }
+}
+
+function projectGroupNode(projectId) {
+  return [...$("session-tree").querySelectorAll(".project-group")].find(
+    (node) => node.dataset.projectId === projectId,
+  );
+}
+
+function openSearch() {
+  const input = h("input", {
+    type: "search",
+    class: "text-input search-input",
+    placeholder: "Search sessions, tasks and projects…",
+    "aria-label": "Search",
+  });
+  const results = h("div", { class: "search-results" });
+  const modal = openModal({
+    title: "Search",
+    body: h("div", { class: "search-body" }, input, results),
+    className: "search-modal",
+    width: "540px",
+    actions: [{ label: "Close", className: "ghost small", onSelect: () => modal.close() }],
+  });
+  let index = 0;
+
+  const resultButton = (icon, label, hint, onSelect) => {
+    const button = h(
+      "button",
+      { type: "button", class: "search-result" },
+      h("span", { class: "menu-icon", text: icon }),
+      h("span", { class: "search-label", text: label }),
+      hint ? h("span", { class: "menu-hint", text: hint }) : null,
+    );
+    button.addEventListener("click", () => {
+      modal.close();
+      onSelect();
+    });
+    return button;
+  };
+
+  const paint = () => {
+    const query = input.value.trim().toLowerCase();
+    results.replaceChildren();
+    index = 0;
+    if (!query) {
+      results.append(
+        h("div", {
+          class: "empty-hint",
+          text: "Type to filter Sessions, Tasks and Projects.",
+        }),
+      );
+      return;
+    }
+    const matches = [];
+    for (const session of state.sessions) {
+      const text = `${session.purpose || ""} ${session.sessionId}`.toLowerCase();
+      if (!text.includes(query)) continue;
+      matches.push(
+        resultButton("⑂", session.purpose || session.sessionId, session.sessionId, () =>
+          selectSession(session.sessionId),
+        ),
+      );
+    }
+    for (const task of state.tasks) {
+      const text = `${task.id} ${task.title || ""} ${(task.labels || []).join(" ")}`.toLowerCase();
+      if (!text.includes(query)) continue;
+      matches.push(
+        resultButton("☑", `${task.id} · ${task.title || ""}`, task.status, () => {
+          leftTabs.activate("tasks");
+          tasksView.focusTask(task.id);
+        }),
+      );
+    }
+    for (const project of state.projects) {
+      const text = `${project.id} ${project.title || ""}`.toLowerCase();
+      if (!text.includes(query)) continue;
+      matches.push(
+        resultButton("▣", project.title || project.id, project.id, () => {
+          state.collapsedProjects.delete(project.id);
+          saveCollapsed();
+          renderSessions();
+          projectGroupNode(project.id)?.scrollIntoView({ block: "center" });
+        }),
+      );
+    }
+    if (matches.length === 0) {
+      results.append(h("div", { class: "empty-hint", text: "No matches." }));
+      return;
+    }
+    results.append(...matches.slice(0, 24));
+    results.querySelector("button")?.classList.add("active");
+  };
+
+  const move = (delta) => {
+    const buttons = [...results.querySelectorAll("button")];
+    if (buttons.length === 0) return;
+    index = (index + delta + buttons.length) % buttons.length;
+    buttons.forEach((button, i) => button.classList.toggle("active", i === index));
+    buttons[index].scrollIntoView({ block: "nearest" });
+  };
+
+  input.addEventListener("input", paint);
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      move(1);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      move(-1);
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      results.querySelectorAll("button")[index]?.click();
+    }
+  });
+  paint();
+  window.setTimeout(() => input.focus(), 0);
+}
+
+function openShortcutHelp() {
+  const rows = shortcuts.list().map(({ combo, description }) =>
+    h(
+      "div",
+      { class: "shortcut-row" },
+      h("kbd", { text: combo }),
+      h("span", { class: "shortcut-desc", text: description }),
+    ),
+  );
+  openModal({
+    title: "Keyboard shortcuts",
+    body: h("div", { class: "shortcut-list" }, rows),
+    actions: [{ label: "Close", className: "ghost small" }],
+  });
+}
+
+function setupShortcuts() {
+  shortcuts
+    .add("Ctrl+1", "Focus the navigation pane", () => focusPane("left"))
+    .add("Ctrl+2", "Focus the chat composer", () => $("composer-input").focus())
+    .add("Ctrl+3", "Focus the resources / graph pane", () => focusPane("right"))
+    .add("Ctrl+Enter", "Send the composer message", () => submitComposer(false))
+    .add("Ctrl+F", "Search sessions, tasks and projects", () => openSearch())
+    .add("Ctrl+Shift+F", "Filter the Tasks list", () => {
+      leftTabs.activate("tasks");
+      $("task-filter").focus();
+    })
+    .add("Ctrl+T", "Create a task", () => {
+      leftTabs.activate("tasks");
+      openTaskForm();
+    })
+    .add("Ctrl+N", "Create a session", () => createSession({ projectId: activeProjectId() }))
+    .add("Ctrl+G", "Show the session graph", () => rightTabs.activate("graph"))
+    .add("Ctrl+B", "Toggle the navigation pane", () => panes.left.toggle())
+    .add("Ctrl+Shift+B", "Toggle the resources pane", () => panes.right.toggle())
+    .add("?", "Show the shortcut list", () => openShortcutHelp(), { allowInInput: false })
+    .install(document);
+}
+
+async function boot() {
+  loadCollapsed();
+  loadTheme();
+  applyTranslations();
+  panes = setupPanes();
+  leftTabs = setupTabs(
+    $("left-tabs"),
+    {
+      sessions: $("panel-sessions"),
+      tasks: $("panel-tasks"),
+    },
+    { onActivate: () => saveCurrentSessionUiState() },
+  );
+  rightTabs = setupTabs(
+    $("right-tabs"),
+    {
+      resources: $("panel-resources"),
+      graph: $("panel-graph"),
+      pty: $("panel-pty"),
+    },
+    {
+      onActivate: (name) => {
+        ptyPanel.setVisible(name === "pty");
+        saveCurrentSessionUiState();
+      },
+    },
+  );
+  // Deep links for previews and debugging: ?tab=tasks, ?tab=graph or ?tab=pty.
+  const requestedTab = new URLSearchParams(window.location.search).get("tab");
+  if (requestedTab === "tasks") leftTabs.activate("tasks");
+  if (requestedTab === "graph") rightTabs.activate("graph");
+  if (requestedTab === "pty") rightTabs.activate("pty");
+  ptyPanel.render();
+  setupShortcuts();
+
+  $("theme-toggle").addEventListener("click", toggleTheme);
+  $("settings-button").addEventListener("click", () => openSettingsDialog());
+  $("header-project")?.addEventListener("click", () => {
+    const id = activeProjectId();
+    const project = state.projects.find((item) => item.id === id) || state.projects[0];
+    openProjectSettingsDialog(project);
+  });
+  $("shortcut-help").addEventListener("click", () => openShortcutHelp());
+  $("new-task-button").addEventListener("click", () => openTaskForm());
+  $("import-tasks-button").addEventListener("click", () => openTaskImport());
+
+  $("workspace-button").addEventListener("click", (event) =>
+    openWorkspaceMenu(event.currentTarget),
+  );
+  $("workspace-button").addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    openWorkspaceMenu(event.currentTarget);
+  });
+  $("workspace-pin").addEventListener("click", () => {
+    const path = state.workspace?.workspace || "";
+    if (!path) return;
+    const entry = loadWorkspaceRegistry().entries.find((item) => item.path === path);
+    setWorkspacePinned(path, !entry?.pinned);
+  });
+  $("new-session-button").addEventListener("click", () =>
+    openNewSessionDialog({ projectId: activeProjectId() }),
+  );
+  $("new-project-button").addEventListener("click", () => createProjectInline());
+  $("attention-jump").addEventListener("click", () => jumpTo("attention"));
+  $("attention-chip").addEventListener("click", () => jumpTo("attention"));
+  $("unread-chip").addEventListener("click", () => jumpTo("unread"));
+
+  const input = $("composer-input");
+  let composing = false;
+  input.addEventListener("compositionstart", () => {
+    composing = true;
+  });
+  input.addEventListener("compositionend", () => {
+    composing = false;
+  });
+  input.addEventListener("input", () => {
+    autosizeComposer();
+    renderSlashMenu();
+    saveCurrentSessionUiState();
+  });
+  chat.timeline.addEventListener(
+    "scroll",
+    debounce(() => saveCurrentSessionUiState(), 150),
+  );
+  window.addEventListener("beforeunload", () => saveCurrentSessionUiState());
+  input.addEventListener("keydown", (event) => {
+    const menu = $("slash-menu");
+    const menuOpen = menu && !menu.hidden;
+    if (menuOpen) {
+      const matches = matchingSlashCommands(input.value);
+      if (event.key === "ArrowDown" && matches.length > 0) {
+        event.preventDefault();
+        slashSelection = (slashSelection + 1) % matches.length;
+        renderSlashMenu();
+        return;
+      }
+      if (event.key === "ArrowUp" && matches.length > 0) {
+        event.preventDefault();
+        slashSelection = (slashSelection - 1 + matches.length) % matches.length;
+        renderSlashMenu();
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        hideSlashMenu();
+        return;
+      }
+      if (event.key === "Tab" && matches.length > 0) {
+        event.preventDefault();
+        applySlashSuggestion(matches[slashSelection] || matches[0]);
+        return;
+      }
+    }
+    // Japanese IME: Enter confirms a conversion, it must not send the message.
+    if (
+      event.key === "Enter" &&
+      !event.shiftKey &&
+      !composing &&
+      !event.isComposing &&
+      event.keyCode !== 229
+    ) {
+      event.preventDefault();
+      if (menuOpen) {
+        const matches = matchingSlashCommands(input.value);
+        const exact = matches.find(
+          (item) => item.cmd === input.value.trim().split(/\s+/)[0].toLowerCase(),
+        );
+        if (!exact && matches.length > 0) {
+          applySlashSuggestion(matches[slashSelection] || matches[0], {
+            executeIfNoArgs: true,
+          });
+          return;
+        }
+      }
+      submitComposer(false);
+    }
+  });
+  $("history-button")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    toggleHistoryMenu();
+  });
+  document.addEventListener("click", (event) => {
+    const menu = $("history-menu");
+    const button = $("history-button");
+    if (
+      menu &&
+      !menu.hidden &&
+      !menu.contains(event.target) &&
+      event.target !== button
+    ) {
+      hideHistoryMenu();
+    }
+  });
+  $("permissions-button")?.addEventListener("click", () => openPermissionsDialog());
+  $("attach-button")?.addEventListener("click", () => pickAttachments());
+  $("chat-meta")?.addEventListener("click", () => {
+    if (state.activeSessionId) openSessionFoldersDialog();
+  });
+  $("send-button").addEventListener("click", () => submitComposer(false));
+  $("steer-button").addEventListener("click", () => submitComposer(true));
+
+  subscribeEvents();
+
+  if (rpc.available) {
+    state.connection = "pending";
+  } else {
+    state.connection = "offline";
+  }
+  renderHeader();
+
+  if (rpc.available) {
+    const [ping, version] = await Promise.all([attempt("rpc.ping"), attempt("rpc.version")]);
+    state.connection = ping.ok ? "ok" : "bad";
+    if (version.ok) state.serverInfo = version.value;
+    renderHeader();
+  }
+
+  await loadGuiStateFromDisk();
+  await syncWorkspaceRegistryFromDisk();
+  await refreshWorkspaceData();
+  await loadProviderConfig();
+  if (state.workspace?.workspace) recordWorkspace(state.workspace.workspace);
+
+  if (!rpc.available) {
+    chat.setTitle("Native bridge unavailable");
+    chat.showEmpty(
+      "Open this UI inside kantoku.exe",
+      "The WebView2 bridge is required to reach the Kantoku core.",
+    );
+  }
+
+  window.setInterval(() => {
+    if (document.hidden || !rpc.available) return;
+    refreshLight();
+  }, POLL_INTERVAL_MS);
+
+  input.focus();
+}
+
+boot().catch((error) => {
+  console.error(error);
+  showToast(describeError(error), { kind: "error", timeout: 0 });
+});

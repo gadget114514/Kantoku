@@ -1,0 +1,49 @@
+{
+  "router": {
+    "kind": "task_kind",
+    "strategyByTask": {
+      "investigation": "task_unit_rag",
+      "implementation_supervision": "structured_summary",
+      "incident_response": "mechanical"
+    },
+    "defaultStrategy": "structured_summary",
+    "deepStrategy": "task_unit_rag",
+    "escalateRatio": 0.9,
+    "evaluator": { "default": "mechanical", "important": "layered" },
+    "allowLlmEvaluationForImportant": true
+  },
+  "compaction": {
+    "mechanical": {
+      "keepRecentMessages": 4,
+      "maxSummaryLines": 60,
+      "maxMessageLines": 12,
+      "maxMessageBytes": 1200,
+      "maxTranscriptBytes": 24000
+    },
+    "structuredSummary": {
+      "keepRecentMessages": 4,
+      "maxSummaryLines": 80,
+      "maxSectionLines": 8,
+      "useLlm": true
+    },
+    "taskUnitRag": {
+      "keepRecentMessages": 4,
+      "maxUnits": 8,
+      "retrievalLimit": 3,
+      "maxFragmentBytes": 600,
+      "maxSummaryLines": 80,
+      "summarizeMinTokens": 120,
+      "useLlm": true
+    }
+  },
+  "evaluator": {
+    "kind": "layered",
+    "maxLayers": 3,
+    "llmEnabled": false,
+    "llmImportantOnly": true,
+    "layers": ["mechanical", "llm"],
+    "requireNonempty": true,
+    "requireExitCodeZero": true,
+    "requireTokenReduction": false
+  }
+}

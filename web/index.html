@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Kantoku</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-mark" aria-hidden="true">K</span>
+        <button
+          type="button"
+          class="icon-button"
+          id="settings-button"
+          data-i18n-title="topbar.settings.title"
+          title="全体設定を開く（Provider・自動送信テキスト・全体のファイル権限）"
+          aria-label="Global settings"
+        >
+          ⚙
+        </button>
+        <button
+          type="button"
+          id="workspace-button"
+          class="workspace-button"
+          aria-haspopup="menu"
+          data-i18n-title="topbar.workspace.title"
+          title="ワークスペースを切り替える／最近のワークスペースを開く"
+        >
+          <span class="workspace-prefix" data-i18n="topbar.workspace.prefix">Workspace</span>
+          <span class="workspace-name" id="workspace-name">…</span>
+          <span class="chevron" aria-hidden="true">▾</span>
+        </button>
+        <button
+          type="button"
+          class="pin workspace-pin"
+          id="workspace-pin"
+          data-i18n-title="topbar.workspace.pin.title"
+          title="現在のワークスペースをピン留め／解除"
+          aria-label="Pin workspace"
+        >
+          ☆
+        </button>
+        <span class="header-chip project-chip" id="header-project" data-i18n-title="topbar.project.title" title="現在のプロジェクト（クリックでプロジェクト設定を開く）">
+          All projects
+        </span>
+      </div>
+      <div class="topbar-meta">
+        <span class="meta-item" data-i18n-title="topbar.usage.title" title="Supervisor + Workers token usage">
+          <span class="meta-key" data-i18n="topbar.usage.label">Usage</span>
+          <b id="header-usage">–</b>
+        </span>
+        <span class="meta-item" data-i18n-title="topbar.cache.title" title="Prompt cache hit rate">
+          <span class="meta-key" data-i18n="topbar.cache.label">Cache</span>
+          <b id="header-cache">–</b>
+        </span>
+        <span class="meta-item" data-i18n-title="topbar.total.title" title="Total cost">
+          <span class="meta-key" data-i18n="topbar.total.label">Total</span>
+          <b id="header-cost">–</b>
+        </span>
+        <span class="context" id="context-bar" data-i18n-title="topbar.context.title" title="Context remaining">
+          <span class="meta-key" data-i18n="topbar.context.label">Context</span>
+          <span class="context-bar" aria-hidden="true">
+            <span class="context-fill" id="context-fill"></span>
+          </span>
+          <span class="context-value" id="context-value">–</span>
+        </span>
+        <button type="button" class="count-chip attention" id="attention-chip" data-i18n-title="topbar.attention.title" title="確認・対応が必要なセッションへジャンプ">
+          ! 0
+        </button>
+        <button type="button" class="count-chip unread" id="unread-chip" data-i18n-title="topbar.unread.title" title="未読のあるセッションへジャンプ">
+          ● 0
+        </button>
+        <button
+          type="button"
+          class="icon-button theme-toggle"
+          id="theme-toggle"
+          data-i18n-title="topbar.theme.title"
+          title="ダーク／ライトテーマを切り替え"
+          aria-label="Toggle theme"
+        >
+          ☾
+        </button>
+        <button
+          type="button"
+          class="icon-button shortcut-hint"
+          id="shortcut-help"
+          data-i18n-title="topbar.shortcuts.title"
+          title="キーボードショートカット一覧を表示 (?)"
+          aria-label="Keyboard shortcuts"
+        >
+          ?
+        </button>
+        <span class="conn pending" id="connection-dot" role="status" data-i18n-title="topbar.connection.title" title="コア RPC 接続状態（緑=接続済み / 黄=接続中 / 赤=エラー）" aria-label="Connection status"></span>
+      </div>
+    </header>
+
+    <div class="workspace" id="workspace">
+      <aside class="pane pane-left" id="pane-left" aria-label="Navigation pane">
+        <div class="pane-head">
+          <div class="tabs" role="tablist" id="left-tabs" aria-label="Navigation">
+            <button class="tab active" role="tab" data-tab="sessions" aria-selected="true" data-i18n-title="left.tab.sessions.title" title="プロジェクトとセッション一覧を表示">
+              <span data-i18n="left.tab.sessions">Sessions</span> <span class="badge" id="sessions-badge" hidden></span>
+            </button>
+            <button class="tab" role="tab" data-tab="tasks" aria-selected="false" data-i18n-title="left.tab.tasks.title" title="タスクカード一覧と状態を表示">
+              <span data-i18n="left.tab.tasks">Tasks</span> <span class="badge" id="tasks-badge" hidden></span>
+            </button>
+          </div>
+          <button type="button" class="rail-toggle" data-collapse="left" data-i18n-title="left.collapse.title" title="左ペインを折りたたむ" aria-label="Collapse navigation">
+            ‹
+          </button>
+        </div>
+        <div class="pane-body" id="panel-sessions" role="tabpanel" aria-label="Sessions">
+          <div class="pane-toolbar">
+            <button type="button" class="small primary" id="new-session-button" data-i18n="left.newSession" data-i18n-title="left.newSession.title" title="フォルダ・Build/Plan モード・Provider・モデルを指定して新しいセッションを開始">+ New Session</button>
+            <button type="button" class="small ghost" id="new-project-button" data-i18n="left.newProject" data-i18n-title="left.newProject.title" title="新しいプロジェクトを作成">+ Project</button>
+            <button type="button" class="small ghost attention-jump" id="attention-jump" data-i18n-title="left.attentionJump.title" title="対応が必要な次のセッションへ移動">
+              ! 0
+            </button>
+          </div>
+          <div class="scroll" id="session-tree"></div>
+        </div>
+        <div class="pane-body hidden" id="panel-tasks" role="tabpanel" aria-label="Tasks">
+          <div class="pane-toolbar task-toolbar">
+            <span class="toolbar-label" id="task-summary-label" data-i18n="left.noTasks">No tasks</span>
+            <button type="button" class="small primary" id="new-task-button" data-i18n="left.newTask" data-i18n-title="left.newTask.title" title="新しいタスクを作成 (Ctrl+T)">+ Task</button>
+            <button type="button" class="small ghost" id="import-tasks-button" data-i18n="left.import" data-i18n-title="left.import.title" title="Markdown 形式のタスクカードを取り込む">Import</button>
+          </div>
+          <div class="pane-toolbar task-filters">
+            <input type="search" id="task-filter" class="text-input small-input" data-i18n-placeholder="left.filter.placeholder" data-i18n-title="left.filter.title" placeholder="Filter tasks…" title="タスクをタイトル・ID・ラベルで絞り込み" aria-label="Filter tasks" />
+            <select id="task-status-filter" class="select small-input" data-i18n-title="left.statusFilter.title" title="タスクのステータスで絞り込み" aria-label="Filter by status">
+              <option value="" data-i18n="left.statusFilter.all">All statuses</option>
+            </select>
+          </div>
+          <div class="pane-toolbar task-bulk" id="task-bulk-bar" aria-label="Bulk actions" hidden></div>
+          <div class="scroll" id="task-tree"></div>
+        </div>
+        <div class="rail">
+          <button type="button" class="rail-toggle" data-collapse="left" title="Expand navigation" aria-label="Expand navigation">›</button>
+        </div>
+      </aside>
+
+      <div
+        class="splitter"
+        id="splitter-left"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize navigation pane"
+        aria-expanded="true"
+        tabindex="0"
+      ></div>
+
+      <main class="pane pane-center" id="pane-center">
+        <div class="pane-head chat-head">
+          <span class="tab active static">Chat</span>
+          <span class="chat-title" id="chat-title">No session selected</span>
+          <span class="chat-meta" id="chat-meta"></span>
+        </div>
+        <div class="chat-timeline" id="chat-timeline" tabindex="0" aria-label="Conversation timeline"></div>
+        <div class="composer">
+          <div class="slash-menu" id="slash-menu" role="listbox" aria-label="Slash commands" hidden></div>
+          <div class="history-menu" id="history-menu" role="listbox" aria-label="Input history" hidden></div>
+          <div class="composer-attachments" id="composer-attachments" hidden></div>
+          <textarea
+            id="composer-input"
+            rows="1"
+            data-i18n-placeholder="composer.placeholder"
+            placeholder="Message the supervisor or type / for commands…  Enter to send, Shift+Enter for a newline"
+            aria-label="Message"
+          ></textarea>
+          <div class="composer-actions">
+            <span class="composer-hint" id="composer-hint" data-i18n="composer.hint.selectSession">Select a session</span>
+            <button type="button" class="ghost small" id="history-button" data-i18n="composer.history" data-i18n-title="composer.history.title" title="過去に送信した入力文字列の履歴を呼び出して再挿入">🕘 History</button>
+            <button type="button" class="ghost small" id="permissions-button" data-i18n="composer.permissions" data-i18n-title="composer.permissions.title" title="このセッションのフォルダ単位 Read/Write 権限ツリーを設定 (/permissions)">🔒 Permissions</button>
+            <button type="button" class="ghost small" id="attach-button" data-i18n="composer.attach" data-i18n-title="composer.attach.title" title="プロンプトに添付するファイルを選択 (/attach)">📎 Attach</button>
+            <button type="button" class="ghost" id="steer-button" data-i18n="composer.steer" data-i18n-title="composer.steer.title" title="エージェントが実行中のとき、止めずに次のターンへ割り込み指示（軌道修正）を差し込む">Steer</button>
+            <button type="button" class="primary" id="send-button" data-i18n="composer.send" data-i18n-title="composer.send.title" title="入力内容（および / コマンド）を送信 (Enter / Ctrl+Enter)">Send</button>
+          </div>
+        </div>
+      </main>
+
+      <div
+        class="splitter"
+        id="splitter-right"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize resources pane"
+        aria-expanded="true"
+        tabindex="0"
+      ></div>
+
+      <aside class="pane pane-right" id="pane-right" aria-label="Observability pane">
+        <div class="pane-head">
+          <div class="tabs" role="tablist" id="right-tabs" aria-label="Observability">
+            <button class="tab active" role="tab" data-tab="resources" aria-selected="true" data-i18n="right.tab.resources" data-i18n-title="right.tab.resources.title" title="Workers・承認・Triage・MCP・Skills・使用量・ログ・Memory を表示">Resources</button>
+            <button class="tab" role="tab" data-tab="graph" aria-selected="false" data-i18n="right.tab.graph" data-i18n-title="right.tab.graph.title" title="セッション間の接続・親子関係グラフを表示">Graph</button>
+            <button class="tab" role="tab" data-tab="pty" aria-selected="false" data-i18n="right.tab.pty" data-i18n-title="right.tab.pty.title" title="統合ターミナル (PTY) を表示">PTY</button>
+          </div>
+          <button type="button" class="rail-toggle" data-collapse="right" data-i18n-title="right.collapse.title" title="右ペインを折りたたむ" aria-label="Collapse resources">
+            ›
+          </button>
+        </div>
+        <div class="pane-body" id="panel-resources" role="tabpanel" aria-label="Resources">
+          <div class="scroll" id="resources"></div>
+        </div>
+        <div class="pane-body hidden" id="panel-graph" role="tabpanel" aria-label="Session graph">
+          <div class="scroll graph-scroll" id="graph-view"></div>
+        </div>
+        <div class="pane-body hidden" id="panel-pty" role="tabpanel" aria-label="PTY">
+          <div class="pty" id="pty-host"></div>
+        </div>
+        <div class="rail">
+          <button type="button" class="rail-toggle" data-collapse="right" title="Expand resources" aria-label="Expand resources">‹</button>
+        </div>
+      </aside>
+    </div>
+
+    <div class="menu-root" id="menu-root" hidden></div>
+    <div class="modal-root" id="modal-root"></div>
+    <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

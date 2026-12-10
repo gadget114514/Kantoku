@@ -1,0 +1,308 @@
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "core/session/session.h"
+#include "test_support.h"
+
+namespace {
+
+using kantoku::session::EntryType;
+using kantoku::session::Session;
+using kantoku::session::SessionHeader;
+using kantoku::session::UsageTotals;
+
+std::filesystem::path unique_dir(const std::string& name) {
+  const auto dir =
+      std::filesystem::path(KANTOKU_TEST_TEMP_DIR) / ("session_" + name);
+  std::error_code code;
+  std::filesystem::remove_all(dir, code);
+  std::filesystem::create_directories(dir, code);
+  return dir;
+}
+
+std::string read_file(const std::filesystem::path& path) {
+  std::ifstream stream(path, std::ios::binary);
+  std::ostringstream buffer;
+  buffer << stream.rdbuf();
+  return buffer.str();
+}
+
+Session make_session(const std::string& id = "sess_test") {
+  SessionHeader header;
+  header.id = id;
+  header.title = "Session Test";
+  header.cwd = ".";
+  header.createdAt = kantoku::session::iso8601_now();
+  return Session::create(header);
+}
+
+bool has_item(const std::vector<kantoku::session::ContextItem>& items,
+              const std::string& entryId) {
+  for (const auto& item : items) {
+    if (item.entryId == entryId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void test_entry_type_roundtrip() {
+  using kantoku::session::entry_type_from_string;
+  using kantoku::session::entry_type_name;
+
+  const std::vector<EntryType> types = {
+      EntryType::Session,       EntryType::Message,     EntryType::ModelChange,
+      EntryType::Compaction,    EntryType::BranchSummary, EntryType::ProjectMove,
+      EntryType::ParentChange,  EntryType::SessionInput, EntryType::SessionOutput,
+      EntryType::ContextEdit,   EntryType::TaskLink,    EntryType::Usage,
+      EntryType::Label,
+  };
+  for (const EntryType type : types) {
+    CHECK(entry_type_from_string(entry_type_name(type)) == type);
+  }
+}
+
+void test_serialize_all_entry_types() {
+  const auto dir = unique_dir("roundtrip");
+  const std::vector<std::string> types = {
+      "message",      "model_change",  "compaction", "branch_summary",
+      "project_move", "parent_change", "session_input", "session_output",
+      "context_edit", "task_link",     "usage",      "label",
+  };
+
+  int index = 0;
+  for (const auto& type : types) {
+    Session session = make_session("sess_rt_" + std::to_string(index));
+    session.append_entry({{"type", type}, {"payload", index}, {"custom", type}});
+    const auto path = dir / (type + ".jsonl");
+    CHECK(session.save(path));
+
+    const auto loaded = Session::load(path);
+    CHECK(loaded.has_value());
+    CHECK_EQ(loaded->entries().size(), std::size_t{1});
+    CHECK(loaded->entries()[0].type == kantoku::session::entry_type_from_string(type));
+    CHECK_EQ(loaded->entries()[0].value.at("payload").get<int>(), index);
+    CHECK_EQ(loaded->entries()[0].value.at("custom").get<std::string>(), type);
+    CHECK_EQ(loaded->header().id, std::string("sess_rt_" + std::to_string(index)));
+    index += 1;
+  }
+}
+
+void test_tree_branch_and_rewind() {
+  Session session = make_session();
+  const std::string m1 = session.append_message("user", "hello");
+  const std::string m2 = session.append_message("assistant", "hi");
+  const std::string m3 = session.append_message("user", "third");
+
+  CHECK_EQ(session.path_to(m3).size(), std::size_t{3});
+  CHECK_EQ(session.children(m1).size(), std::size_t{1});
+  CHECK_EQ(session.active_leaf(), m3);
+
+  CHECK(session.set_active_leaf(m1));
+  const std::string m4 = session.append_message("user", "branch");
+  CHECK_EQ(session.active_leaf(), m4);
+
+  const auto branch_path = session.path_to(m4);
+  CHECK_EQ(branch_path.size(), std::size_t{2});
+  CHECK_EQ(branch_path[0], m1);
+  CHECK_EQ(branch_path[1], m4);
+
+  CHECK_EQ(session.path_to(m3).size(), std::size_t{3});
+  CHECK_EQ(session.children(m1).size(), std::size_t{2});
+  CHECK(session.is_ancestor(m1, m3));
+  CHECK(session.is_ancestor(m1, m4));
+  CHECK(!session.is_ancestor(m2, m4));
+  CHECK_EQ(session.leaves().size(), std::size_t{2});
+
+  CHECK(!session.set_active_leaf("missing"));
+}
+
+void test_context_edit_is_non_destructive() {
+  const auto dir = unique_dir("context_edit");
+  Session session = make_session();
+  const std::string m1 = session.append_message("user", "secret original");
+  const std::string m2 = session.append_message("assistant", "answer two");
+
+  session.append_context_edit(m1, "[redacted]");
+  auto context = session.build_context();
+  CHECK_EQ(context.size(), std::size_t{2});
+  CHECK_EQ(context[0].entryId, m1);
+  CHECK_EQ(context[0].message.at("content").get<std::string>(), std::string("[redacted]"));
+
+  session.append_context_edit(m2, nullptr, true);
+  context = session.build_context();
+  CHECK_EQ(context.size(), std::size_t{1});
+  CHECK_EQ(context[0].entryId, m1);
+  CHECK(!has_item(context, m2));
+
+  const auto path = dir / "context_edit.jsonl";
+  CHECK(session.save(path));
+
+  const std::string raw = read_file(path);
+  CHECK(raw.find("secret original") != std::string::npos);
+  CHECK(raw.find("answer two") != std::string::npos);
+
+  const auto loaded = Session::load(path);
+  CHECK(loaded.has_value());
+  const auto reloaded_context = loaded->build_context();
+  CHECK_EQ(reloaded_context.size(), std::size_t{1});
+  CHECK_EQ(reloaded_context[0].message.at("content").get<std::string>(),
+           std::string("[redacted]"));
+}
+
+void test_compaction_first_kept_entry() {
+  Session session = make_session();
+  const std::string m1 = session.append_message("user", "one");
+  const std::string m2 = session.append_message("assistant", "two");
+  const std::string m3 = session.append_message("user", "three");
+
+  const std::string compaction = session.append_compaction("SUMMARY", m2, 1000);
+  const std::string m4 = session.append_message("user", "four");
+
+  const auto context = session.build_context();
+  CHECK_EQ(context.size(), std::size_t{4});
+  CHECK_EQ(context[0].entryId, compaction);
+  CHECK_EQ(context[0].type, std::string("compaction_summary"));
+  CHECK_EQ(context[0].message.at("content").get<std::string>(), std::string("SUMMARY"));
+  CHECK_EQ(context[1].entryId, m2);
+  CHECK_EQ(context[2].entryId, m3);
+  CHECK_EQ(context[3].entryId, m4);
+  CHECK(!has_item(context, m1));
+
+  const auto early = session.build_context(m1);
+  CHECK_EQ(early.size(), std::size_t{1});
+  CHECK_EQ(early[0].entryId, m1);
+}
+
+void test_branch_summary_and_session_input_injected() {
+  Session session = make_session();
+  session.append_message("user", "work");
+  const std::string branch = session.append_branch_summary("branch knowledge");
+  const std::string input = session.append_session_input("upstream output");
+
+  const auto context = session.build_context();
+  CHECK_EQ(context.size(), std::size_t{3});
+  CHECK(has_item(context, branch));
+  CHECK(has_item(context, input));
+  CHECK_EQ(context[1].type, std::string("branch_summary"));
+  CHECK_EQ(context[1].message.at("content").get<std::string>(),
+           std::string("branch knowledge"));
+  CHECK_EQ(context[2].type, std::string("session_input"));
+}
+
+void test_usage_aggregation() {
+  Session session = make_session();
+  const std::string m1 = session.append_message(
+      "user", "prompt",
+      "model-a", {{"input", 10}, {"output", 5}, {"cacheRead", 2}, {"cost", 0.1}});
+
+  session.append_usage({{"input", 3}, {"output", 4}, {"cacheWrite", 1}, {"cost", 0.2}},
+                       "supervisor");
+  const std::string branch_a = session.active_leaf();
+
+  CHECK(session.set_active_leaf(m1));
+  session.append_usage({{"input", 1}, {"output", 1}, {"cost", 0.05}}, "compaction");
+  const std::string branch_b = session.active_leaf();
+
+  const UsageTotals whole = session.aggregate_usage();
+  CHECK_EQ(whole.inputTokens, std::int64_t{14});
+  CHECK_EQ(whole.outputTokens, std::int64_t{10});
+  CHECK_EQ(whole.cacheReadTokens, std::int64_t{2});
+  CHECK_EQ(whole.cacheWriteTokens, std::int64_t{1});
+  CHECK_EQ(whole.total_tokens(), std::int64_t{27});
+  CHECK(std::abs(whole.cost - 0.35) < 1e-9);
+
+  const UsageTotals on_a = session.aggregate_branch_usage(branch_a);
+  CHECK_EQ(on_a.inputTokens, std::int64_t{13});
+  CHECK_EQ(on_a.outputTokens, std::int64_t{9});
+  CHECK_EQ(on_a.cacheWriteTokens, std::int64_t{1});
+  CHECK(std::abs(on_a.cost - 0.3) < 1e-9);
+
+  const UsageTotals on_b = session.aggregate_branch_usage(branch_b);
+  CHECK_EQ(on_b.inputTokens, std::int64_t{11});
+  CHECK_EQ(on_b.outputTokens, std::int64_t{6});
+  CHECK_EQ(on_b.cacheReadTokens, std::int64_t{2});
+  CHECK_EQ(on_b.cacheWriteTokens, std::int64_t{0});
+  CHECK(std::abs(on_b.cost - 0.15) < 1e-9);
+}
+
+void test_fork_clone_branch_to_new_file() {
+  const auto dir = unique_dir("fork");
+  Session session = make_session("sess_original");
+  const std::string m1 = session.append_message("user", "one");
+  const std::string m2 = session.append_message("assistant", "two");
+  const std::string m3 = session.append_message("user", "three");
+
+  CHECK(session.set_active_leaf(m2));
+  const std::string m3b = session.append_message("user", "three-b");
+  CHECK_EQ(session.path_to(m3b).size(), std::size_t{3});
+
+  const auto path = dir / "fork.jsonl";
+  CHECK(session.fork_to_file(path));
+  const auto fork = Session::load(path);
+  CHECK(fork.has_value());
+  CHECK_EQ(fork->header().parentSessionId, std::string("sess_original"));
+  CHECK(fork->header().id != std::string("sess_original"));
+  CHECK_EQ(fork->entries().size(), std::size_t{3});
+  CHECK(fork->find(m1) != nullptr);
+  CHECK(fork->find(m2) != nullptr);
+  CHECK(fork->find(m3b) != nullptr);
+  CHECK(fork->find(m3) == nullptr);
+  CHECK_EQ(fork->active_leaf(), m3b);
+  CHECK_EQ(session.entries().size(), std::size_t{4});
+}
+
+void test_session_path_layout() {
+  const auto dir = unique_dir("paths");
+  const auto path = kantoku::session::make_session_path(dir, "sess_custom");
+  CHECK_EQ(path.parent_path().filename().string(), std::string("sessions"));
+  CHECK_EQ(path.extension().string(), std::string(".jsonl"));
+  CHECK(path.filename().string().find("sess_custom") != std::string::npos);
+
+  Session session = Session::create_in(dir, "Created", "D:/wsgit/Proj", "P-3");
+  CHECK(!session.path().empty());
+  CHECK(std::filesystem::exists(session.path()));
+  CHECK_EQ(session.header().projectId, std::string("P-3"));
+
+  const std::string entry = session.append_message("user", "persisted");
+  CHECK(std::filesystem::exists(session.path()));
+
+  const auto loaded = Session::load(session.path());
+  CHECK(loaded.has_value());
+  CHECK_EQ(loaded->header().title, std::string("Created"));
+  CHECK_EQ(loaded->entries().size(), std::size_t{1});
+  CHECK_EQ(loaded->entries()[0].id(), entry);
+}
+
+void test_append_only_incremental_write() {
+  const auto dir = unique_dir("append_only");
+  Session session = Session::create_in(dir, "Append Only");
+  const auto path = session.path();
+  const std::string before = read_file(path);
+
+  const std::string entry = session.append_message("user", "appended");
+  const std::string after = read_file(path);
+  CHECK(after.size() > before.size());
+  CHECK(after.rfind(before, 0) == 0);
+  CHECK(after.find(entry) != std::string::npos);
+}
+
+}  // namespace
+
+int run_session_tests() {
+  test_entry_type_roundtrip();
+  test_serialize_all_entry_types();
+  test_tree_branch_and_rewind();
+  test_context_edit_is_non_destructive();
+  test_compaction_first_kept_entry();
+  test_branch_summary_and_session_input_injected();
+  test_usage_aggregation();
+  test_fork_clone_branch_to_new_file();
+  test_session_path_layout();
+  test_append_only_incremental_write();
+  return kantoku_test::failures();
+}

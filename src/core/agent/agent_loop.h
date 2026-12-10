@@ -1,0 +1,116 @@
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "core/agent/agent_config.h"
+#include "core/agent/compactor.h"
+#include "core/agent/context_assembler.h"
+#include "core/llm/provider.h"
+#include "core/session/session.h"
+#include "core/tools/tool_registry.h"
+
+namespace kantoku::agent {
+
+struct AgentRunOptions {
+  std::string system_prefix;
+  std::string model_override;
+  int max_turns = 0;
+  std::string leaf;
+  std::filesystem::path workspace;
+  std::filesystem::path data_dir;
+  std::function<std::string()> brief_provider;
+  std::vector<std::filesystem::path> allowed_dirs;
+  std::vector<std::filesystem::path> allowed_read_dirs;
+  std::vector<std::filesystem::path> allowed_write_dirs;
+  std::vector<std::filesystem::path> denied_dirs;
+  std::function<bool(const std::string& tool,
+                     const std::filesystem::path& target_path,
+                     const std::string& reason)>
+      approve_outside_path;
+};
+
+enum class AgentEventType {
+  TextDelta,
+  ToolCall,
+  ToolResult,
+  Notice,
+  Compaction,
+  Usage,
+};
+
+struct AgentEvent {
+  AgentEventType type = AgentEventType::Notice;
+  std::string text;
+  std::string name;
+  std::string detail;
+  llm::Usage usage;
+  std::int64_t tokens_before = 0;
+  std::int64_t tokens_after = 0;
+};
+
+enum class AgentStatus { Completed, MaxTurns, Error, Empty };
+
+struct AgentRunResult {
+  AgentStatus status = AgentStatus::Completed;
+  std::string text;
+  int turns = 0;
+  int tool_calls = 0;
+  int steering_consumed = 0;
+  int followups_consumed = 0;
+  llm::Usage usage;
+  std::string error;
+};
+
+using AgentEventCallback = std::function<void(const AgentEvent&)>;
+
+class AgentLoop {
+ public:
+  AgentLoop(session::Session& session,
+            std::shared_ptr<llm::ILlmProvider> provider,
+            tools::ToolRegistry tools, ICompactor* compactor,
+            AgentConfig config, AgentRunOptions options);
+
+  void steer(std::string text);
+  void follow_up(std::string text);
+  bool has_pending() const;
+  std::size_t steering_pending() const;
+  std::size_t followup_pending() const;
+
+  std::string model_for(Role role) const;
+  const AgentConfig& config() const { return config_; }
+
+  AgentRunResult run(const std::string& prompt,
+                     const AgentEventCallback& on_event = {});
+
+ private:
+  void apply_steering(AgentRunResult& result,
+                      const AgentEventCallback& on_event);
+  bool pop_followup(std::string& text);
+  bool maybe_compact(const std::string& brief,
+                     const AgentEventCallback& on_event);
+  void record_usage(Role role, const llm::Usage& usage);
+  std::string tool_result_message(const llm::ToolCall& call,
+                                  const tools::ToolResult& result) const;
+
+  session::Session& session_;
+  std::shared_ptr<llm::ILlmProvider> provider_;
+  tools::ToolRegistry tools_;
+  ICompactor* compactor_ = nullptr;
+  AgentConfig config_;
+  AgentRunOptions options_;
+  std::string static_prefix_;
+
+  mutable std::mutex queue_mutex_;
+  std::vector<std::string> steering_;
+  std::vector<std::string> followups_;
+  std::atomic<bool> abort_requested_{false};
+};
+
+}  // namespace kantoku::agent

@@ -1,0 +1,437 @@
+// Right pane, Resources tab: workers, triage, MCP servers, usage breakdown,
+// logs, related files and memory notes (design 7.2).
+
+import { h, copyText, showToast } from "./dom.js";
+import { cacheRate, formatCost, formatTokens, percent, relativeTime, shortenPath, truncate } from "./format.js";
+
+function section(title, count, children, { open = true, className = "" } = {}) {
+  return h(
+    "details",
+    { class: `res-section ${className}`.trim(), open },
+    h(
+      "summary",
+      { class: "res-head" },
+      h("span", { class: "res-title", text: title }),
+      count != null ? h("span", { class: "res-count", text: String(count) }) : null,
+    ),
+    h("div", { class: "res-body" }, children),
+  );
+}
+
+function empty(text) {
+  return h("div", { class: "res-empty", text });
+}
+
+function copyRow(label, value, { title = "" } = {}) {
+  if (!value) return null;
+  const button = h("button", {
+    type: "button",
+    class: "copy-chip",
+    title: title || `Copy ${label}`,
+    text: "⧉",
+  });
+  button.addEventListener("click", async () => {
+    const ok = await copyText(value);
+    showToast(ok ? `${label} copied` : "Copy failed", { kind: ok ? "info" : "error" });
+  });
+  return h(
+    "div",
+    { class: "res-row path-row" },
+    h("span", { class: "res-label", text: label }),
+    h("span", { class: "res-value mono", title: value, text: shortenPath(value, 46) }),
+    button,
+  );
+}
+
+function usageRoles(usage) {
+  const roles = usage && usage.byRole && typeof usage.byRole === "object" ? usage.byRole : {};
+  return Object.entries(roles)
+    .map(([role, totals]) => ({
+      role,
+      totals,
+      tokens: Number(totals.totalTokens) || 0,
+      cost: Number(totals.cost) || 0,
+      cache: cacheRate(totals),
+    }))
+    .sort((a, b) => b.tokens - a.tokens);
+}
+
+export class ResourcesView {
+  constructor({ container, onMcpToggle = null, onTriageResolve = null, onSelectSession = null, onOpenPty = null, onReviewApproval = null } = {}) {
+    this.container = container;
+    this.onMcpToggle = onMcpToggle;
+    this.onTriageResolve = onTriageResolve;
+    this.onSelectSession = onSelectSession;
+    this.onOpenPty = onOpenPty;
+    this.onReviewApproval = onReviewApproval;
+  }
+
+  render(state = {}) {
+    const {
+      mcp = { available: false, servers: [] },
+      sessions = [],
+      activeSession = null,
+      triage = [],
+      usage = null,
+      tasks = [],
+      agentStatus = null,
+      workspace = null,
+      graphNodes = [],
+      approvals = [],
+      memoryHits = [],
+      skills = [],
+    } = state;
+
+    this.container.replaceChildren();
+    this.container.append(this.renderWorkers(sessions, agentStatus, graphNodes));
+    this.container.append(this.renderApprovals(approvals));
+    this.container.append(this.renderTriage(triage));
+    this.container.append(this.renderMcp(mcp));
+    this.container.append(this.renderSkills(skills));
+    this.container.append(this.renderUsage(usage));
+    this.container.append(this.renderLogs(activeSession, workspace));
+    this.container.append(this.renderFiles(activeSession, tasks, workspace));
+    this.container.append(this.renderMemory(tasks, memoryHits));
+  }
+
+  renderWorkers(sessions, agentStatus, graphNodes) {
+    const running = sessions.filter((item) => String(item.status) === "active");
+    const runs = Number(agentStatus?.runs) || 0;
+    const body = [];
+    if (agentStatus && agentStatus.running) {
+      const ptyJump = h("button", {
+        type: "button",
+        class: "small ghost pty-jump",
+        text: "PTY ↗",
+        title: "Open a PTY for this agent run",
+      });
+      ptyJump.addEventListener("click", () => {
+        if (this.onOpenPty) {
+          this.onOpenPty({
+            sessionId: agentStatus.sessionId || "",
+            purpose: agentStatus.runId || "agent run",
+          });
+        }
+      });
+      body.push(
+        h(
+          "div",
+          { class: "worker-row running" },
+          h("span", { class: "status-dot running", text: "●" }),
+          h("span", { class: "worker-name", text: agentStatus.sessionId || "agent run" }),
+          h("span", { class: "chip", text: agentStatus.runId || `run ${runs}` }),
+          ptyJump,
+        ),
+      );
+    }
+    for (const session of running) {
+      const node = graphNodes.find((item) => item.sessionId === session.sessionId);
+      const open = h(
+        "button",
+        {
+          type: "button",
+          class: "worker-main",
+          title: "Open this session",
+        },
+        h("span", {
+          class: `status-dot ${session.attention ? "attention" : session.unread ? "unread" : "running"}`,
+          text: session.attention ? "!" : session.unread ? "*" : "●",
+        }),
+        h("span", { class: "worker-name", text: truncate(session.purpose || session.sessionId, 28) }),
+        h("span", { class: "worker-time", text: relativeTime(node?.updatedAt || "") }),
+      );
+      open.addEventListener("click", () => {
+        if (this.onSelectSession) this.onSelectSession(session.sessionId);
+      });
+      const ptyJump = h("button", {
+        type: "button",
+        class: "small ghost pty-jump",
+        text: "PTY ↗",
+        title: "Open a PTY for this worker",
+      });
+      ptyJump.addEventListener("click", () => {
+        if (this.onOpenPty) this.onOpenPty(session);
+      });
+      body.push(h("div", { class: "worker-row clickable" }, open, ptyJump));
+    }
+    if (body.length === 0) body.push(empty("No workers running."));
+    return section("WORKERS", running.length, body, { className: "workers" });
+  }
+
+  renderApprovals(approvals) {
+    const body = [];
+    if (!approvals || approvals.length === 0) {
+      body.push(empty("No pending approvals."));
+    } else {
+      for (const request of approvals) {
+        const review = h("button", {
+          type: "button",
+          class: "small ghost",
+          text: "Review",
+        });
+        review.addEventListener("click", () => {
+          if (this.onReviewApproval) this.onReviewApproval(request);
+        });
+        body.push(
+          h(
+            "article",
+            { class: "triage-card approval-mini" },
+            h(
+              "div",
+              { class: "triage-head" },
+              h("span", { class: "triage-id", text: request.id }),
+              request.tool ? h("span", { class: "chip warn", text: request.tool }) : null,
+              request.sessionId ? h("span", { class: "chip muted", text: request.sessionId }) : null,
+            ),
+            request.reason ? h("div", { class: "triage-detail", text: request.reason }) : null,
+            h("div", { class: "triage-actions" }, review),
+          ),
+        );
+      }
+    }
+    return section("APPROVALS", (approvals || []).length, body, {
+      className: "approvals",
+      open: (approvals || []).length > 0,
+    });
+  }
+
+  renderTriage(cards) {
+    const body = [];
+    if (cards.length === 0) body.push(empty("No triage cards."));
+    for (const card of cards) {
+      const rationale = h("input", {
+        type: "text",
+        class: "text-input small-input",
+        placeholder: "Rationale (optional)",
+      });
+      const actions = h(
+        "div",
+        { class: "triage-actions" },
+        (card.recommendations || []).map((action) => {
+          const button = h("button", {
+            type: "button",
+            class: "small ghost triage-action",
+            text: action,
+          });
+          button.addEventListener("click", async () => {
+            button.disabled = true;
+            try {
+              if (this.onTriageResolve) {
+                await this.onTriageResolve({
+                  triageId: card.id,
+                  action,
+                  rationale: rationale.value.trim() || `resolved via GUI: ${action}`,
+                  actor: "user",
+                });
+              }
+            } catch (error) {
+              button.disabled = false;
+              showToast(error?.message || String(error), { kind: "error" });
+            }
+          });
+          return button;
+        }),
+      );
+      body.push(
+        h(
+          "article",
+          { class: "triage-card" },
+          h(
+            "div",
+            { class: "triage-head" },
+            h("span", { class: "triage-id", text: card.id }),
+            card.taskId ? h("span", { class: "chip", text: card.taskId }) : null,
+            card.failureClass ? h("span", { class: "chip warn", text: card.failureClass }) : null,
+          ),
+          card.detail ? h("div", { class: "triage-detail", text: card.detail }) : null,
+          rationale,
+          actions,
+        ),
+      );
+    }
+    return section("TRIAGE", cards.length, body, { className: "triage" });
+  }
+
+  renderMcp(mcp) {
+    const body = [];
+    const servers = mcp.servers || [];
+    if (!mcp.available) {
+      body.push(empty(mcp.error ? `MCP unavailable: ${mcp.error}` : "MCP manager is not connected."));
+    } else if (servers.length === 0) {
+      body.push(empty("No MCP servers configured."));
+    }
+    const tools = servers.reduce((sum, server) => sum + (Number(server.toolCount) || 0), 0);
+    if (servers.length > 0) {
+      body.push(
+        h("div", { class: "mcp-total", text: `${servers.length} servers · ${tools} tools enabled` }),
+      );
+    }
+    for (const server of servers) {
+      const kind = server.connected ? "running" : server.enabled ? "attention" : server.error ? "bad" : "idle";
+      const toggle = h("button", {
+        type: "button",
+        class: `small ghost mcp-toggle${server.enabled ? " on" : ""}`,
+        text: server.enabled ? "Disable" : "Enable",
+        title: server.enabled ? "Disconnect this MCP server" : "Connect this MCP server",
+      });
+      toggle.addEventListener("click", async () => {
+        toggle.disabled = true;
+        try {
+          if (this.onMcpToggle) await this.onMcpToggle(server.name, !server.enabled);
+        } catch (error) {
+          toggle.disabled = false;
+          showToast(error?.message || String(error), { kind: "error" });
+        }
+      });
+      body.push(
+        h(
+          "div",
+          { class: "mcp-row" },
+          h("span", { class: `status-dot ${kind}`, text: server.connected ? "●" : server.enabled ? "◔" : "○" }),
+          h(
+            "div",
+            { class: "mcp-main" },
+            h("div", { class: "mcp-name", text: server.name }),
+            h("div", {
+              class: "mcp-meta",
+              text: `${server.transport || "stdio"} · ${server.toolCount || 0} tools${
+                server.processId ? ` · pid ${server.processId}` : ""
+              }${server.error ? ` · ${server.error}` : ""}`,
+            }),
+          ),
+          toggle,
+        ),
+      );
+    }
+    return section("MCP SERVERS", servers.length, body, { className: "mcp" });
+  }
+
+  renderUsage(usage) {
+    const body = [];
+    const totals = usage?.totals || null;
+    if (!totals) {
+      body.push(empty("Usage is not available yet."));
+    } else {
+      body.push(
+        h(
+          "div",
+          { class: "usage-grid" },
+          h("span", { class: "muted", text: "Total" }),
+          h("span", { class: "mono", text: formatTokens(totals.totalTokens) }),
+          h("span", { class: "muted", text: "Cache" }),
+          h("span", { class: "mono", text: `${cacheRate(totals)}%` }),
+          h("span", { class: "muted", text: "Cost" }),
+          h("span", { class: "mono", text: formatCost(totals.cost) }),
+          h("span", { class: "muted", text: "Sessions" }),
+          h("span", { class: "mono", text: String(usage.sessions ?? 0) }),
+        ),
+      );
+      const roles = usageRoles(usage);
+      const maximum = roles.reduce((max, item) => Math.max(max, item.tokens), 1);
+      for (const item of roles) {
+        const bar = h("span", { class: "role-bar-fill" });
+        bar.style.setProperty("--ratio", `${percent(item.tokens, maximum)}%`);
+        body.push(
+          h(
+            "div",
+            { class: "role-row" },
+            h("span", { class: "role-name", text: item.role }),
+            h("span", { class: "role-bar" }, bar),
+            h("span", { class: "role-value mono", text: formatTokens(item.tokens) }),
+            h("span", { class: "role-cache muted", text: item.cache ? `${item.cache}%` : "" }),
+          ),
+        );
+      }
+      if (roles.length === 0) body.push(empty("No role breakdown recorded."));
+    }
+    return section("USAGE", null, body, { className: "usage" });
+  }
+
+  renderLogs(activeSession, workspace) {
+    const body = [
+      copyRow("session", activeSession?.path),
+      copyRow("data dir", workspace?.dataDir),
+      copyRow("workspace", workspace?.workspace),
+    ].filter(Boolean);
+    if (body.length === 0) body.push(empty("No log paths resolved."));
+    else {
+      body.push(
+        h("div", {
+          class: "res-note",
+          text: "Raw process logs live under <data-dir>/logs/.",
+        }),
+      );
+    }
+    return section("LOGS", null, body, { open: false, className: "logs" });
+  }
+
+  renderFiles(activeSession, tasks, workspace) {
+    const files = new Map();
+    if (activeSession?.path) files.set(activeSession.path, "session");
+    for (const task of tasks) {
+      const artifacts = task.artifacts;
+      if (!artifacts || typeof artifacts !== "object") continue;
+      const collect = (value, key) => {
+        if (typeof value === "string" && /[\\/]/.test(value)) {
+          if (!files.has(value)) files.set(value, `${task.id} ${key}`);
+        } else if (Array.isArray(value)) {
+          value.forEach((item, index) => collect(item, `${key}[${index}]`));
+        } else if (value && typeof value === "object") {
+          for (const [childKey, childValue] of Object.entries(value)) {
+            collect(childValue, childKey);
+          }
+        }
+      };
+      collect(artifacts, "artifact");
+    }
+    if (workspace?.workspace) files.set(workspace.workspace, "workspace root");
+    const body = [...files.entries()].slice(0, 24).map(([path, label]) =>
+      copyRow(label, path),
+    );
+    if (body.length === 0) body.push(empty("No related files recorded."));
+    return section("FILES", files.size, body, { open: false, className: "files" });
+  }
+
+  renderMemory(tasks, memoryHits = []) {
+    const entries = [];
+    for (const frag of memoryHits || []) {
+      entries.push({
+        label: frag.taskId || frag.kind || "recall",
+        text: `${frag.path ? `${frag.path}:${frag.startLine || 1} — ` : ""}${frag.text || ""}`,
+        title: frag.path || frag.sourceId || "",
+      });
+    }
+    for (const task of tasks) {
+      for (const note of task.notes || []) {
+        entries.push({ label: task.id, text: String(note), title: task.id });
+      }
+    }
+    const body = entries.slice(-16).map((item) =>
+      h(
+        "div",
+        { class: "memory-hit", title: item.title },
+        h("span", { class: "chip", text: item.label }),
+        h("span", { class: "memory-text", text: truncate(item.text, 160) }),
+      ),
+    );
+    if (body.length === 0) body.push(empty("No memory notes yet."));
+    return section("MEMORY", entries.length, body, { open: false, className: "memory" });
+  }
+
+  renderSkills(skills = []) {
+    const list = Array.isArray(skills) ? skills : [];
+    const body = list.map((item) =>
+      h(
+        "div",
+        { class: "memory-hit", title: item.path || item.name },
+        h("span", { class: "chip", text: item.name }),
+        h("span", { class: "memory-text", text: truncate(item.description || "", 160) }),
+      ),
+    );
+    if (body.length === 0) body.push(empty("No skills loaded."));
+    return section("SKILLS", list.length, body, {
+      open: list.length > 0,
+      className: "skills",
+    });
+  }
+}

@@ -1,0 +1,159 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace kantoku::platform {
+
+using Path = std::filesystem::path;
+
+std::wstring utf8_to_wide(std::string_view utf8);
+std::string wide_to_utf8(std::wstring_view wide);
+
+std::string path_to_utf8(const Path& path);
+Path path_from_utf8(std::string_view utf8);
+
+Path resolve_config_dir();
+Path resolve_data_dir(const Path& workspace);
+bool ensure_directory(const Path& path);
+bool path_exists(const Path& path);
+
+std::string os_name();
+
+class FileLock {
+ public:
+  enum class Mode { Shared, Exclusive };
+
+  FileLock() = default;
+  ~FileLock();
+
+  FileLock(const FileLock&) = delete;
+  FileLock& operator=(const FileLock&) = delete;
+
+  FileLock(FileLock&& other) noexcept;
+  FileLock& operator=(FileLock&& other) noexcept;
+
+  bool acquire(const Path& path, Mode mode, bool blocking = true);
+  void release();
+  bool held() const noexcept { return handle_ != nullptr; }
+
+ private:
+  void* handle_ = nullptr;
+};
+
+std::optional<std::string> get_env(std::string_view name);
+std::string expand_env_references(std::string_view text, bool* missing = nullptr);
+
+std::optional<std::string> resolve_secret(std::string_view spec);
+
+bool credential_store_write(std::string_view target, std::string_view secret);
+std::optional<std::string> credential_store_read(std::string_view target);
+bool credential_store_delete(std::string_view target);
+
+std::string redact_secrets(std::string_view text,
+                           const std::vector<std::string>& known_secrets = {});
+bool contains_secret_like_value(std::string_view text);
+
+struct HttpRequest {
+  std::string method = "GET";
+  std::string url;
+  std::vector<std::pair<std::string, std::string>> headers;
+  std::string body;
+  int timeout_ms = 30000;
+};
+
+struct HttpResponse {
+  int status_code = 0;
+  std::string headers;
+  std::string body;
+  std::string error;
+  bool canceled = false;
+
+  bool ok() const {
+    return error.empty() && !canceled && status_code >= 200 &&
+           status_code < 300;
+  }
+};
+
+using StreamCallback = std::function<void(std::string_view)>;
+using AbortPredicate = std::function<bool()>;
+
+class IHttpClient {
+ public:
+  virtual ~IHttpClient() = default;
+  virtual HttpResponse send(const HttpRequest& request) = 0;
+
+  virtual HttpResponse send_stream(const HttpRequest& request,
+                                   const StreamCallback& on_chunk,
+                                   const AbortPredicate& is_cancelled) {
+    HttpResponse response = send(request);
+    if (is_cancelled && is_cancelled()) {
+      response.canceled = true;
+      response.body.clear();
+      return response;
+    }
+    if (on_chunk && !response.body.empty()) {
+      on_chunk(response.body);
+    }
+    return response;
+  }
+};
+
+std::unique_ptr<IHttpClient> make_http_client();
+
+// Long-lived child process (stdio transport). The process is placed in a Job
+// Object so it is killed when the handle is closed or the parent exits.
+struct ChildProcessRequest {
+  std::vector<std::string> argv;
+  std::vector<std::pair<std::string, std::string>> env_extra;
+  bool filter_environment = false;
+  std::vector<std::string> env_allowlist;
+  Path working_directory;
+  bool create_no_window = true;
+};
+
+class IChildProcess {
+ public:
+  virtual ~IChildProcess() = default;
+
+  virtual bool start(const ChildProcessRequest& request,
+                     std::string* error) = 0;
+  virtual bool write_stdin(std::string_view data, std::string* error) = 0;
+  virtual void close_stdin() = 0;
+  // Blocking reads. Return >0 bytes read, 0 on EOF, -1 on error.
+  virtual int read_stdout(char* buffer, std::size_t size,
+                         std::string* error) = 0;
+  virtual int read_stderr(char* buffer, std::size_t size,
+                         std::string* error) = 0;
+  virtual bool running() const = 0;
+  // Returns the exit code, or -1 when the timeout expires.
+  virtual int wait_exit(int timeout_ms) = 0;
+  virtual void terminate(unsigned int exit_code = 1) = 0;
+  virtual unsigned int pid() const = 0;
+};
+
+std::unique_ptr<IChildProcess> make_child_process();
+
+// Byte stream over a Windows Named Pipe (or the platform equivalent).
+class IByteStream {
+ public:
+  virtual ~IByteStream() = default;
+  virtual bool write(std::string_view data, std::string* error) = 0;
+  // Blocking read. Return >0 bytes read, 0 on EOF, -1 on error.
+  virtual int read(char* buffer, std::size_t size, std::string* error) = 0;
+  virtual void close() = 0;
+  virtual bool connected() const = 0;
+};
+
+std::unique_ptr<IByteStream> connect_named_pipe(std::string_view pipe_name,
+                                               int timeout_ms,
+                                               std::string* error);
+
+}  // namespace kantoku::platform

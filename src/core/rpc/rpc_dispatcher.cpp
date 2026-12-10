@@ -1,0 +1,2604 @@
+#include "core/rpc/rpc_dispatcher.h"
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <map>
+#include <thread>
+#include <utility>
+
+#include "core/mcp/mcp_manager.h"
+#include "core/recall/recall.h"
+#include "core/rpc/rpc_util.h"
+#include "core/supervisor/runtime.h"
+#include "core/tools/builtin_tools.h"
+
+namespace kantoku::rpc {
+namespace {
+
+namespace project = kantoku::project;
+namespace session = kantoku::session;
+namespace supervisor = kantoku::supervisor;
+namespace task = kantoku::task;
+
+struct RpcFailure {
+  RpcError error;
+};
+
+[[noreturn]] void fail(ErrorCode code, std::string message,
+                       nlohmann::json data = nullptr) {
+  RpcFailure failure;
+  failure.error.code = error_code_value(code);
+  failure.error.message = std::move(message);
+  failure.error.data = std::move(data);
+  throw failure;
+}
+
+std::string require_string(const nlohmann::json& params, const char* key) {
+  const auto value = param_optional_string(params, key);
+  if (!value.has_value() || value->empty()) {
+    fail(ErrorCode::InvalidParams,
+         std::string("missing required string parameter: ") + key);
+  }
+  return *value;
+}
+
+nlohmann::json status_usage_json(const session::UsageTotals& totals) {
+  return usage_totals_to_json(totals);
+}
+
+nlohmann::json port_value_json(const project::PortValue& value) {
+  return {{"version", value.version},
+          {"value", value.value},
+          {"updatedAt", value.updatedAt}};
+}
+
+nlohmann::json received_input_json(const project::ReceivedInput& input) {
+  return {{"fromSession", input.fromSession},
+          {"port", input.port},
+          {"version", input.version},
+          {"value", input.value},
+          {"at", input.at}};
+}
+
+nlohmann::json session_info_json(const supervisor::SessionNodeInfo& info,
+                                 const project::WorkspaceGraph& graph) {
+  std::string project_id = graph.project_of(info.id);
+  if (project_id.empty()) {
+    project_id = info.project_id;
+  }
+  nlohmann::json value = {
+      {"sessionId", info.id},
+      {"parentSessionId", info.parent_id},
+      {"projectId", project_id},
+      {"purpose", info.purpose},
+      {"taskIds", info.task_ids},
+      {"scope", info.scope},
+      {"addedBy", info.added_by},
+      {"depth", info.depth},
+      {"status", info.status},
+      {"path", info.path},
+      {"outputVersion", info.output_version},
+      {"lastSeenOutputVersion", info.last_seen_output_version},
+      {"inputPorts", info.input_ports},
+      {"outputPorts", info.output_ports},
+      {"children", info.children},
+      {"unread", info.unread},
+      {"attention", info.attention},
+      {"statusSymbol", graph.status_symbol(info.id)},
+      {"statusLabel", graph.status_label(info.id)},
+  };
+  return value;
+}
+
+nlohmann::json task_status_transition(task::TaskStore& store,
+                                      const std::string& id,
+                                      task::TaskStatus status,
+                                      const std::string& actor,
+                                      const std::string& reason) {
+  std::string error;
+  if (!store.set_status(id, status, &error, actor, reason)) {
+    fail(ErrorCode::Conflict,
+         error.empty() ? "invalid task status transition" : error,
+         {{"taskId", id}, {"status", std::string(task::to_string(status))}});
+  }
+  return {{"taskId", id}, {"status", std::string(task::to_string(status))}};
+}
+
+std::string next_task_id(task::TaskStore& store) {
+  int maximum = 0;
+  for (const auto& item : store.list_tasks(nullptr)) {
+    if (item.id.rfind("T-", 0) != 0) {
+      continue;
+    }
+    try {
+      maximum = std::max(maximum, std::stoi(item.id.substr(2)));
+    } catch (const std::exception&) {
+      continue;
+    }
+  }
+  return "T-" + std::to_string(maximum + 1);
+}
+
+std::string session_status_name(const std::string& status) {
+  if (status == "active" || status == "idle" || status == "dormant" ||
+      status == "archived") {
+    return status;
+  }
+  return {};
+}
+
+nlohmann::json task_totals_json(const std::vector<task::Task>& tasks) {
+  std::map<std::string, int> by_status;
+  int open = 0;
+  for (const auto& item : tasks) {
+    ++by_status[std::string(task::to_string(item.status))];
+    if (!task::is_terminal(item.status)) {
+      ++open;
+    }
+  }
+  return {{"count", tasks.size()}, {"open", open}, {"byStatus", by_status}};
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// PTY service (backs the pty.* methods)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct RpcPtyInfo {
+  std::string id;
+  std::string command;
+  std::string session_id;
+  std::int64_t created_at = 0;
+  std::uint64_t seq = 0;
+  int columns = 80;
+  int rows = 24;
+  bool running = false;
+  bool attached = false;
+  bool exited = false;
+  int exit_code = -1;
+};
+
+std::int64_t pty_now_ms() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(system_clock::now().time_since_epoch())
+      .count();
+}
+
+nlohmann::json pty_strings_json(const std::vector<std::string>& values) {
+  nlohmann::json result = nlohmann::json::array();
+  for (const auto& value : values) {
+    result.push_back(value);
+  }
+  return result;
+}
+
+nlohmann::json pty_screen_json(const PtyScreen& screen) {
+  return {{"columns", screen.columns},
+          {"rows", screen.rows},
+          {"cursorRow", screen.cursor_row},
+          {"cursorColumn", screen.cursor_column},
+          {"scrollbackCount", screen.scrollback_count},
+          {"visible", pty_strings_json(screen.visible)},
+          {"scrollback", pty_strings_json(screen.scrollback)}};
+}
+
+nlohmann::json pty_info_json(const RpcPtyInfo& info) {
+  return {{"ptyId", info.id},
+          {"command", info.command},
+          {"sessionId", info.session_id},
+          {"createdAt", info.created_at},
+          {"seq", info.seq},
+          {"columns", info.columns},
+          {"rows", info.rows},
+          {"running", info.running},
+          {"attached", info.attached},
+          {"exited", info.exited},
+          {"exitCode", info.exit_code}};
+}
+
+// Returns the scrollback lines that have not been streamed yet.  The VT ring
+// drops old lines once it is full, so when the recorded index no longer moves
+// we look for the last line we sent and resume after it.
+std::vector<std::string> take_new_scrollback(
+    std::size_t* sent, std::string* last_sent,
+    const std::vector<std::string>& lines) {
+  if (lines.empty()) {
+    return {};
+  }
+  std::size_t start = *sent;
+  if (start > lines.size()) {
+    start = 0;
+  }
+  if (start == lines.size()) {
+    if (last_sent->empty() || lines.back() == *last_sent) {
+      return {};
+    }
+    start = 0;
+    for (std::size_t i = lines.size(); i-- > 0;) {
+      if (lines[i] == *last_sent) {
+        start = i + 1;
+        break;
+      }
+    }
+    if (start == 0) {
+      // The overlap was lost; resend a bounded tail rather than nothing.
+      start = lines.size() > 50 ? lines.size() - 50 : 0;
+    }
+  }
+  *sent = lines.size();
+  *last_sent = lines.back();
+  return {lines.begin() + start, lines.end()};
+}
+
+}  // namespace
+
+// Owns the PTY sessions of one dispatcher and pumps their output into
+// `pty.output` / `pty.exit` event notifications.  A single poll thread drains
+// every host; output is only streamed while a viewer is attached because the
+// backend keeps buffering for later snapshots.
+class RpcPtyService {
+ public:
+  using EventSink =
+      std::function<void(const std::string& type, nlohmann::json params)>;
+
+  RpcPtyService(PtyHostFactory factory, EventSink sink)
+      : factory_(std::move(factory)), sink_(std::move(sink)) {
+    if (factory_) {
+      thread_ = std::thread([this] { run(); });
+    }
+  }
+
+  ~RpcPtyService() { stop(); }
+
+  RpcPtyService(const RpcPtyService&) = delete;
+  RpcPtyService& operator=(const RpcPtyService&) = delete;
+
+  bool available() const { return static_cast<bool>(factory_); }
+
+  std::string spawn(const PtyLaunchOptions& options,
+                    const std::string& session_id, std::string* error) {
+    if (!factory_) {
+      if (error != nullptr) {
+        *error = "PTY backend is not available in this build";
+      }
+      return {};
+    }
+    std::unique_ptr<IPtyHost> host;
+    try {
+      host = factory_();
+    } catch (const std::exception& failure) {
+      if (error != nullptr) {
+        *error = failure.what();
+      }
+      return {};
+    }
+    if (!host) {
+      if (error != nullptr) {
+        *error = "PTY backend could not create a terminal";
+      }
+      return {};
+    }
+    std::string start_error;
+    if (!host->start(options, &start_error)) {
+      if (error != nullptr) {
+        *error = start_error.empty() ? "failed to start PTY" : start_error;
+      }
+      return {};
+    }
+    // Streaming is opt-in through pty.attach.
+    host->detach();
+
+    auto entry = std::make_shared<Entry>();
+    entry->command = options.command;
+    entry->session_id = session_id;
+    entry->created_at = pty_now_ms();
+    entry->columns = options.size.columns;
+    entry->rows = options.size.rows;
+    entry->host = std::move(host);
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      entry->id = "pty-" + std::to_string(++next_id_);
+      entries_[entry->id] = entry;
+    }
+    wakeup_.notify_all();
+    return entry->id;
+  }
+
+  bool write(const std::string& id, std::string_view data, std::string* error) {
+    const auto entry = find(id, error);
+    if (!entry) {
+      return false;
+    }
+    if (!entry->host->write(data)) {
+      if (error != nullptr) {
+        *error = "PTY is not running: " + id;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  bool resize(const std::string& id, PtySize size, std::string* error) {
+    const auto entry = find(id, error);
+    if (!entry) {
+      return false;
+    }
+    const PtySize clamped{std::clamp(size.columns, 20, 500),
+                          std::clamp(size.rows, 5, 200)};
+    if (!entry->host->resize(clamped)) {
+      if (error != nullptr) {
+        *error = "PTY is not running: " + id;
+      }
+      return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    entry->columns = clamped.columns;
+    entry->rows = clamped.rows;
+    return true;
+  }
+
+  bool attach(const std::string& id, PtyScreen* screen, std::uint64_t* seq,
+              std::string* error) {
+    const auto entry = find(id, error);
+    if (!entry) {
+      return false;
+    }
+    entry->host->attach();
+    PtyScreen snapshot = entry->host->snapshot();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (seq != nullptr) {
+        *seq = entry->seq;
+      }
+      entry->scrollback_sent = snapshot.scrollback.size();
+      entry->last_scrollback_line =
+          snapshot.scrollback.empty() ? std::string()
+                                      : snapshot.scrollback.back();
+    }
+    if (screen != nullptr) {
+      constexpr std::size_t kReplayLines = 400;
+      if (snapshot.scrollback.size() > kReplayLines) {
+        snapshot.scrollback.erase(
+            snapshot.scrollback.begin(),
+            snapshot.scrollback.end() - kReplayLines);
+      }
+      *screen = std::move(snapshot);
+    }
+    return true;
+  }
+
+  bool detach(const std::string& id, std::string* error) {
+    const auto entry = find(id, error);
+    if (!entry) {
+      return false;
+    }
+    entry->host->detach();
+    return true;
+  }
+
+  bool kill(const std::string& id, int exit_code, std::string* error) {
+    std::shared_ptr<Entry> entry;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto it = entries_.find(id);
+      if (it == entries_.end()) {
+        if (error != nullptr) {
+          *error = "PTY not found: " + id;
+        }
+        return false;
+      }
+      entry = it->second;
+      entries_.erase(it);
+    }
+    if (entry->host->running()) {
+      entry->host->kill(exit_code);
+    }
+    bool emit = false;
+    std::uint64_t seq = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!entry->exit_emitted) {
+        entry->exit_emitted = true;
+        entry->exit_code = exit_code;
+        seq = ++entry->seq;
+        emit = true;
+      }
+    }
+    if (emit && sink_) {
+      sink_("pty.exit", {{"ptyId", id},
+                         {"sessionId", entry->session_id},
+                         {"seq", seq},
+                         {"exitCode", exit_code},
+                         {"killed", true}});
+    }
+    return true;
+  }
+
+  std::vector<RpcPtyInfo> list() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<RpcPtyInfo> result;
+    result.reserve(entries_.size());
+    for (const auto& item : entries_) {
+      result.push_back(info_of(*item.second));
+    }
+    return result;
+  }
+
+  void stop() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stop_) {
+        return;
+      }
+      stop_ = true;
+    }
+    wakeup_.notify_all();
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+    std::map<std::string, std::shared_ptr<Entry>> entries;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      entries.swap(entries_);
+    }
+    // Host destructors (and their process cleanup) run outside the lock.
+  }
+
+ private:
+  struct Entry {
+    std::string id;
+    std::string command;
+    std::string session_id;
+    std::int64_t created_at = 0;
+    std::uint64_t seq = 0;
+    int columns = 80;
+    int rows = 24;
+    // Scrollback lines already streamed for this entry.
+    std::size_t scrollback_sent = 0;
+    std::string last_scrollback_line;
+    bool exit_emitted = false;
+    int exit_code = -1;
+    std::unique_ptr<IPtyHost> host;
+  };
+
+  void run() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (!stop_) {
+      std::vector<std::shared_ptr<Entry>> entries;
+      entries.reserve(entries_.size());
+      for (auto& item : entries_) {
+        entries.push_back(item.second);
+      }
+      lock.unlock();
+      for (auto& entry : entries) {
+        pump(*entry);
+      }
+      lock.lock();
+      wakeup_.wait_for(lock, std::chrono::milliseconds(20),
+                       [this] { return stop_; });
+    }
+  }
+
+  void pump(Entry& entry) {
+    // Drain a bounded batch so one chatty terminal cannot starve the others.
+    for (int i = 0; i < 64; ++i) {
+      std::optional<PtyEvent> event = entry.host->poll(0);
+      if (!event.has_value()) {
+        break;
+      }
+      if (event->type == PtyEventType::Exit) {
+        bool emit = false;
+        std::uint64_t seq = 0;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          if (!entry.exit_emitted) {
+            entry.exit_emitted = true;
+            entry.exit_code = event->exit_code;
+            seq = ++entry.seq;
+            emit = true;
+          }
+        }
+        if (emit && sink_) {
+          sink_("pty.exit", {{"ptyId", entry.id},
+                             {"sessionId", entry.session_id},
+                             {"seq", seq},
+                             {"exitCode", event->exit_code}});
+        }
+        continue;
+      }
+      if (event->data.empty() || !entry.host->attached()) {
+        continue;
+      }
+      emit_output(entry, event->data);
+    }
+  }
+
+  void emit_output(Entry& entry, const std::string& data) {
+    PtyScreen screen = entry.host->snapshot();
+    std::vector<std::string> fresh;
+    std::uint64_t seq = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      seq = ++entry.seq;
+      fresh = take_new_scrollback(&entry.scrollback_sent,
+                                  &entry.last_scrollback_line,
+                                  screen.scrollback);
+    }
+    if (!sink_) {
+      return;
+    }
+    screen.scrollback = std::move(fresh);
+    sink_("pty.output", {{"ptyId", entry.id},
+                         {"sessionId", entry.session_id},
+                         {"seq", seq},
+                         {"data", data},
+                         {"screen", pty_screen_json(screen)}});
+  }
+
+  std::shared_ptr<Entry> find(const std::string& id,
+                              std::string* error) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = entries_.find(id);
+    if (it == entries_.end()) {
+      if (error != nullptr) {
+        *error = "PTY not found: " + id;
+      }
+      return nullptr;
+    }
+    return it->second;
+  }
+
+  RpcPtyInfo info_of(const Entry& entry) const {
+    RpcPtyInfo info;
+    info.id = entry.id;
+    info.command = entry.command;
+    info.session_id = entry.session_id;
+    info.created_at = entry.created_at;
+    info.seq = entry.seq;
+    info.columns = entry.columns;
+    info.rows = entry.rows;
+    info.running = entry.host->running();
+    info.attached = entry.host->attached();
+    info.exited = entry.exit_emitted || !info.running;
+    info.exit_code =
+        entry.exit_emitted ? entry.exit_code : entry.host->exit_code();
+    return info;
+  }
+
+  PtyHostFactory factory_;
+  EventSink sink_;
+
+  mutable std::mutex mutex_;
+  std::condition_variable wakeup_;
+  std::map<std::string, std::shared_ptr<Entry>> entries_;
+  unsigned long long next_id_ = 0;
+  bool stop_ = false;
+  std::thread thread_;
+};
+
+RpcDispatcher::RpcDispatcher(RpcDispatcherOptions options)
+    : options_(std::move(options)),
+      sessions_([&]() {
+        supervisor::SessionManagerOptions session_options;
+        session_options.data_dir = options_.data_dir;
+        session_options.workspace = options_.workspace;
+        return session_options;
+      }()),
+      tasks_(options_.data_dir) {
+  approvals_ = options_.approvals != nullptr ? options_.approvals
+                                             : &owned_approvals_;
+  mcp_ = options_.mcp;
+  recall_ = options_.recall;
+  agent_ = options_.agent;
+  default_session_id_ = options_.session_id;
+
+  std::string error;
+  tasks_.initialize(&error);
+
+  if (!default_session_id_.empty()) {
+    const std::filesystem::path path =
+        find_session_file(options_.data_dir, default_session_id_);
+    if (!path.empty() && sessions_.node(default_session_id_) == nullptr) {
+      auto loaded = session::Session::load(path, &error);
+      if (loaded.has_value()) {
+        sessions_.attach_root(std::move(*loaded), "rpc client");
+      }
+    }
+  }
+  register_methods();
+}
+
+RpcDispatcher::~RpcDispatcher() {
+  // Join the PTY poll thread before the event sink and mutexes go away.
+  pty_.reset();
+}
+
+void RpcDispatcher::set_pty_host_factory(PtyHostFactory factory) {
+  pty_.reset();
+  if (!factory) {
+    return;
+  }
+  pty_ = std::make_unique<RpcPtyService>(
+      std::move(factory),
+      [this](const std::string& type, nlohmann::json params) {
+        emit_event(type, std::move(params));
+      });
+}
+
+void RpcDispatcher::register_method(std::string method, Handler handler) {
+  methods_.emplace(std::move(method), std::move(handler));
+}
+
+void RpcDispatcher::register_methods() {
+  // workspace.*
+  register_method("workspace.status",
+                  [this](const auto& p) { return workspace_status(p); });
+  register_method("workspace.graph",
+                  [this](const auto& p) { return workspace_graph(p); });
+  register_method("workspace.list",
+                  [this](const auto& p) { return workspace_list(p); });
+  register_method("workspace.pin",
+                  [this](const auto& p) { return workspace_pin(p); });
+
+  // memory.*
+  register_method("memory.query",
+                  [this](const auto& p) { return memory_query(p); });
+
+  // skill.*
+  register_method("skill.list",
+                  [this](const auto& p) { return skill_list(p); });
+  register_method("skill.load",
+                  [this](const auto& p) { return skill_load(p); });
+
+  // project.*
+  register_method("project.list",
+                  [this](const auto& p) { return project_list(p); });
+  register_method("project.get",
+                  [this](const auto& p) { return project_get(p); });
+  register_method("project.create",
+                  [this](const auto& p) { return project_create(p); });
+  register_method("project.update",
+                  [this](const auto& p) { return project_update(p); });
+  register_method("project.pin",
+                  [this](const auto& p) { return project_pin(p); });
+  register_method("project.archive",
+                  [this](const auto& p) { return project_archive(p); });
+  register_method("project.merge",
+                  [this](const auto& p) { return project_merge(p); });
+
+  // session.*
+  register_method("session.list",
+                  [this](const auto& p) { return session_list(p); });
+  register_method("session.get",
+                  [this](const auto& p) { return session_get(p); });
+  register_method("session.read",
+                  [this](const auto& p) { return session_read(p); });
+  register_method("session.output",
+                  [this](const auto& p) { return session_output(p); });
+  register_method("session.use",
+                  [this](const auto& p) { return session_use(p); });
+  register_method("session.create", [this](const auto& p) {
+    return session_manage("create", p);
+  });
+  register_method("session.fork", [this](const auto& p) {
+    return session_manage("fork", p);
+  });
+  register_method("session.branch", [this](const auto& p) {
+    return session_manage("branch", p);
+  });
+  register_method("session.switch", [this](const auto& p) {
+    return session_manage("switch", p);
+  });
+  register_method("session.plan", [this](const auto& p) {
+    return session_manage("plan", p);
+  });
+  register_method("session.move", [this](const auto& p) {
+    return session_manage("move", p);
+  });
+  register_method("session.send", [this](const auto& p) {
+    return session_manage("send", p);
+  });
+  register_method("session.publish", [this](const auto& p) {
+    return session_manage("publish_output", p);
+  });
+  register_method("session.connect", [this](const auto& p) {
+    return session_manage("connect", p);
+  });
+  register_method("session.disconnect", [this](const auto& p) {
+    return session_manage("disconnect", p);
+  });
+  register_method("session.archive", [this](const auto& p) {
+    return session_manage("archive", p);
+  });
+  register_method("session.pin",
+                  [this](const auto& p) { return session_pin(p); });
+  register_method("session.status",
+                  [this](const auto& p) { return session_set_status(p); });
+
+  // port.*
+  register_method("port.list",
+                  [this](const auto& p) { return port_list(p); });
+  register_method("port.set",
+                  [this](const auto& p) { return port_set(p); });
+  register_method("port.publish", [this](const auto& p) {
+    return session_manage("publish_output", p);
+  });
+  register_method("port.connect", [this](const auto& p) {
+    return session_manage("connect", p);
+  });
+  register_method("port.disconnect", [this](const auto& p) {
+    return session_manage("disconnect", p);
+  });
+
+  // task.*
+  register_method("task.list",
+                  [this](const auto& p) { return task_list(p); });
+  register_method("task.get", [this](const auto& p) { return task_get(p); });
+  register_method("task.create",
+                  [this](const auto& p) { return task_create(p); });
+  register_method("task.update",
+                  [this](const auto& p) { return task_update(p); });
+  register_method("task.delete",
+                  [this](const auto& p) { return task_delete(p); });
+  register_method("task.status",
+                  [this](const auto& p) { return task_set_status(p); });
+  register_method("task.depends.add", [this](const auto& p) {
+    return task_dependency("add", p);
+  });
+  register_method("task.depends.remove", [this](const auto& p) {
+    return task_dependency("remove", p);
+  });
+  register_method("task.import",
+                  [this](const auto& p) { return task_import(p); });
+  register_method("task.events",
+                  [this](const auto& p) { return task_events(p); });
+
+  // agent.*
+  register_method("agent.prompt",
+                  [this](const auto& p) { return agent_prompt(p); });
+  register_method("agent.steer", [this](const auto& p) {
+    return agent_control("steer", p);
+  });
+  register_method("agent.follow_up", [this](const auto& p) {
+    return agent_control("follow_up", p);
+  });
+  register_method("agent.cancel", [this](const auto& p) {
+    return agent_control("cancel", p);
+  });
+  register_method("agent.status",
+                  [this](const auto& p) { return agent_status(p); });
+
+  // mcp.*
+  register_method("mcp.list",
+                  [this](const auto& p) { return mcp_list(p); });
+  register_method("mcp.enable", [this](const auto& p) {
+    return mcp_enable(p, true);
+  });
+  register_method("mcp.disable", [this](const auto& p) {
+    return mcp_enable(p, false);
+  });
+  register_method("mcp.register",
+                  [this](const auto& p) { return mcp_register(p); });
+  register_method("mcp.tools",
+                  [this](const auto& p) { return mcp_tools(p); });
+  register_method("mcp.call",
+                  [this](const auto& p) { return mcp_call(p); });
+
+  // escalate.*
+  register_method("escalate.list",
+                  [this](const auto& p) { return escalate_list(p); });
+  register_method("escalate.get",
+                  [this](const auto& p) { return escalate_get(p); });
+  register_method("escalate.create",
+                  [this](const auto& p) { return escalate_create(p); });
+  register_method("escalate.answer",
+                  [this](const auto& p) { return escalate_answer(p); });
+
+  // triage.*
+  register_method("triage.list",
+                  [this](const auto& p) { return triage_list(p); });
+  register_method("triage.create",
+                  [this](const auto& p) { return triage_create(p); });
+  register_method("triage.resolve",
+                  [this](const auto& p) { return triage_resolve(p); });
+
+  // usage.*
+  register_method("usage.get",
+                  [this](const auto& p) { return usage_get(p); });
+
+  // approval.*
+  register_method("approval.list",
+                  [this](const auto& p) { return approval_list(p); });
+  register_method("approval.decide",
+                  [this](const auto& p) { return approval_decide(p); });
+
+  // pty.*
+  register_method("pty.spawn",
+                  [this](const auto& p) { return pty_spawn(p); });
+  register_method("pty.write",
+                  [this](const auto& p) { return pty_write(p); });
+  register_method("pty.resize",
+                  [this](const auto& p) { return pty_resize(p); });
+  register_method("pty.attach",
+                  [this](const auto& p) { return pty_attach(p); });
+  register_method("pty.detach",
+                  [this](const auto& p) { return pty_detach(p); });
+  register_method("pty.kill",
+                  [this](const auto& p) { return pty_kill(p); });
+  register_method("pty.list",
+                  [this](const auto& p) { return pty_list(p); });
+
+  // rpc.*
+  register_method("rpc.ping",
+                  [this](const auto& p) { return rpc_ping(p); });
+  register_method("rpc.version",
+                  [this](const auto& p) { return rpc_version(p); });
+  register_method("rpc.shutdown",
+                  [this](const auto& p) { return rpc_shutdown(p); });
+}
+
+std::vector<std::string> RpcDispatcher::method_names() const {
+  std::vector<std::string> names;
+  names.reserve(methods_.size());
+  for (const auto& [name, handler] : methods_) {
+    (void)handler;
+    names.push_back(name);
+  }
+  return names;
+}
+
+std::optional<nlohmann::json> RpcDispatcher::handle(
+    const nlohmann::json& message) {
+  const RpcParseResult parsed = parse_request(message);
+  if (!parsed.ok) {
+    return make_error_response(nullptr, parsed.error);
+  }
+  const RpcRequest& request = parsed.request;
+  const auto it = methods_.find(request.method);
+  if (it == methods_.end()) {
+    if (!request.has_id) {
+      return std::nullopt;
+    }
+    return make_error_response(
+        request.id, RpcError{error_code_value(ErrorCode::MethodNotFound),
+                             "unknown method: " + request.method,
+                             {{"method", request.method}}});
+  }
+  try {
+    nlohmann::json result = it->second(request.params);
+    if (!request.has_id) {
+      return std::nullopt;
+    }
+    return make_response(request.id, std::move(result));
+  } catch (const RpcFailure& failure) {
+    if (!request.has_id) {
+      return std::nullopt;
+    }
+    return make_error_response(request.id, failure.error);
+  } catch (const std::exception& error) {
+    if (!request.has_id) {
+      return std::nullopt;
+    }
+    return make_error_response(
+        request.id, RpcError{error_code_value(ErrorCode::InternalError),
+                             error.what()});
+  }
+}
+
+std::optional<nlohmann::json> RpcDispatcher::handle_line(
+    std::string_view line, RpcError* parse_error) {
+  RpcError error;
+  const auto decoded = decode_line(line, &error);
+  if (!decoded.has_value()) {
+    if (parse_error != nullptr) {
+      *parse_error = error;
+    }
+    return make_error_response(nullptr, error);
+  }
+  return handle(*decoded);
+}
+
+void RpcDispatcher::set_event_sink(RpcNotificationSink sink) {
+  std::lock_guard<std::mutex> guard(event_mutex_);
+  event_sink_ = std::move(sink);
+}
+
+void RpcDispatcher::emit_event(const std::string& type,
+                               nlohmann::json params) {
+  std::lock_guard<std::mutex> guard(event_mutex_);
+  const std::int64_t seq = ++event_seq_;
+  if (!event_sink_) {
+    return;
+  }
+  event_sink_(make_event(type, std::move(params), seq));
+}
+
+int RpcDispatcher::pump_events(supervisor::IEventSource& source,
+                               int max_events) {
+  int forwarded = 0;
+  while (forwarded < max_events && source.has_pending_events()) {
+    const std::optional<supervisor::SupervisorEvent> event =
+        source.wait_for_event(0);
+    if (!event.has_value()) {
+      break;
+    }
+    emit_event("supervisor." + std::string(
+                                  supervisor::event_kind_name(event->kind)),
+               {{"eventId", event->id},
+                {"taskId", event->task_id},
+                {"jobId", event->job_id},
+                {"detail", event->detail},
+                {"data", event->data}});
+    ++forwarded;
+  }
+  return forwarded;
+}
+
+nlohmann::json RpcDispatcher::session_manage_result_json(
+    const supervisor::SessionManageResult& result) {
+  return {{"ok", result.ok},
+          {"needsConfirmation", result.needs_confirmation},
+          {"sessionId", result.session_id},
+          {"errorClass", result.error_class},
+          {"error", result.error},
+          {"nextActions", result.next_actions},
+          {"data", result.data}};
+}
+
+std::string RpcDispatcher::session_id_param(
+    const nlohmann::json& params) const {
+  return param_string(params, "sessionId", default_session_id_);
+}
+
+std::optional<session::Session> RpcDispatcher::load_session(
+    const std::string& id, std::string* error) const {
+  const std::filesystem::path path = find_session_file(options_.data_dir, id);
+  if (path.empty()) {
+    if (error != nullptr) {
+      *error = "session not found: " + id;
+    }
+    return std::nullopt;
+  }
+  return session::Session::load(path, error);
+}
+
+// ---------------------------------------------------------------------------
+// workspace.*
+// ---------------------------------------------------------------------------
+
+nlohmann::json RpcDispatcher::workspace_status(const nlohmann::json& params) {
+  (void)params;
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  std::string error;
+  const auto project_list = sessions_.projects().list(&error);
+  const auto task_list = tasks_.list_tasks(&error);
+  nlohmann::json result = {
+      {"workspace", kantoku::platform::path_to_utf8(options_.workspace)},
+      {"dataDir", kantoku::platform::path_to_utf8(options_.data_dir)},
+      {"protocolVersion", std::string(kProtocolVersion)},
+      {"model", options_.model},
+      {"sessionId", default_session_id_},
+      {"sessions", sessions_.nodes().size()},
+      {"sessionRoots", sessions_.graph().roots()},
+      {"projects", project_list.size()},
+      {"tasks", task_list.size()},
+      {"taskSummary", task_totals_json(task_list)},
+      {"escalations", tasks_.list_escalations(&error).size()},
+      {"triage", tasks_.list_triage(&error).size()},
+      {"pendingApprovals", approvals_->pending().size()},
+      {"mcpServers", mcp_ == nullptr ? 0 : mcp_->servers().size()},
+      {"agentConfigured", agent_ != nullptr},
+  };
+  if (agent_ != nullptr) {
+    result["agent"] = agent_->status();
+  }
+  return result;
+}
+
+nlohmann::json RpcDispatcher::workspace_graph(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string project_filter = param_string(params, "projectId");
+  nlohmann::json nodes = nlohmann::json::array();
+  for (const auto& [id, node] : sessions_.graph().nodes()) {
+    if (!project_filter.empty() &&
+        sessions_.graph().project_of(id) != project_filter) {
+      continue;
+    }
+    nlohmann::json value = node.to_json();
+    value["statusSymbol"] = sessions_.graph().status_symbol(id);
+    value["statusLabel"] = sessions_.graph().status_label(id);
+    value["unread"] = node.unread();
+    nodes.push_back(std::move(value));
+  }
+  nlohmann::json edges = nlohmann::json::array();
+  for (const auto& edge : sessions_.graph().edges()) {
+    if (project_filter.empty() ||
+        (sessions_.graph().project_of(edge.fromSession) == project_filter &&
+         sessions_.graph().project_of(edge.toSession) == project_filter)) {
+      edges.push_back(edge.to_json());
+    }
+  }
+  const std::size_t node_count = nodes.size();
+  return {{"nodes", std::move(nodes)},
+          {"edges", std::move(edges)},
+          {"count", node_count}};
+}
+
+// ---------------------------------------------------------------------------
+// project.*
+// ---------------------------------------------------------------------------
+
+nlohmann::json RpcDispatcher::project_list(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  std::string error;
+  std::vector<project::Project> items =
+      param_bool(params, "ordered", true) ? sessions_.projects().ordered(&error)
+                                          : sessions_.projects().list(&error);
+  nlohmann::json result = nlohmann::json::array();
+  for (const auto& item : items) {
+    result.push_back(item.to_json());
+  }
+  return {{"projects", std::move(result)}};
+}
+
+nlohmann::json RpcDispatcher::project_get(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = require_string(params, "projectId");
+  std::string error;
+  const auto found = sessions_.projects().get(id, &error);
+  if (!found.has_value()) {
+    fail(ErrorCode::NotFound, error.empty() ? "project not found: " + id
+                                           : error);
+  }
+  return found->to_json();
+}
+
+nlohmann::json RpcDispatcher::project_create(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string title = require_string(params, "title");
+  const std::string goal = param_string(params, "goal");
+  const std::string explicit_id = param_string(params, "projectId");
+  std::string error;
+  const auto created =
+      sessions_.projects().create(title, goal, &error, explicit_id);
+  if (!created.has_value()) {
+    fail(ErrorCode::ApplicationError,
+         error.empty() ? "failed to create project" : error);
+  }
+  emit_event("project.created", created->to_json());
+  return created->to_json();
+}
+
+nlohmann::json RpcDispatcher::project_update(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = require_string(params, "projectId");
+  nlohmann::json fields = nlohmann::json::object();
+  for (const auto& [key, value] : params.items()) {
+    if (key != "projectId") {
+      fields[key] = value;
+    }
+  }
+  std::string error;
+  if (!sessions_.projects().update(id, fields, &error)) {
+    fail(ErrorCode::NotFound,
+         error.empty() ? "project not found: " + id : error);
+  }
+  const auto updated = sessions_.projects().get(id, &error);
+  emit_event("project.updated", updated.has_value() ? updated->to_json()
+                                                    : nlohmann::json::object());
+  return updated.has_value() ? updated->to_json() : nlohmann::json(nullptr);
+}
+
+nlohmann::json RpcDispatcher::project_pin(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = require_string(params, "projectId");
+  const bool pinned = param_bool(params, "pinned", true);
+  int order = param_int(params, "order", -1);
+  if (pinned && order < 0) {
+    int maximum = 0;
+    for (const auto& item : sessions_.projects().list(nullptr)) {
+      if (item.pinned) {
+        maximum = std::max(maximum, item.pinOrder + 1);
+      }
+    }
+    order = maximum;
+  }
+  std::string error;
+  if (!sessions_.projects().set_pin(id, pinned, order, &error)) {
+    fail(ErrorCode::NotFound,
+         error.empty() ? "project not found: " + id : error);
+  }
+  const auto updated = sessions_.projects().get(id, &error);
+  emit_event("project.pinned", {{"projectId", id}, {"pinned", pinned}});
+  return updated.has_value() ? updated->to_json() : nlohmann::json(nullptr);
+}
+
+nlohmann::json RpcDispatcher::project_archive(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = require_string(params, "projectId");
+  std::string error;
+  if (!sessions_.projects().archive(id, &error)) {
+    fail(ErrorCode::NotFound,
+         error.empty() ? "project not found: " + id : error);
+  }
+  emit_event("project.archived", {{"projectId", id}});
+  return {{"projectId", id}, {"archived", true}};
+}
+
+nlohmann::json RpcDispatcher::project_merge(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string source = require_string(params, "sourceId");
+  const std::string target = require_string(params, "targetId");
+  std::string error;
+  if (!sessions_.projects().merge(source, target, &error)) {
+    fail(ErrorCode::Conflict,
+         error.empty() ? "failed to merge projects" : error);
+  }
+  for (const auto& root : sessions_.graph().in_project(source)) {
+    sessions_.graph().set_project(root, target, &error);
+  }
+  sessions_.graph().save(&error);
+  emit_event("project.merged", {{"sourceId", source}, {"targetId", target}});
+  return {{"sourceId", source}, {"targetId", target}, {"merged", true}};
+}
+
+// ---------------------------------------------------------------------------
+// session.*
+// ---------------------------------------------------------------------------
+
+nlohmann::json RpcDispatcher::session_list(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string project_filter = param_string(params, "projectId");
+  const std::string parent_filter = param_string(params, "parentSessionId");
+  const bool include_archived = param_bool(params, "includeArchived", false);
+  nlohmann::json items = nlohmann::json::array();
+  for (const auto& [id, info] : sessions_.nodes()) {
+    const auto* graph_node = sessions_.graph().find(id);
+    const std::string status = graph_node == nullptr ? info.status
+                                                     : graph_node->status;
+    if (!include_archived && status == "archived") {
+      continue;
+    }
+    if (!project_filter.empty() &&
+        sessions_.graph().project_of(id) != project_filter) {
+      continue;
+    }
+    if (!parent_filter.empty() && info.parent_id != parent_filter) {
+      continue;
+    }
+    items.push_back(session_info_json(info, sessions_.graph()));
+  }
+  const std::size_t count = items.size();
+  return {{"sessions", std::move(items)}, {"count", count}};
+}
+
+nlohmann::json RpcDispatcher::session_get(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = session_id_param(params);
+  if (id.empty()) {
+    fail(ErrorCode::InvalidParams, "sessionId is required");
+  }
+  std::string error;
+  const auto loaded = load_session(id, &error);
+  if (!loaded.has_value()) {
+    fail(ErrorCode::NotFound, error.empty() ? "session not found: " + id
+                                           : error);
+  }
+  nlohmann::json result = {
+      {"session", loaded->header().to_json()},
+      {"path", kantoku::platform::path_to_utf8(loaded->path())},
+      {"entryCount", loaded->entries().size()},
+      {"activeLeaf", loaded->active_leaf()},
+      {"leafCount", loaded->leaves().size()},
+      {"usage", status_usage_json(loaded->aggregate_usage())},
+  };
+  if (const auto* node = sessions_.graph().find(id)) {
+    nlohmann::json node_json = node->to_json();
+    node_json["statusSymbol"] = sessions_.graph().status_symbol(id);
+    node_json["statusLabel"] = sessions_.graph().status_label(id);
+    node_json["unread"] = node->unread();
+    result["node"] = std::move(node_json);
+  }
+  if (const auto* info = sessions_.node(id)) {
+    result["info"] = session_info_json(*info, sessions_.graph());
+  }
+  return result;
+}
+
+nlohmann::json RpcDispatcher::session_use(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = require_string(params, "sessionId");
+  std::string error;
+  const auto loaded = load_session(id, &error);
+  if (!loaded.has_value()) {
+    fail(ErrorCode::NotFound, error.empty() ? "session not found: " + id
+                                           : error);
+  }
+  if (sessions_.node(id) == nullptr) {
+    sessions_.attach_root(*loaded, "rpc default session");
+  }
+  default_session_id_ = id;
+  sessions_.graph().mark_seen(id);
+  sessions_.graph().save(&error);
+  return {{"sessionId", id},
+          {"path", kantoku::platform::path_to_utf8(loaded->path())},
+          {"default", true}};
+}
+
+nlohmann::json RpcDispatcher::session_read(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = session_id_param(params);
+  if (id.empty()) {
+    fail(ErrorCode::InvalidParams, "sessionId is required");
+  }
+  std::string error;
+  const auto loaded = load_session(id, &error);
+  if (!loaded.has_value()) {
+    fail(ErrorCode::NotFound, error.empty() ? "session not found: " + id
+                                           : error);
+  }
+  const std::vector<std::string> types = param_strings(params, "types");
+  int limit = param_int(params, "limit", 50);
+  limit = std::clamp(limit, 1, std::max(1, options_.max_session_entries));
+  const bool from_start = param_bool(params, "fromStart", false);
+
+  std::vector<nlohmann::json> matched;
+  for (const auto& entry : loaded->entries()) {
+    if (!types.empty()) {
+      const std::string type(entry_type_name(entry.type));
+      if (std::find(types.begin(), types.end(), type) == types.end()) {
+        continue;
+      }
+    }
+    matched.push_back(entry.to_json());
+  }
+  std::vector<nlohmann::json> selected;
+  if (from_start) {
+    for (std::size_t i = 0;
+         i < matched.size() && static_cast<int>(i) < limit; ++i) {
+      selected.push_back(matched[i]);
+    }
+  } else {
+    const std::size_t begin =
+        matched.size() > static_cast<std::size_t>(limit)
+            ? matched.size() - static_cast<std::size_t>(limit)
+            : 0;
+    for (std::size_t i = begin; i < matched.size(); ++i) {
+      selected.push_back(matched[i]);
+    }
+  }
+  return {{"sessionId", id},
+          {"entries", selected},
+          {"matched", matched.size()},
+          {"total", loaded->entries().size()},
+          {"activeLeaf", loaded->active_leaf()}};
+}
+
+nlohmann::json RpcDispatcher::session_output(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = session_id_param(params);
+  if (id.empty()) {
+    fail(ErrorCode::InvalidParams, "sessionId is required");
+  }
+  std::string error;
+  const auto loaded = load_session(id, &error);
+  if (!loaded.has_value()) {
+    fail(ErrorCode::NotFound, error.empty() ? "session not found: " + id
+                                           : error);
+  }
+  const session::SessionEntry* latest = nullptr;
+  for (const auto& entry : loaded->entries()) {
+    if (entry.type == session::EntryType::SessionOutput) {
+      latest = &entry;
+    }
+  }
+  if (latest == nullptr) {
+    return {{"sessionId", id}, {"found", false}};
+  }
+  const auto& value = latest->value;
+  return {{"sessionId", id},
+          {"found", true},
+          {"entryId", latest->id()},
+          {"version", value.contains("version") ? value.at("version")
+                                                : nlohmann::json(0)},
+          {"output", value.contains("output") ? value.at("output")
+                                              : nlohmann::json(nullptr)}};
+}
+
+nlohmann::json RpcDispatcher::session_pin(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = session_id_param(params);
+  if (id.empty()) {
+    fail(ErrorCode::InvalidParams, "sessionId is required");
+  }
+  auto* node = sessions_.graph().find(id);
+  if (node == nullptr) {
+    fail(ErrorCode::NotFound, "session not found in graph: " + id);
+  }
+  const bool pinned = param_bool(params, "pinned", true);
+  node->pinned = pinned;
+  if (pinned) {
+    int order = param_int(params, "order", -1);
+    if (order < 0) {
+      int maximum = 0;
+      for (const auto& [other_id, item] : sessions_.graph().nodes()) {
+        (void)other_id;
+        if (item.pinned) {
+          maximum = std::max(maximum, item.pinOrder + 1);
+        }
+      }
+      order = maximum;
+    }
+    node->pinOrder = order;
+  } else {
+    node->pinOrder = 0;
+  }
+  std::string error;
+  sessions_.graph().save(&error);
+  emit_event("session.pinned", {{"sessionId", id}, {"pinned", pinned}});
+  return {{"sessionId", id},
+          {"pinned", node->pinned},
+          {"pinOrder", node->pinOrder}};
+}
+
+nlohmann::json RpcDispatcher::session_set_status(
+    const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = session_id_param(params);
+  if (id.empty()) {
+    fail(ErrorCode::InvalidParams, "sessionId is required");
+  }
+  const std::string raw = require_string(params, "status");
+  const std::string status = session_status_name(raw);
+  if (status.empty()) {
+    fail(ErrorCode::InvalidParams,
+         "status must be active, idle, dormant or archived",
+         {{"status", raw}});
+  }
+  if (!sessions_.graph().set_status(id, status)) {
+    fail(ErrorCode::NotFound, "session not found in graph: " + id);
+  }
+  if (status == "active") {
+    sessions_.graph().wake(id);
+  }
+  std::string error;
+  sessions_.graph().save(&error);
+  emit_event("session.status", {{"sessionId", id}, {"status", status}});
+  return {{"sessionId", id}, {"status", status}};
+}
+
+nlohmann::json RpcDispatcher::session_manage(const std::string& action,
+                                             nlohmann::json params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  if (!params.is_object()) {
+    params = nlohmann::json::object();
+  }
+  params["action"] = action;
+
+  // Friendly RPC aliases.
+  if (params.contains("fromSession")) {
+    params["sourceSessionId"] = params.at("fromSession");
+  }
+  if (params.contains("toSession")) {
+    params["sessionId"] = params.at("toSession");
+  }
+  if (action == "move" && param_bool(params, "root", false)) {
+    params.erase("parentSessionId");
+    params.erase("sourceSessionId");
+    params.erase("projectId");
+  }
+  if (!params.contains("sessionId") && action != "create" &&
+      action != "plan" && !default_session_id_.empty()) {
+    params["sessionId"] = default_session_id_;
+  }
+
+  auto request = supervisor::SessionManageRequest::from_json(params);
+  auto result = sessions_.handle(request, "user", request.rationale);
+
+  if (!result.ok) {
+    ErrorCode code = ErrorCode::ApplicationError;
+    if (result.needs_confirmation) {
+      code = ErrorCode::ApprovalRequired;
+    } else if (result.error_class == "session_not_found" ||
+               result.error_class == "edge_not_found") {
+      code = ErrorCode::NotFound;
+    } else if (result.error_class == "invalid_arguments" ||
+               result.error_class == "invalid_ports" ||
+               result.error_class == "invalid_port_value" ||
+               result.error_class == "invalid_connection" ||
+               result.error_class == "unknown_action") {
+      code = ErrorCode::InvalidParams;
+    }
+    fail(code, result.error.empty() ? "session operation failed" : result.error,
+         {{"errorClass", result.error_class},
+          {"nextActions", result.next_actions},
+          {"needsConfirmation", result.needs_confirmation}});
+  }
+
+  if (action == "create" && !result.session_id.empty()) {
+    default_session_id_ = result.session_id;
+  }
+
+  nlohmann::json event_params = {{"sessionId", result.session_id},
+                                 {"data", result.data}};
+  if (action == "create") {
+    emit_event("session.created", event_params);
+  } else if (action == "publish_output" || action == "summarize_back") {
+    emit_event("session.output", event_params);
+  } else if (action == "send") {
+    emit_event("session.input", event_params);
+  } else if (action == "connect") {
+    emit_event("session.connected", event_params);
+  } else if (action == "disconnect") {
+    emit_event("session.disconnected", event_params);
+  } else if (action == "move") {
+    emit_event("session.moved", event_params);
+  } else if (action == "archive" || action == "delete") {
+    emit_event("session.archived", event_params);
+  } else if (action == "plan") {
+    emit_event("session.plan", event_params);
+  } else if (action == "ports" || action == "port_set") {
+    emit_event("session.ports", event_params);
+  } else if (action.rfind("project_", 0) == 0) {
+    emit_event("project.updated", event_params);
+  } else {
+    emit_event("session.lifecycle", event_params);
+  }
+
+  return session_manage_result_json(result);
+}
+
+// ---------------------------------------------------------------------------
+// port.*
+// ---------------------------------------------------------------------------
+
+nlohmann::json RpcDispatcher::port_list(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = session_id_param(params);
+  if (id.empty()) {
+    fail(ErrorCode::InvalidParams, "sessionId is required");
+  }
+  const auto* node = sessions_.graph().find(id);
+  if (node == nullptr) {
+    fail(ErrorCode::NotFound, "session not found in graph: " + id);
+  }
+  nlohmann::json in_ports = nlohmann::json::array();
+  for (const auto& port : node->inPorts) {
+    in_ports.push_back(port.to_json());
+  }
+  nlohmann::json out_ports = nlohmann::json::array();
+  for (const auto& port : node->outPorts) {
+    out_ports.push_back(port.to_json());
+  }
+  nlohmann::json out_values = nlohmann::json::object();
+  for (const auto& [name, value] : node->outValues) {
+    out_values[name] = port_value_json(value);
+  }
+  nlohmann::json in_values = nlohmann::json::object();
+  for (const auto& [name, values] : node->inValues) {
+    nlohmann::json list = nlohmann::json::array();
+    for (const auto& value : values) {
+      list.push_back(received_input_json(value));
+    }
+    in_values[name] = std::move(list);
+  }
+  return {{"sessionId", id},
+          {"in", std::move(in_ports)},
+          {"out", std::move(out_ports)},
+          {"outValues", std::move(out_values)},
+          {"inValues", std::move(in_values)},
+          {"missingRequired", sessions_.graph().missing_required(id)},
+          {"requiredSatisfied", sessions_.graph().required_satisfied(id)}};
+}
+
+nlohmann::json RpcDispatcher::port_set(const nlohmann::json& params) {
+  if (param_has(params, "portName")) {
+    return session_manage("port_set", params);
+  }
+  return session_manage("ports", params);
+}
+
+// ---------------------------------------------------------------------------
+// task.*
+// ---------------------------------------------------------------------------
+
+nlohmann::json RpcDispatcher::task_list(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  std::string error;
+  std::vector<task::Task> items = tasks_.list_tasks(&error);
+  const std::string status_filter = param_string(params, "status");
+  const std::string project_filter = param_string(params, "projectId");
+  nlohmann::json result = nlohmann::json::array();
+  for (const auto& item : items) {
+    if (!status_filter.empty() &&
+        std::string(task::to_string(item.status)) != status_filter) {
+      continue;
+    }
+    if (!project_filter.empty() &&
+        (!item.project_id.has_value() || *item.project_id != project_filter)) {
+      continue;
+    }
+    result.push_back(task::task_to_json(item));
+  }
+  return {{"tasks", std::move(result)}, {"summary", task_totals_json(items)}};
+}
+
+nlohmann::json RpcDispatcher::task_get(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = require_string(params, "taskId");
+  std::string error;
+  const auto found = tasks_.get_task(id, &error);
+  if (!found.has_value()) {
+    fail(ErrorCode::NotFound,
+         error.empty() ? "task not found: " + id : error);
+  }
+  return task::task_to_json(*found);
+}
+
+nlohmann::json RpcDispatcher::task_create(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  std::string id = param_string(params, "taskId", param_string(params, "id"));
+  if (id.empty()) {
+    id = next_task_id(tasks_);
+  }
+  nlohmann::json document = {
+      {"id", id},
+      {"title", require_string(params, "title")},
+      {"status", param_string(params, "status", "draft")},
+  };
+  for (const char* key : {"projectId", "parentId", "priority", "dependsOn",
+                         "labels", "linkedSessions", "backend", "spec",
+                         "execution", "notes"}) {
+    if (param_has(params, key)) {
+      document[key] = param_json(params, key);
+    }
+  }
+  if (param_has(params, "success")) {
+    document["success"] = param_json(params, "success");
+  }
+  task::Task created = task::task_from_json(document);
+  std::string error;
+  created = tasks_.create_task(created, &error);
+  if (created.id.empty()) {
+    fail(ErrorCode::ApplicationError,
+         error.empty() ? "failed to create task" : error);
+  }
+  emit_event("task.created", task::task_to_json(created));
+  return task::task_to_json(created);
+}
+
+nlohmann::json RpcDispatcher::task_update(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = require_string(params, "taskId");
+  std::string error;
+  auto existing = tasks_.get_task(id, &error);
+  if (!existing.has_value()) {
+    fail(ErrorCode::NotFound,
+         error.empty() ? "task not found: " + id : error);
+  }
+  nlohmann::json document = task::task_to_json(*existing);
+  std::string new_status;
+  for (const auto& [key, value] : params.items()) {
+    if (key == "taskId") {
+      continue;
+    }
+    if (key == "status") {
+      if (value.is_string()) {
+        new_status = value.get<std::string>();
+      }
+      continue;
+    }
+    document[key] = value;
+  }
+  task::Task updated = task::task_from_json(document);
+  if (!tasks_.update_task(updated, &error)) {
+    fail(ErrorCode::Conflict,
+         error.empty() ? "failed to update task" : error);
+  }
+  if (!new_status.empty()) {
+    const auto parsed = task::parse_status(new_status);
+    if (!parsed.has_value()) {
+      fail(ErrorCode::InvalidParams, "unknown task status: " + new_status);
+    }
+    task_status_transition(tasks_, id, *parsed,
+                           param_string(params, "actor", "user"),
+                           param_string(params, "reason"));
+  }
+  const auto refreshed = tasks_.get_task(id, &error);
+  emit_event("task.updated", refreshed.has_value()
+                                 ? task::task_to_json(*refreshed)
+                                 : nlohmann::json::object());
+  return refreshed.has_value() ? task::task_to_json(*refreshed)
+                               : nlohmann::json(nullptr);
+}
+
+nlohmann::json RpcDispatcher::task_delete(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = require_string(params, "taskId");
+  std::string error;
+  if (!tasks_.delete_task(id, &error)) {
+    fail(ErrorCode::NotFound,
+         error.empty() ? "task not found: " + id : error);
+  }
+  emit_event("task.deleted", {{"taskId", id}});
+  return {{"taskId", id}, {"deleted", true}};
+}
+
+nlohmann::json RpcDispatcher::task_set_status(
+    const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = require_string(params, "taskId");
+  const std::string raw = require_string(params, "status");
+  const auto parsed = task::parse_status(raw);
+  if (!parsed.has_value()) {
+    fail(ErrorCode::InvalidParams, "unknown task status: " + raw);
+  }
+  const std::string actor = param_string(params, "actor", "user");
+  const std::string reason = param_string(params, "reason");
+  nlohmann::json result;
+  if (*parsed == task::TaskStatus::Done &&
+      param_bool(params, "complete", false)) {
+    std::string error;
+    if (!tasks_.complete_task(id, actor, reason, &error)) {
+      fail(ErrorCode::Conflict,
+           error.empty() ? "failed to complete task" : error);
+    }
+    result = {{"taskId", id}, {"status", "done"}};
+  } else {
+    result = task_status_transition(tasks_, id, *parsed, actor, reason);
+  }
+  emit_event("task.status", result);
+  return result;
+}
+
+nlohmann::json RpcDispatcher::task_dependency(const std::string& action,
+                                              const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = require_string(params, "taskId");
+  const std::string dependency = require_string(params, "dependencyId");
+  std::string error;
+  const bool ok =
+      action == "add" ? tasks_.add_dependency(id, dependency, &error)
+                      : tasks_.remove_dependency(id, dependency, &error);
+  if (!ok) {
+    fail(ErrorCode::Conflict,
+         error.empty() ? "dependency update failed" : error);
+  }
+  emit_event("task.dependency", {{"taskId", id},
+                                 {"dependencyId", dependency},
+                                 {"action", action}});
+  return {{"taskId", id}, {"dependencyId", dependency}, {"action", action}};
+}
+
+nlohmann::json RpcDispatcher::task_import(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string markdown = require_string(params, "markdown");
+  std::string error;
+  const task::ImportResult result = tasks_.import_markdown(
+      markdown, param_bool(params, "overwrite", false), &error);
+  emit_event("task.imported", {{"imported", result.imported_ids},
+                               {"errors", result.errors}});
+  return {{"ok", result.ok},
+          {"importedIds", result.imported_ids},
+          {"errors", result.errors}};
+}
+
+nlohmann::json RpcDispatcher::task_events(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  std::string error;
+  std::vector<task::Event> events = tasks_.read_events(&error);
+  int limit = std::clamp(param_int(params, "limit", 100), 1,
+                        std::max(1, options_.max_session_entries));
+  nlohmann::json result = nlohmann::json::array();
+  const std::size_t begin =
+      events.size() > static_cast<std::size_t>(limit)
+          ? events.size() - static_cast<std::size_t>(limit)
+          : 0;
+  for (std::size_t i = begin; i < events.size(); ++i) {
+    result.push_back(events[i].to_json());
+  }
+  return {{"events", std::move(result)}, {"total", events.size()}};
+}
+
+// ---------------------------------------------------------------------------
+// agent.*
+// ---------------------------------------------------------------------------
+
+nlohmann::json RpcDispatcher::agent_prompt(const nlohmann::json& params) {
+  if (agent_ == nullptr) {
+    fail(ErrorCode::Unsupported, "agent runtime is not configured");
+  }
+  const std::string id = session_id_param(params);
+  if (id.empty()) {
+    fail(ErrorCode::InvalidParams, "sessionId is required");
+  }
+  AgentPromptRequest request;
+  request.session_id = id;
+  request.prompt = require_string(params, "prompt");
+  request.model = param_string(params, "model", options_.model);
+  request.provider = param_string(params, "provider");
+  request.api_key_spec = param_string(params, "apiKeySpec");
+  request.max_turns = param_int(params, "maxTurns", 0);
+  request.run_id = param_string(params, "runId");
+  if (params.contains("allowedDirs") && params["allowedDirs"].is_array()) {
+    for (const auto& item : params["allowedDirs"]) {
+      if (item.is_string() && !item.get<std::string>().empty()) {
+        request.allowed_dirs.push_back(item.get<std::string>());
+      }
+    }
+  }
+  if (params.contains("allowedReadDirs") &&
+      params["allowedReadDirs"].is_array()) {
+    for (const auto& item : params["allowedReadDirs"]) {
+      if (item.is_string() && !item.get<std::string>().empty()) {
+        request.allowed_read_dirs.push_back(item.get<std::string>());
+      }
+    }
+  }
+  if (params.contains("allowedWriteDirs") &&
+      params["allowedWriteDirs"].is_array()) {
+    for (const auto& item : params["allowedWriteDirs"]) {
+      if (item.is_string() && !item.get<std::string>().empty()) {
+        request.allowed_write_dirs.push_back(item.get<std::string>());
+      }
+    }
+  }
+  if (params.contains("deniedDirs") && params["deniedDirs"].is_array()) {
+    for (const auto& item : params["deniedDirs"]) {
+      if (item.is_string() && !item.get<std::string>().empty()) {
+        request.denied_dirs.push_back(item.get<std::string>());
+      }
+    }
+  }
+  request.approve_outside_path =
+      [this, id](const std::string& tool_name,
+                 const std::filesystem::path& target_path,
+                 const std::string& reason) -> bool {
+    const std::filesystem::path folder = target_path.has_parent_path()
+                                             ? target_path.parent_path()
+                                             : target_path;
+    {
+      std::lock_guard<std::mutex> lock(approval_wait_mutex_);
+      const auto it = approved_outside_dirs_.find(id);
+      if (it != approved_outside_dirs_.end()) {
+        std::error_code ec;
+        const std::string target_str =
+            platform::path_to_utf8(target_path.lexically_normal());
+        for (const auto& approved_dir : it->second) {
+          std::string prefix =
+              platform::path_to_utf8(approved_dir.lexically_normal());
+          if (!prefix.empty() && prefix.back() != '\\' && prefix.back() != '/') {
+            prefix.push_back(static_cast<char>(
+                std::filesystem::path::preferred_separator));
+          }
+          if (target_str == platform::path_to_utf8(approved_dir.lexically_normal()) ||
+              target_str.rfind(prefix, 0) == 0) {
+            return true;
+          }
+        }
+      }
+    }
+
+    std::string approval_id;
+    {
+      std::lock_guard<std::mutex> guard(state_mutex_);
+      supervisor::ApprovalRequest req;
+      req.tool = tool_name;
+      req.arguments = {{"path", platform::path_to_utf8(target_path)},
+                       {"folder", platform::path_to_utf8(folder)}};
+      req.reason = reason;
+      req.session_id = id;
+      approvals_->request(req);
+      if (!approvals_->pending().empty()) {
+        const auto& created = approvals_->pending().back();
+        approval_id = created.id;
+        emit_event("approval.requested",
+                   {{"id", created.id},
+                    {"tool", created.tool},
+                    {"arguments", created.arguments},
+                    {"reason", created.reason},
+                    {"sessionId", created.session_id}});
+      }
+    }
+    if (approval_id.empty()) {
+      return false;
+    }
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::minutes(5);
+    std::unique_lock<std::mutex> wait_lock(approval_wait_mutex_);
+    while (std::chrono::steady_clock::now() < deadline && !stop_.load()) {
+      supervisor::ApprovalOutcome resolved =
+          supervisor::ApprovalOutcome::Pending;
+      {
+        std::lock_guard<std::mutex> guard(state_mutex_);
+        for (const auto& [decided_req, outcome] : approvals_->decided()) {
+          if (decided_req.id == approval_id) {
+            resolved = outcome;
+            break;
+          }
+        }
+      }
+      if (resolved == supervisor::ApprovalOutcome::Approved) {
+        approved_outside_dirs_[id].push_back(folder);
+        return true;
+      }
+      if (resolved == supervisor::ApprovalOutcome::Denied) {
+        return false;
+      }
+      approval_cv_.wait_for(wait_lock, std::chrono::milliseconds(250));
+    }
+    return false;
+  };
+
+  std::string error;
+  const nlohmann::json result = agent_->prompt(
+      request,
+      [this](const std::string& type, nlohmann::json event_params) {
+        emit_event(type, std::move(event_params));
+      },
+      &error);
+  if (result.is_null()) {
+    fail(ErrorCode::ApplicationError,
+         error.empty() ? "agent prompt failed" : error);
+  }
+  return result;
+}
+
+nlohmann::json RpcDispatcher::agent_control(const std::string& action,
+                                            const nlohmann::json& params) {
+  if (agent_ == nullptr) {
+    fail(ErrorCode::Unsupported, "agent runtime is not configured");
+  }
+  const std::string id = session_id_param(params);
+  std::string error;
+  bool ok = false;
+  if (action == "steer") {
+    ok = agent_->steer(id, require_string(params, "text"), &error);
+  } else if (action == "follow_up") {
+    ok = agent_->follow_up(id, require_string(params, "text"), &error);
+  } else {
+    ok = agent_->cancel(id, &error);
+  }
+  if (!ok) {
+    fail(ErrorCode::Conflict,
+         error.empty() ? "agent is not running" : error,
+         {{"sessionId", id}, {"action", action}});
+  }
+  return {{"ok", true}, {"sessionId", id}, {"action", action}};
+}
+
+nlohmann::json RpcDispatcher::agent_status(const nlohmann::json& params) {
+  (void)params;
+  if (agent_ == nullptr) {
+    return {{"configured", false}, {"running", false}};
+  }
+  nlohmann::json status = agent_->status();
+  status["configured"] = true;
+  return status;
+}
+
+// ---------------------------------------------------------------------------
+// mcp.*
+// ---------------------------------------------------------------------------
+
+nlohmann::json RpcDispatcher::mcp_list(const nlohmann::json& params) {
+  (void)params;
+  if (mcp_ == nullptr) {
+    fail(ErrorCode::Unsupported, "MCP manager is not configured");
+  }
+  nlohmann::json servers = nlohmann::json::array();
+  {
+    std::lock_guard<std::mutex> guard(state_mutex_);
+    for (const auto& status : mcp_->statuses()) {
+      servers.push_back({{"name", status.name},
+                         {"description", status.description},
+                         {"transport", status.transport},
+                         {"enabled", status.enabled},
+                         {"connected", status.connected},
+                         {"toolCount", status.tool_count},
+                         {"processId", status.process_id},
+                         {"error", status.error}});
+    }
+  }
+  return {{"servers", std::move(servers)}};
+}
+
+nlohmann::json RpcDispatcher::mcp_enable(const nlohmann::json& params,
+                                         bool enable) {
+  if (mcp_ == nullptr) {
+    fail(ErrorCode::Unsupported, "MCP manager is not configured");
+  }
+  const std::string server = require_string(params, "server");
+  std::string error;
+  if (enable) {
+    if (!mcp_->enable(server, &error)) {
+      fail(ErrorCode::ApplicationError,
+           error.empty() ? "failed to enable MCP server" : error);
+    }
+  } else if (!mcp_->disable(server)) {
+    fail(ErrorCode::NotFound, "unknown MCP server: " + server);
+  }
+  emit_event("mcp.status", {{"server", server}, {"enabled", enable}});
+  return {{"server", server}, {"enabled", enable}};
+}
+
+nlohmann::json RpcDispatcher::mcp_register(const nlohmann::json& params) {
+  if (mcp_ == nullptr) {
+    fail(ErrorCode::Unsupported, "MCP manager is not configured");
+  }
+  const std::string name = require_string(params, "name");
+  nlohmann::json spec = nlohmann::json::object();
+  for (const char* key :
+       {"command", "args", "url", "pipe", "env", "description"}) {
+    if (params.contains(key) && !params.at(key).is_null()) {
+      spec[key] = params.at(key);
+    }
+  }
+  std::string error;
+  if (!mcp_->register_server(name, spec, true, &error)) {
+    fail(ErrorCode::ApplicationError,
+         error.empty() ? "failed to register MCP server" : error);
+  }
+  const bool enable = param_bool(params, "enable", true);
+  if (enable) {
+    if (!mcp_->enable(name, &error)) {
+      fail(ErrorCode::ApplicationError,
+           error.empty() ? "registered, but failed to enable MCP server"
+                         : error);
+    }
+    emit_event("mcp.status", {{"server", name}, {"enabled", true}});
+  }
+  return {{"ok", true}, {"server", name}, {"enabled", enable}};
+}
+
+nlohmann::json RpcDispatcher::mcp_tools(const nlohmann::json& params) {
+  (void)params;
+  if (mcp_ == nullptr) {
+    fail(ErrorCode::Unsupported, "MCP manager is not configured");
+  }
+  nlohmann::json tools = nlohmann::json::array();
+  {
+    std::lock_guard<std::mutex> guard(state_mutex_);
+    for (const auto& tool : mcp_->expanded_tools()) {
+      tools.push_back({{"server", tool.server()},
+                       {"name", tool.name()},
+                       {"qualifiedName", tool.qualified_name()},
+                       {"description", tool.info.description},
+                       {"inputSchema", tool.info.input_schema},
+                       {"readOnly", tool.info.read_only},
+                       {"approval", std::string(mcp::approval_decision_name(
+                                        tool.approval))}});
+    }
+  }
+  return {{"tools", std::move(tools)}};
+}
+
+nlohmann::json RpcDispatcher::mcp_call(const nlohmann::json& params) {
+  if (mcp_ == nullptr) {
+    fail(ErrorCode::Unsupported, "MCP manager is not configured");
+  }
+  const std::string qualified = require_string(params, "tool");
+  const nlohmann::json arguments = param_json(params, "arguments",
+                                              nlohmann::json::object());
+  mcp::McpCallOptions call_options;
+  call_options.timeout_ms = param_int64(params, "timeoutMs", 0);
+  call_options.max_bytes =
+      static_cast<std::size_t>(param_int(params, "maxBytes", 0));
+  call_options.fields = param_strings(params, "fields");
+  const mcp::McpToolResult result =
+      mcp_->call_qualified_tool(qualified, arguments, call_options);
+  emit_event("mcp.tool_result",
+             {{"tool", qualified}, {"ok", result.ok}});
+  return result.to_json();
+}
+
+// ---------------------------------------------------------------------------
+// escalate.*
+// ---------------------------------------------------------------------------
+
+nlohmann::json RpcDispatcher::escalate_list(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  std::string error;
+  const bool open_only = param_bool(params, "openOnly", false);
+  nlohmann::json items = nlohmann::json::array();
+  for (const auto& escalation : tasks_.list_escalations(&error)) {
+    if (open_only && escalation.answered) {
+      continue;
+    }
+    items.push_back(task::escalation_to_json(escalation));
+  }
+  return {{"escalations", std::move(items)}};
+}
+
+nlohmann::json RpcDispatcher::escalate_get(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = require_string(params, "escalationId");
+  std::string error;
+  const auto found = tasks_.get_escalation(id, &error);
+  if (!found.has_value()) {
+    fail(ErrorCode::NotFound,
+         error.empty() ? "escalation not found: " + id : error);
+  }
+  return task::escalation_to_json(*found);
+}
+
+nlohmann::json RpcDispatcher::escalate_create(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string task_id = require_string(params, "taskId");
+  const std::string question = require_string(params, "question");
+  std::string error;
+  const task::Escalation escalation = tasks_.create_escalation(
+      task_id, question, param_string(params, "guidance"),
+      param_strings(params, "expect"),
+      param_json(params, "context", nlohmann::json::object()), &error);
+  if (escalation.id.empty()) {
+    fail(ErrorCode::ApplicationError,
+         error.empty() ? "failed to create escalation" : error);
+  }
+  const nlohmann::json value = task::escalation_to_json(escalation);
+  emit_event("escalation.created", value);
+  return value;
+}
+
+nlohmann::json RpcDispatcher::escalate_answer(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = require_string(params, "escalationId");
+  const std::string answer = require_string(params, "answer");
+  const std::string rationale = require_string(params, "rationale");
+  std::string error;
+  if (!tasks_.answer_escalation(id, answer, rationale, &error)) {
+    fail(ErrorCode::Conflict,
+         error.empty() ? "failed to answer escalation" : error);
+  }
+  const auto updated = tasks_.get_escalation(id, &error);
+  nlohmann::json value = updated.has_value()
+                             ? task::escalation_to_json(*updated)
+                             : nlohmann::json::object();
+  emit_event("escalation.answered", value);
+  return value;
+}
+
+// ---------------------------------------------------------------------------
+// triage.*
+// ---------------------------------------------------------------------------
+
+nlohmann::json RpcDispatcher::triage_list(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  std::string error;
+  const std::string task_filter = param_string(params, "taskId");
+  nlohmann::json items = nlohmann::json::array();
+  for (const auto& card : tasks_.list_triage(&error)) {
+    if (!task_filter.empty() && card.task_id != task_filter) {
+      continue;
+    }
+    items.push_back(task::triage_to_json(card));
+  }
+  return {{"triage", std::move(items)}};
+}
+
+nlohmann::json RpcDispatcher::triage_create(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string task_id = require_string(params, "taskId");
+  std::string error;
+  const task::TriageCard card = tasks_.create_triage(
+      task_id, param_string(params, "failureClass"),
+      param_string(params, "detail"), param_strings(params, "recommendations"),
+      &error);
+  if (card.id.empty()) {
+    fail(ErrorCode::ApplicationError,
+         error.empty() ? "failed to create triage card" : error);
+  }
+  const nlohmann::json value = task::triage_to_json(card);
+  emit_event("triage.created", value);
+  return value;
+}
+
+nlohmann::json RpcDispatcher::triage_resolve(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = require_string(params, "triageId");
+  const std::string action = require_string(params, "action");
+  std::string error;
+  std::optional<task::TriageCard> card;
+  for (const auto& item : tasks_.list_triage(&error)) {
+    if (item.id == id) {
+      card = item;
+      break;
+    }
+  }
+  if (!card.has_value()) {
+    fail(ErrorCode::NotFound, "triage card not found: " + id);
+  }
+  const std::string task_id = card->task_id;
+  const std::string actor = param_string(params, "actor", "user");
+  const std::string rationale = param_string(params, "rationale");
+  nlohmann::json applied = {{"triageId", id}, {"taskId", task_id},
+                            {"action", action}};
+
+  if (action == "takeover") {
+    if (!tasks_.take_over(task_id, actor, rationale, &error)) {
+      fail(ErrorCode::Conflict,
+           error.empty() ? "take over failed" : error);
+    }
+  } else if (action == "cancel") {
+    task_status_transition(tasks_, task_id, task::TaskStatus::Cancelled, actor,
+                           rationale);
+  } else if (action == "complete") {
+    if (!tasks_.complete_task(task_id, actor, rationale, &error)) {
+      fail(ErrorCode::Conflict,
+           error.empty() ? "complete failed" : error);
+    }
+  } else if (action == "pause") {
+    task_status_transition(tasks_, task_id, task::TaskStatus::Paused, actor,
+                           rationale);
+  } else if (action == "retry" || action == "retry_raise_timeout" ||
+             action == "switch_model") {
+    auto current = tasks_.get_task(task_id, &error);
+    if (!current.has_value()) {
+      fail(ErrorCode::NotFound, "task not found: " + task_id);
+    }
+    if (action == "retry_raise_timeout") {
+      int timeout = 0;
+      if (current->execution.is_object() &&
+          current->execution.contains("timeoutSec") &&
+          current->execution.at("timeoutSec").is_number()) {
+        timeout = current->execution.at("timeoutSec").get<int>();
+      }
+      if (timeout <= 0) {
+        timeout = 900;
+      }
+      current->execution["timeoutSec"] = std::min(timeout * 2, 86400);
+      if (!tasks_.update_task(*current, &error)) {
+        fail(ErrorCode::Conflict, error);
+      }
+    } else if (action == "switch_model") {
+      const std::string model = param_string(params, "model");
+      if (model.empty()) {
+        fail(ErrorCode::InvalidParams,
+             "switch_model requires the model parameter");
+      }
+      current->execution["model"] = model;
+      if (!tasks_.update_task(*current, &error)) {
+        fail(ErrorCode::Conflict, error);
+      }
+    }
+    const task::TaskStatus next =
+        current->status == task::TaskStatus::Blocked
+            ? task::TaskStatus::Queued
+            : task::TaskStatus::Ready;
+    task_status_transition(tasks_, task_id, next, actor, rationale);
+  } else {
+    fail(ErrorCode::InvalidParams, "unknown triage action: " + action);
+  }
+
+  applied["ok"] = true;
+  emit_event("triage.resolved", applied);
+  return applied;
+}
+
+// ---------------------------------------------------------------------------
+// usage.*
+// ---------------------------------------------------------------------------
+
+nlohmann::json RpcDispatcher::usage_get(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = session_id_param(params);
+  session::UsageTotals totals;
+  nlohmann::json by_role = nlohmann::json::object();
+  int session_count = 0;
+
+  const auto collect = [&](const session::Session& item) {
+    totals += item.aggregate_usage();
+    ++session_count;
+    for (const auto& entry : item.entries()) {
+      if (entry.type != session::EntryType::Usage) {
+        continue;
+      }
+      const auto& value = entry.value;
+      if (!value.contains("usage")) {
+        continue;
+      }
+      const session::UsageTotals usage = session::usage_from_json(
+          value.at("usage"));
+      std::string role = "unknown";
+      if (value.contains("role") && value.at("role").is_string()) {
+        role = value.at("role").get<std::string>();
+      }
+      session::UsageTotals current;
+      if (by_role.contains(role)) {
+        current = session::UsageTotals{
+            by_role[role].value("inputTokens", 0),
+            by_role[role].value("outputTokens", 0),
+            by_role[role].value("cacheReadTokens", 0),
+            by_role[role].value("cacheWriteTokens", 0),
+            by_role[role].value("cost", 0.0)};
+      }
+      current += usage;
+      by_role[role] = usage_totals_to_json(current);
+    }
+  };
+
+  if (!id.empty()) {
+    std::string error;
+    const auto loaded = load_session(id, &error);
+    if (!loaded.has_value()) {
+      fail(ErrorCode::NotFound, error.empty() ? "session not found: " + id
+                                             : error);
+    }
+    collect(*loaded);
+  } else {
+    const std::filesystem::path directory =
+        session::sessions_directory(options_.data_dir);
+    std::error_code code;
+    if (std::filesystem::is_directory(directory, code)) {
+      for (const auto& item : std::filesystem::directory_iterator(directory,
+                                                                  code)) {
+        if (code || !item.is_regular_file(code) ||
+            item.path().extension() != ".jsonl") {
+          continue;
+        }
+        std::string error;
+        const auto loaded = session::Session::load(item.path(), &error);
+        if (loaded.has_value()) {
+          collect(*loaded);
+        }
+      }
+    }
+  }
+
+  return {{"sessionId", id},
+          {"sessions", session_count},
+          {"totals", usage_totals_to_json(totals)},
+          {"byRole", std::move(by_role)}};
+}
+
+// ---------------------------------------------------------------------------
+// approval.*
+// ---------------------------------------------------------------------------
+
+nlohmann::json RpcDispatcher::approval_list(const nlohmann::json& params) {
+  (void)params;
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const auto render = [](const supervisor::ApprovalRequest& request) {
+    return nlohmann::json{{"id", request.id},
+                          {"tool", request.tool},
+                          {"arguments", request.arguments},
+                          {"reason", request.reason},
+                          {"sessionId", request.session_id}};
+  };
+  nlohmann::json pending = nlohmann::json::array();
+  for (const auto& request : approvals_->pending()) {
+    pending.push_back(render(request));
+  }
+  nlohmann::json decided = nlohmann::json::array();
+  for (const auto& [request, outcome] : approvals_->decided()) {
+    nlohmann::json item = render(request);
+    item["outcome"] =
+        std::string(supervisor::approval_outcome_name(outcome));
+    decided.push_back(std::move(item));
+  }
+  return {{"pending", std::move(pending)}, {"decided", std::move(decided)}};
+}
+
+nlohmann::json RpcDispatcher::approval_decide(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = require_string(params, "approvalId");
+  const std::string decision = require_string(params, "decision");
+  supervisor::ApprovalOutcome outcome = supervisor::ApprovalOutcome::Pending;
+  if (decision == "approved" || decision == "approve" ||
+      decision == "allow") {
+    outcome = supervisor::ApprovalOutcome::Approved;
+  } else if (decision == "denied" || decision == "deny" ||
+             decision == "reject") {
+    outcome = supervisor::ApprovalOutcome::Denied;
+  } else {
+    fail(ErrorCode::InvalidParams,
+         "decision must be approved or denied");
+  }
+  if (!approvals_->decide(id, outcome)) {
+    fail(ErrorCode::NotFound, "approval not found: " + id);
+  }
+  approval_cv_.notify_all();
+  const nlohmann::json result = {
+      {"approvalId", id},
+      {"decision", std::string(supervisor::approval_outcome_name(outcome))}};
+  emit_event("approval.decided", result);
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// pty.*
+// ---------------------------------------------------------------------------
+
+namespace {
+
+[[noreturn]] void fail_pty(const std::string& error) {
+  const ErrorCode code = error.rfind("PTY not found", 0) == 0
+                             ? ErrorCode::NotFound
+                             : ErrorCode::Conflict;
+  fail(code, error.empty() ? "PTY operation failed" : error);
+}
+
+void require_pty_backend(const std::unique_ptr<RpcPtyService>& pty) {
+  if (!pty || !pty->available()) {
+    fail(ErrorCode::Unsupported,
+         "PTY backend is not available in this build");
+  }
+}
+
+}  // namespace
+
+nlohmann::json RpcDispatcher::pty_spawn(const nlohmann::json& params) {
+  require_pty_backend(pty_);
+
+  // `command` is a full command line; `args` are appended as quoted tokens.
+  std::string command_line = param_string(params, "command");
+  for (const auto& arg : param_strings(params, "args")) {
+    if (!command_line.empty()) {
+      command_line += ' ';
+    }
+    const bool quote = arg.find_first_of(" \t\"") != std::string::npos;
+    if (!quote) {
+      command_line += arg;
+      continue;
+    }
+    command_line += '"';
+    for (const char character : arg) {
+      if (character == '"') {
+        command_line += '\\';
+      }
+      command_line += character;
+    }
+    command_line += '"';
+  }
+
+  PtyLaunchOptions options;
+  options.command = std::move(command_line);
+  const std::string cwd = param_string(params, "cwd");
+  std::filesystem::path working_directory = options_.workspace;
+  if (!cwd.empty()) {
+    working_directory = kantoku::platform::path_from_utf8(cwd);
+    if (working_directory.is_relative()) {
+      working_directory = options_.workspace / working_directory;
+    }
+  }
+  std::error_code path_error;
+  if (!std::filesystem::is_directory(working_directory, path_error)) {
+    fail(ErrorCode::InvalidParams,
+         "working directory not found: " +
+             kantoku::platform::path_to_utf8(working_directory));
+  }
+  options.working_directory =
+      kantoku::platform::path_to_utf8(working_directory);
+  options.size.columns =
+      std::clamp(param_int(params, "cols", param_int(params, "columns", 80)),
+                 20, 500);
+  options.size.rows = std::clamp(param_int(params, "rows", 24), 5, 200);
+  options.scrollback_limit = static_cast<std::size_t>(
+      std::clamp(param_int(params, "scrollback", 1000), 100, 10000));
+  const std::string session_id = param_string(params, "sessionId");
+
+  std::string error;
+  const std::string id = pty_->spawn(options, session_id, &error);
+  if (id.empty()) {
+    fail(ErrorCode::ApplicationError,
+         error.empty() ? "failed to start PTY" : error);
+  }
+  return {{"ptyId", id},
+          {"command", options.command},
+          {"sessionId", session_id},
+          {"columns", options.size.columns},
+          {"rows", options.size.rows},
+          {"running", true},
+          {"attached", false}};
+}
+
+nlohmann::json RpcDispatcher::pty_write(const nlohmann::json& params) {
+  require_pty_backend(pty_);
+  const std::string id = require_string(params, "ptyId");
+  if (!param_has(params, "data")) {
+    fail(ErrorCode::InvalidParams,
+         "missing required string parameter: data");
+  }
+  const std::string data = param_string(params, "data");
+  std::string error;
+  if (!pty_->write(id, data, &error)) {
+    fail_pty(error);
+  }
+  return {{"ptyId", id}, {"written", data.size()}};
+}
+
+nlohmann::json RpcDispatcher::pty_resize(const nlohmann::json& params) {
+  require_pty_backend(pty_);
+  const std::string id = require_string(params, "ptyId");
+  PtySize size;
+  size.columns =
+      std::clamp(param_int(params, "cols", param_int(params, "columns", 80)),
+                 20, 500);
+  size.rows = std::clamp(param_int(params, "rows", 24), 5, 200);
+  std::string error;
+  if (!pty_->resize(id, size, &error)) {
+    fail_pty(error);
+  }
+  return {{"ptyId", id}, {"columns", size.columns}, {"rows", size.rows}};
+}
+
+nlohmann::json RpcDispatcher::pty_attach(const nlohmann::json& params) {
+  require_pty_backend(pty_);
+  const std::string id = require_string(params, "ptyId");
+  PtyScreen screen;
+  std::uint64_t seq = 0;
+  std::string error;
+  if (!pty_->attach(id, &screen, &seq, &error)) {
+    fail_pty(error);
+  }
+  return {{"ptyId", id},
+          {"attached", true},
+          {"seq", seq},
+          {"screen", pty_screen_json(screen)}};
+}
+
+nlohmann::json RpcDispatcher::pty_detach(const nlohmann::json& params) {
+  require_pty_backend(pty_);
+  const std::string id = require_string(params, "ptyId");
+  std::string error;
+  if (!pty_->detach(id, &error)) {
+    fail_pty(error);
+  }
+  return {{"ptyId", id}, {"attached", false}};
+}
+
+nlohmann::json RpcDispatcher::pty_kill(const nlohmann::json& params) {
+  require_pty_backend(pty_);
+  const std::string id = require_string(params, "ptyId");
+  const int exit_code = param_int(params, "exitCode", 0);
+  std::string error;
+  if (!pty_->kill(id, exit_code, &error)) {
+    fail_pty(error);
+  }
+  return {{"ptyId", id}, {"killed", true}, {"removed", true}};
+}
+
+nlohmann::json RpcDispatcher::pty_list(const nlohmann::json& params) {
+  (void)params;
+  nlohmann::json items = nlohmann::json::array();
+  const bool available = pty_ && pty_->available();
+  if (pty_) {
+    for (const auto& info : pty_->list()) {
+      items.push_back(pty_info_json(info));
+    }
+  }
+  return {{"available", available}, {"ptys", std::move(items)}};
+}
+
+// ---------------------------------------------------------------------------
+// rpc.*
+// ---------------------------------------------------------------------------
+
+nlohmann::json RpcDispatcher::rpc_ping(const nlohmann::json& params) {
+  (void)params;
+  return {{"pong", true},
+          {"protocolVersion", std::string(kProtocolVersion)},
+          {"serverTime", session::iso8601_now()}};
+}
+
+nlohmann::json RpcDispatcher::rpc_version(const nlohmann::json& params) {
+  (void)params;
+  return {{"name", "kantoku-core-rpc"},
+          {"protocolVersion", std::string(kProtocolVersion)},
+          {"jsonrpc", std::string(kJsonRpcVersion)},
+          {"methods", method_names()}};
+}
+
+nlohmann::json RpcDispatcher::rpc_shutdown(const nlohmann::json& params) {
+  (void)params;
+  request_stop();
+  emit_event("server.shutdown", nlohmann::json::object());
+  return {{"ok", true}, {"stopping", true}};
+}
+
+nlohmann::json RpcDispatcher::workspace_list(const nlohmann::json& params) {
+  (void)params;
+  project::WorkspaceRegistry registry =
+      project::WorkspaceRegistry::user_default();
+  registry.load();
+  if (!options_.workspace.empty()) {
+    registry.record_open(platform::path_to_utf8(options_.workspace));
+    registry.save();
+  }
+  nlohmann::json entries = nlohmann::json::array();
+  for (const auto& entry : registry.ordered()) {
+    entries.push_back(entry.to_json());
+  }
+  return {{"ok", true},
+          {"file", platform::path_to_utf8(registry.file())},
+          {"workspaces", std::move(entries)}};
+}
+
+nlohmann::json RpcDispatcher::workspace_pin(const nlohmann::json& params) {
+  const std::string path = require_string(params, "path");
+  const bool pinned = param_bool(params, "pinned", true);
+  const int order = param_int(params, "order", -1);
+  project::WorkspaceRegistry registry =
+      project::WorkspaceRegistry::user_default();
+  registry.load();
+  registry.set_pin(path, pinned, order);
+  registry.save();
+  nlohmann::json entries = nlohmann::json::array();
+  for (const auto& entry : registry.ordered()) {
+    entries.push_back(entry.to_json());
+  }
+  return {{"ok", true},
+          {"path", path},
+          {"pinned", pinned},
+          {"workspaces", std::move(entries)}};
+}
+
+nlohmann::json RpcDispatcher::memory_query(const nlohmann::json& params) {
+  if (recall_ == nullptr) {
+    return {{"ok", false},
+            {"available", false},
+            {"fragments", nlohmann::json::array()},
+            {"error", "recall service is not configured"}};
+  }
+  recall_->refresh();
+  recall::RecallQuery query;
+  query.text = param_string(params, "query");
+  query.task_id = param_string(params, "taskId");
+  query.job_id = param_string(params, "jobId");
+  const int limit = param_int(params, "limit", 12);
+  if (limit > 0) {
+    query.limit = static_cast<std::size_t>(limit);
+  }
+  const recall::RecallResult result = recall_->search(query);
+  nlohmann::json fragments = nlohmann::json::array();
+  for (const auto& frag : result.fragments) {
+    fragments.push_back({{"sourceId", frag.source_id},
+                         {"kind", frag.kind},
+                         {"path", frag.path},
+                         {"taskId", frag.task_id},
+                         {"jobId", frag.job_id},
+                         {"startLine", frag.start_line},
+                         {"endLine", frag.end_line},
+                         {"score", frag.score},
+                         {"truncated", frag.truncated},
+                         {"text", frag.text}});
+  }
+  return {{"ok", true},
+          {"available", true},
+          {"documentCount", recall_->document_count()},
+          {"documentsConsidered", result.documents_considered},
+          {"fragments", std::move(fragments)}};
+}
+
+nlohmann::json RpcDispatcher::skill_list(const nlohmann::json& params) {
+  (void)params;
+  const auto entries = tools::scan_skills(options_.data_dir / "skills");
+  nlohmann::json items = nlohmann::json::array();
+  for (const auto& entry : entries) {
+    items.push_back({{"name", entry.name},
+                     {"description", entry.description},
+                     {"path", platform::path_to_utf8(entry.path)}});
+  }
+  return {{"ok", true}, {"skills", std::move(items)}};
+}
+
+nlohmann::json RpcDispatcher::skill_load(const nlohmann::json& params) {
+  const std::string name = require_string(params, "name");
+  tools::BuiltinToolOptions opts;
+  opts.skills_dir = options_.data_dir / "skills";
+  tools::ToolContext ctx;
+  ctx.workspace = options_.workspace;
+  ctx.data_dir = options_.data_dir;
+  const auto res = tools::skill_load_tool({{"name", name}}, ctx, opts);
+  if (!res.ok) {
+    fail(ErrorCode::NotFound, res.content);
+  }
+  return {{"ok", true}, {"name", name}, {"content", res.content}};
+}
+
+}  // namespace kantoku::rpc

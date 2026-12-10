@@ -1,0 +1,247 @@
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "core/project/graph.h"
+#include "core/project/project.h"
+#include "core/rpc/pty_host.h"
+#include "core/rpc/rpc_agent.h"
+#include "core/rpc/rpc_protocol.h"
+#include "core/supervisor/policy.h"
+#include "core/supervisor/session_manager.h"
+#include "core/task/task.h"
+
+namespace kantoku::mcp {
+class McpManager;
+}
+
+namespace kantoku::recall {
+class RecallService;
+}
+
+namespace kantoku::supervisor {
+class IEventSource;
+}
+
+namespace kantoku::rpc {
+
+// Receives fully-formed notification documents (event pushes).
+using RpcNotificationSink = std::function<void(const nlohmann::json&)>;
+
+class RpcPtyService;
+
+struct RpcDispatcherOptions {
+  std::filesystem::path workspace;
+  std::filesystem::path data_dir;
+  // Default session used when a request omits sessionId.
+  std::string session_id;
+  std::string model;
+  mcp::McpManager* mcp = nullptr;
+  recall::RecallService* recall = nullptr;
+  // Optional externally owned gate; the dispatcher owns one when null.
+  supervisor::ApprovalGate* approvals = nullptr;
+  IAgentService* agent = nullptr;
+  int max_session_entries = 200;
+};
+
+// Single entry point for command dispatch and event subscription shared by
+// `kantoku-cli --mode rpc` and the WebView native bridge (design 7.1 / 9.2).
+//
+// Requests are JSON-RPC 2.0 objects with a `method` such as "session.create".
+// Responses carry either `result` or `error`.  Event pushes are notifications
+// with method "event" and a `params.type` such as "agent.text_delta".
+//
+// The dispatcher owns the SessionManager and TaskStore for its workspace;
+// surrounding components (the supervisor loop, worker runtime, GUI bridge)
+// should use sessions() / tasks() so there is exactly one in-memory state.
+class RpcDispatcher {
+ public:
+  explicit RpcDispatcher(RpcDispatcherOptions options);
+  ~RpcDispatcher();
+
+  RpcDispatcher(const RpcDispatcher&) = delete;
+  RpcDispatcher& operator=(const RpcDispatcher&) = delete;
+
+  // Handles one decoded message.  Returns a response for requests and
+  // nullopt for notifications.  Event pushes go to the event sink.
+  std::optional<nlohmann::json> handle(const nlohmann::json& message);
+
+  // Convenience for JSONL transports: decode, dispatch and return the
+  // response document (if any).  Events still go to the sink.
+  std::optional<nlohmann::json> handle_line(std::string_view line,
+                                            RpcError* parse_error = nullptr);
+
+  void set_event_sink(RpcNotificationSink sink);
+  void emit_event(const std::string& type, nlohmann::json params = {});
+  std::int64_t event_sequence() const { return event_seq_; }
+
+  // Drains pending events from a core event source (for example the
+  // TaskWorkerRuntime used by the supervisor loop) and pushes each one as an
+  // `event` notification of type `supervisor.<kind>`.  Returns the number of
+  // events forwarded.
+  int pump_events(supervisor::IEventSource& source, int max_events = 16);
+
+  bool stop_requested() const { return stop_; }
+  void request_stop() { stop_ = true; }
+
+  void set_agent_service(IAgentService* agent) { agent_ = agent; }
+  IAgentService* agent_service() { return agent_; }
+  void set_default_model(std::string model) {
+    std::lock_guard<std::mutex> guard(state_mutex_);
+    options_.model = std::move(model);
+  }
+  const std::filesystem::path& data_dir() const { return options_.data_dir; }
+
+  // Connects the optional PTY backend (kantoku_pty).  When no factory is set
+  // the pty.* methods stay registered but answer Unsupported.  The dispatcher
+  // owns the service and stops it before destruction.
+  void set_pty_host_factory(PtyHostFactory factory);
+
+  supervisor::SessionManager& sessions() { return sessions_; }
+  const supervisor::SessionManager& sessions() const { return sessions_; }
+  task::TaskStore& tasks() { return tasks_; }
+  const task::TaskStore& tasks() const { return tasks_; }
+  project::ProjectStore& projects() { return sessions_.projects(); }
+  project::WorkspaceGraph& graph() { return sessions_.graph(); }
+  supervisor::ApprovalGate& approvals() { return *approvals_; }
+  mcp::McpManager* mcp() { return mcp_; }
+
+  const std::string& default_session_id() const { return default_session_id_; }
+  void set_default_session_id(std::string id) {
+    default_session_id_ = std::move(id);
+  }
+
+  // Shared serialization of SessionManager results.
+  static nlohmann::json session_manage_result_json(
+      const supervisor::SessionManageResult& result);
+
+  // Method names understood by handle().  Used by docs and tests.
+  std::vector<std::string> method_names() const;
+
+ private:
+  using Handler = std::function<nlohmann::json(const nlohmann::json&)>;
+
+  void register_methods();
+  void register_method(std::string method, Handler handler);
+
+  // Namespace handlers.
+  nlohmann::json workspace_status(const nlohmann::json& params);
+  nlohmann::json workspace_graph(const nlohmann::json& params);
+  nlohmann::json workspace_list(const nlohmann::json& params);
+  nlohmann::json workspace_pin(const nlohmann::json& params);
+
+  nlohmann::json memory_query(const nlohmann::json& params);
+  nlohmann::json skill_list(const nlohmann::json& params);
+  nlohmann::json skill_load(const nlohmann::json& params);
+
+  nlohmann::json project_list(const nlohmann::json& params);
+  nlohmann::json project_get(const nlohmann::json& params);
+  nlohmann::json project_create(const nlohmann::json& params);
+  nlohmann::json project_update(const nlohmann::json& params);
+  nlohmann::json project_pin(const nlohmann::json& params);
+  nlohmann::json project_archive(const nlohmann::json& params);
+  nlohmann::json project_merge(const nlohmann::json& params);
+
+  nlohmann::json session_list(const nlohmann::json& params);
+  nlohmann::json session_get(const nlohmann::json& params);
+  nlohmann::json session_use(const nlohmann::json& params);
+  nlohmann::json session_read(const nlohmann::json& params);
+  nlohmann::json session_output(const nlohmann::json& params);
+  nlohmann::json session_pin(const nlohmann::json& params);
+  nlohmann::json session_set_status(const nlohmann::json& params);
+  nlohmann::json session_manage(const std::string& action,
+                                nlohmann::json params);
+
+  nlohmann::json port_list(const nlohmann::json& params);
+  nlohmann::json port_set(const nlohmann::json& params);
+
+  nlohmann::json task_list(const nlohmann::json& params);
+  nlohmann::json task_get(const nlohmann::json& params);
+  nlohmann::json task_create(const nlohmann::json& params);
+  nlohmann::json task_update(const nlohmann::json& params);
+  nlohmann::json task_delete(const nlohmann::json& params);
+  nlohmann::json task_set_status(const nlohmann::json& params);
+  nlohmann::json task_dependency(const std::string& action,
+                                 const nlohmann::json& params);
+  nlohmann::json task_import(const nlohmann::json& params);
+  nlohmann::json task_events(const nlohmann::json& params);
+
+  nlohmann::json agent_prompt(const nlohmann::json& params);
+  nlohmann::json agent_control(const std::string& action,
+                               const nlohmann::json& params);
+  nlohmann::json agent_status(const nlohmann::json& params);
+
+  nlohmann::json mcp_list(const nlohmann::json& params);
+  nlohmann::json mcp_enable(const nlohmann::json& params, bool enable);
+  nlohmann::json mcp_register(const nlohmann::json& params);
+  nlohmann::json mcp_tools(const nlohmann::json& params);
+  nlohmann::json mcp_call(const nlohmann::json& params);
+
+  nlohmann::json escalate_list(const nlohmann::json& params);
+  nlohmann::json escalate_get(const nlohmann::json& params);
+  nlohmann::json escalate_create(const nlohmann::json& params);
+  nlohmann::json escalate_answer(const nlohmann::json& params);
+
+  nlohmann::json triage_list(const nlohmann::json& params);
+  nlohmann::json triage_create(const nlohmann::json& params);
+  nlohmann::json triage_resolve(const nlohmann::json& params);
+
+  nlohmann::json usage_get(const nlohmann::json& params);
+
+  nlohmann::json approval_list(const nlohmann::json& params);
+  nlohmann::json approval_decide(const nlohmann::json& params);
+
+  nlohmann::json pty_spawn(const nlohmann::json& params);
+  nlohmann::json pty_write(const nlohmann::json& params);
+  nlohmann::json pty_resize(const nlohmann::json& params);
+  nlohmann::json pty_attach(const nlohmann::json& params);
+  nlohmann::json pty_detach(const nlohmann::json& params);
+  nlohmann::json pty_kill(const nlohmann::json& params);
+  nlohmann::json pty_list(const nlohmann::json& params);
+
+  nlohmann::json rpc_ping(const nlohmann::json& params);
+  nlohmann::json rpc_version(const nlohmann::json& params);
+  nlohmann::json rpc_shutdown(const nlohmann::json& params);
+
+  // Resolves params.sessionId, falling back to the dispatcher default.
+  std::string session_id_param(const nlohmann::json& params) const;
+  std::optional<session::Session> load_session(const std::string& id,
+                                              std::string* error = nullptr) const;
+
+  RpcDispatcherOptions options_;
+  supervisor::SessionManager sessions_;
+  task::TaskStore tasks_;
+  supervisor::ApprovalGate owned_approvals_;
+  supervisor::ApprovalGate* approvals_ = nullptr;
+  mcp::McpManager* mcp_ = nullptr;
+  recall::RecallService* recall_ = nullptr;
+  IAgentService* agent_ = nullptr;
+  std::unique_ptr<RpcPtyService> pty_;
+
+  std::map<std::string, Handler> methods_;
+  std::string default_session_id_;
+
+  mutable std::mutex state_mutex_;
+  std::mutex approval_wait_mutex_;
+  std::condition_variable approval_cv_;
+  std::map<std::string, std::vector<std::filesystem::path>>
+      approved_outside_dirs_;
+  mutable std::mutex event_mutex_;
+  RpcNotificationSink event_sink_;
+  std::int64_t event_seq_ = 0;
+  std::atomic<bool> stop_{false};
+};
+
+}  // namespace kantoku::rpc

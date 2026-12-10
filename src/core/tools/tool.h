@@ -1,0 +1,57 @@
+#pragma once
+
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "core/llm/provider.h"
+
+namespace kantoku::tools {
+
+struct ToolContext {
+  std::filesystem::path workspace;
+  std::filesystem::path data_dir;
+  std::string session_id;
+  std::vector<std::filesystem::path> allowed_dirs;
+  std::vector<std::filesystem::path> allowed_read_dirs;
+  std::vector<std::filesystem::path> allowed_write_dirs;
+  std::vector<std::filesystem::path> denied_dirs;
+  std::function<bool(const std::string& tool,
+                     const std::filesystem::path& target_path,
+                     const std::string& reason)>
+      approve_outside_path;
+};
+
+struct ToolResult {
+  bool ok = true;
+  std::string content;
+  std::string error;
+  std::string error_class;
+  std::vector<std::string> next_actions;
+
+  static ToolResult success(std::string content);
+  static ToolResult failure(std::string error, std::string error_class = {});
+  static ToolResult failure(std::string error, std::string error_class,
+                            std::vector<std::string> next_actions);
+  nlohmann::json to_json() const;
+
+  // Normalized error text handed back to the model (design §3.4).
+  std::string render_error() const;
+};
+
+using ToolHandler =
+    std::function<ToolResult(const nlohmann::json& arguments,
+                             const ToolContext& context)>;
+
+struct ToolDefinition {
+  std::string name;
+  std::string description;
+  nlohmann::json parameters = nlohmann::json::object();
+  ToolHandler handler;
+};
+
+}  // namespace kantoku::tools

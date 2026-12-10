@@ -1,0 +1,8 @@
+{
+  "name": "kantoku-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test ../tests/test_web_gui.mjs"
+  }
+}

@@ -1,0 +1,52 @@
+# Kantoku
+
+[English](README.md) | [日本語](README-ja.md)
+
+**Kantoku** は、ローカル HTTP サーバー不要のネイティブ Win32 + WebView2 3 ペインデスクトップ GUI（`kantoku.exe`）と、CLI / TUI / JSON-RPC / MCP サーバーを統合した C++20 製コーディング＆監督エージェントハーネス（`kantoku-cli.exe`）です。
+
+## 主な機能
+
+- **ネイティブ GUI（Win32 + WebView2）**：Web アセットをバイナリに埋め込んだ単体実行ファイル（`kantoku.exe`）で、Sessions/Tasks・Chat・Resources/Graph/PTY の 3 ペイン構成を提供します。
+- **マルチプロバイダ対応**：`opencode`・`opencode-go`・`openai`・`anthropic` に対応し、API キーは Windows 資格情報マネージャー（`cred:kantoku-<provider>`）へ暗号化保存できます。
+- **シンプルなコアツール構成**：`read`・`write`・`edit`・`bash`（UTF-8 変換・生ログ保存・末尾優先投影対応）・`mcp`（`list` / `enable` / `disable` / `register`）・`memory_query` を搭載。
+- **階層的なファイルアクセス制御**：
+  - **全体設定（Global Settings）**：`Provider Setting`・`Session Auto-Send`（`CLAUDE.md` 読込チェック等）・`Global File Permissions`・UI 言語切替（英語 / 日本語 / スペイン語）
+  - **プロジェクト設定（Project Settings）**：プロジェクト単位のタイトルとフォルダ Read/Write/Deny 権限
+  - **セッション権限と承認**：マルチフォルダ、`Build`/`Plan` モード（`writableDir`）、遅延ロード式 `🔒 Permissions` ツリー、`ApprovalGate`（`Approve (Session)` / `Always Allow Folder`）
+- **操作性と状態復元**：
+  - スラッシュコマンド（`/help`, `/new`, `/attach`, `/folder`, `/permissions`, `/mode`, `/model`, `/models`, `/provider`, `/mcp`, `/skill`, `/settings`, `/clear`, `/cancel`）
+  - ファイル添付（`📎 Attach`）、入力ヒストリー（`🕘 History`）、`.kantoku/gui-state.json` による再起動時のセッション・画面状態復元
+- **CLI / TUI / MCP 連携**：
+  - `kantoku-cli` で TUI、ワンショット実行（`-p`）、`supervise`、`--mode rpc`、`mcp <serve|list|enable|register>`、`skill <list|load>` を利用可能。
+
+## ソースからのビルド（Windows）
+
+```powershell
+cmake -S . -B build
+cmake --build build --config Release
+```
+
+## Windows インストーラの作成（Inno Setup 6）
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
+```
+
+または `installer\dist\win64\` へバイナリを配置した状態で `ISCC.exe` を直接実行します：
+
+```powershell
+ISCC.exe installer\Kantoku.iss
+```
+
+インストーラはセットアップアイコンに `images\appicon2.ico`、実行ファイルに `images\appicon.ico` を使用し、英語 / 日本語 / スペイン語および `PATH` 環境変数への追加オプションを備えています。
+
+## ドキュメント
+
+- [UI・Provider・セッション仕様書](doc/ui-and-provider-spec.md)
+- [基本設計書](doc/basic-design.md)
+- [JSON-RPC プロトコル仕様](doc/rpc-protocol.md)
+- [タスクカード](doc/task-cards.md)
+
+## ライセンス
+
+[LICENSE](LICENSE) を参照してください。

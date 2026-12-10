@@ -1,0 +1,352 @@
+cmake_minimum_required(VERSION 3.20)
+
+project(Kantoku VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(KANTOKU_ENABLE_PTY "Build the optional kantoku_pty module" OFF)
+
+# The Windows installer packages release binaries. Linking the MSVC runtime
+# statically keeps that payload self-contained (no VC++ Redistributable
+# prerequisite). Kept OFF by default so normal development builds are unchanged.
+option(KANTOKU_STATIC_MSVC_RUNTIME "Link the MSVC runtime statically on Windows" OFF)
+if(MSVC AND KANTOKU_STATIC_MSVC_RUNTIME)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  message(STATUS "KANTOKU_STATIC_MSVC_RUNTIME=ON (MSVC runtime linked statically)")
+endif()
+
+if(WIN32)
+  option(KANTOKU_ENABLE_GUI "Build the native WebView2 GUI (kantoku.exe)" ON)
+else()
+  option(KANTOKU_ENABLE_GUI
+    "Build the native WebView GUI shell (WKWebView on macOS, WebKitGTK on Linux)"
+    OFF)
+endif()
+
+if(APPLE AND KANTOKU_ENABLE_GUI)
+  enable_language(OBJCXX)
+endif()
+
+if(MSVC)
+  add_compile_options(/utf-8 /W3 /FS)
+endif()
+
+find_package(nlohmann_json 3.11 QUIET)
+if(nlohmann_json_FOUND)
+  set(KANTOKU_JSON_TARGET nlohmann_json::nlohmann_json)
+else()
+  set(KANTOKU_JSON_INCLUDE_DIR "${CMAKE_BINARY_DIR}/_deps/nlohmann_json")
+  set(KANTOKU_JSON_HEADER "${KANTOKU_JSON_INCLUDE_DIR}/nlohmann/json.hpp")
+  if(NOT EXISTS "${KANTOKU_JSON_HEADER}")
+    file(MAKE_DIRECTORY "${KANTOKU_JSON_INCLUDE_DIR}/nlohmann")
+    file(DOWNLOAD
+      "https://raw.githubusercontent.com/nlohmann/json/v3.11.3/single_include/nlohmann/json.hpp"
+      "${KANTOKU_JSON_HEADER}"
+      STATUS KANTOKU_JSON_DOWNLOAD_STATUS
+      TLS_VERIFY ON)
+    list(GET KANTOKU_JSON_DOWNLOAD_STATUS 0 KANTOKU_JSON_DOWNLOAD_CODE)
+    if(NOT KANTOKU_JSON_DOWNLOAD_CODE EQUAL 0)
+      message(FATAL_ERROR "Failed to obtain nlohmann/json: ${KANTOKU_JSON_DOWNLOAD_STATUS}")
+    endif()
+  endif()
+  add_library(kantoku_json INTERFACE)
+  target_include_directories(kantoku_json SYSTEM INTERFACE "${KANTOKU_JSON_INCLUDE_DIR}")
+  set(KANTOKU_JSON_TARGET kantoku_json)
+endif()
+
+if(WIN32)
+  set(KANTOKU_PLATFORM_SOURCES
+    src/platform/platform_windows.cpp
+    src/platform/process_windows.cpp
+    src/platform/child_process_windows.cpp
+    src/platform/named_pipe_windows.cpp
+  )
+else()
+  set(KANTOKU_PLATFORM_SOURCES
+    src/platform/platform_posix.cpp
+  )
+endif()
+
+add_library(kantoku_core STATIC
+  ${KANTOKU_PLATFORM_SOURCES}
+  src/core/exec/json_transfer.cpp
+  src/core/exec/log_store.cpp
+  src/core/exec/projection.cpp
+  src/core/exec/sandbox.cpp
+  src/core/exec/stream_json.cpp
+  src/core/exec/text.cpp
+  src/core/recall/recall.cpp
+  src/core/tools/recall_tool.cpp
+  src/core/mcp/mcp_types.cpp
+  src/core/mcp/mcp_config.cpp
+  src/core/mcp/mcp_transport.cpp
+  src/core/mcp/mcp_stdio_transport.cpp
+  src/core/mcp/mcp_pipe_transport.cpp
+  src/core/mcp/mcp_http_transport.cpp
+  src/core/mcp/mcp_client.cpp
+  src/core/mcp/mcp_manager.cpp
+  src/core/mcp/mcp_tools.cpp
+  src/core/mcp/mcp_server.cpp
+  src/core/session/session.cpp
+  src/core/project/ports.cpp
+  src/core/project/project.cpp
+  src/core/project/graph.cpp
+  src/core/project/plan.cpp
+  src/core/llm/sse.cpp
+  src/core/llm/provider.cpp
+  src/core/llm/openai_provider.cpp
+  src/core/llm/anthropic_provider.cpp
+  src/core/llm/model_catalog.cpp
+  src/core/task/task.cpp
+  src/core/task/task_verify.cpp
+  src/core/task/task_markdown.cpp
+  src/core/agent/agent_config.cpp
+  src/core/agent/context_assembler.cpp
+  src/core/agent/compactor.cpp
+  src/core/agent/agent_loop.cpp
+  src/core/router/task_kind.cpp
+  src/core/router/router.cpp
+  src/core/rpc/rpc_protocol.cpp
+  src/core/rpc/rpc_agent.cpp
+  src/core/rpc/rpc_dispatcher.cpp
+  src/core/rpc/rpc_server.cpp
+  src/core/compaction/strategy.cpp
+  src/core/compaction/pipeline.cpp
+  src/core/eval/evaluator.cpp
+  src/core/hancho/hancho.cpp
+  src/core/hancho/hancho_client.cpp
+  src/core/hancho/hancho_bridge.cpp
+  src/core/supervisor/types.cpp
+  src/core/supervisor/action_protocol.cpp
+  src/core/supervisor/brief.cpp
+  src/core/supervisor/policy.cpp
+  src/core/supervisor/boundary_guard.cpp
+  src/core/supervisor/concurrency.cpp
+  src/core/supervisor/runtime.cpp
+  src/core/supervisor/session_manager.cpp
+  src/core/supervisor/supervisor_loop.cpp
+  src/core/supervisor/supervisor_llm.cpp
+  src/core/tools/tool.cpp
+  src/core/tools/tool_registry.cpp
+  src/core/tools/builtin_tools.cpp
+  src/core/tools/supervisor_tools.cpp
+)
+target_include_directories(kantoku_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(kantoku_core PUBLIC ${KANTOKU_JSON_TARGET})
+target_compile_features(kantoku_core PUBLIC cxx_std_20)
+target_compile_definitions(kantoku_core PUBLIC KANTOKU_VERSION="${PROJECT_VERSION}")
+if(WIN32)
+  target_link_libraries(kantoku_core PUBLIC winhttp advapi32)
+else()
+  find_package(Threads REQUIRED)
+  find_package(CURL REQUIRED)
+  target_link_libraries(kantoku_core PUBLIC Threads::Threads CURL::libcurl)
+endif()
+
+add_library(kantoku_tui STATIC
+  src/tui/screen.cpp
+  src/tui/ansi.cpp
+  src/tui/input.cpp
+  src/tui/model.cpp
+  src/tui/commands.cpp
+  src/tui/overlay.cpp
+  src/tui/app.cpp
+  src/tui/renderer.cpp
+  src/tui/local_host.cpp
+  src/tui/tui.cpp
+)
+if(WIN32)
+  target_sources(kantoku_tui PRIVATE src/tui/terminal_windows.cpp)
+else()
+  target_sources(kantoku_tui PRIVATE src/tui/terminal_posix.cpp)
+endif()
+target_include_directories(kantoku_tui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(kantoku_tui PUBLIC kantoku_core)
+target_compile_features(kantoku_tui PUBLIC cxx_std_20)
+
+if(KANTOKU_ENABLE_PTY)
+  message(STATUS "KANTOKU_ENABLE_PTY=ON (kantoku_core remains PTY-independent)")
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/pty/CMakeLists.txt")
+    add_subdirectory(src/pty)
+  endif()
+endif()
+
+add_executable(kantoku-cli
+  src/cli/main.cpp
+  src/cli/rpc_mode.cpp
+  src/cli/mcp_mode.cpp
+)
+target_link_libraries(kantoku-cli PRIVATE kantoku_tui)
+
+if(KANTOKU_ENABLE_GUI)
+  add_subdirectory(src/gui)
+endif()
+
+enable_testing()
+
+set(KANTOKU_CORE_TEST_SOURCES
+  tests/main.cpp
+  tests/test_exec.cpp
+  tests/test_platform.cpp
+  tests/test_json.cpp
+  tests/test_task.cpp
+  tests/test_session.cpp
+)
+if(WIN32)
+  list(APPEND KANTOKU_CORE_TEST_SOURCES tests/test_exec_windows.cpp)
+endif()
+add_executable(kantoku_tests ${KANTOKU_CORE_TEST_SOURCES})
+target_link_libraries(kantoku_tests PRIVATE kantoku_core)
+target_compile_definitions(kantoku_tests PRIVATE
+  KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-tmp"
+)
+add_test(kantoku_tests
+  ${CMAKE_COMMAND}
+    -DKANTOKU_TEST_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}
+    -DKANTOKU_TEST_EXE=kantoku_tests
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_tests.cmake)
+
+add_executable(kantoku_task_tests
+  tests/test_task.cpp
+  tests/test_task_main.cpp
+)
+target_link_libraries(kantoku_task_tests PRIVATE kantoku_core)
+target_compile_definitions(kantoku_task_tests PRIVATE
+  KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/task-test-tmp"
+)
+add_test(NAME kantoku_task_tests COMMAND kantoku_task_tests)
+
+if(KANTOKU_ENABLE_PTY)
+  add_executable(kantoku_pty_tests
+    tests/test_pty.cpp
+  )
+  target_link_libraries(kantoku_pty_tests PRIVATE kantoku_pty)
+  target_compile_definitions(kantoku_pty_tests PRIVATE
+    KANTOKU_ENABLE_PTY=1
+  )
+  add_test(NAME kantoku_pty_tests COMMAND kantoku_pty_tests)
+endif()
+
+add_executable(kantoku_llm_tests
+  tests/test_llm.cpp
+)
+target_link_libraries(kantoku_llm_tests PRIVATE kantoku_core)
+target_compile_definitions(kantoku_llm_tests PRIVATE KANTOKU_LLM_TEST_STANDALONE)
+add_test(NAME kantoku_llm_tests COMMAND kantoku_llm_tests)
+
+add_executable(kantoku_recall_tests
+  tests/test_recall.cpp
+)
+target_link_libraries(kantoku_recall_tests PRIVATE kantoku_core)
+target_compile_definitions(kantoku_recall_tests PRIVATE
+  KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/recall-test-tmp"
+)
+add_test(NAME kantoku_recall_tests COMMAND kantoku_recall_tests)
+
+add_executable(kantoku_agent_tests
+  tests/test_agent.cpp
+  tests/test_agent_main.cpp
+)
+target_link_libraries(kantoku_agent_tests PRIVATE kantoku_core)
+target_compile_definitions(kantoku_agent_tests PRIVATE
+  KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/agent-test-tmp"
+)
+add_test(NAME kantoku_agent_tests COMMAND kantoku_agent_tests)
+
+add_executable(kantoku_supervisor_tests
+  tests/test_supervisor.cpp
+  tests/test_supervisor_main.cpp
+)
+target_link_libraries(kantoku_supervisor_tests PRIVATE kantoku_core)
+target_compile_definitions(kantoku_supervisor_tests PRIVATE
+  KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/supervisor-test-tmp"
+)
+add_test(NAME kantoku_supervisor_tests COMMAND kantoku_supervisor_tests)
+
+add_executable(kantoku_hancho_tests
+  tests/test_hancho_bridge.cpp
+)
+target_link_libraries(kantoku_hancho_tests PRIVATE kantoku_core)
+target_compile_definitions(kantoku_hancho_tests PRIVATE
+  KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/hancho-test-tmp"
+)
+add_test(NAME kantoku_hancho_tests COMMAND kantoku_hancho_tests)
+
+add_executable(kantoku_rpc_tests
+  tests/test_rpc.cpp
+)
+target_link_libraries(kantoku_rpc_tests PRIVATE kantoku_core)
+target_compile_definitions(kantoku_rpc_tests PRIVATE
+  KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/rpc-test-tmp"
+)
+add_test(NAME kantoku_rpc_tests COMMAND kantoku_rpc_tests)
+
+add_executable(kantoku_mcp_mock_server
+  tests/test_mcp_mock_server.cpp
+)
+target_link_libraries(kantoku_mcp_mock_server PRIVATE kantoku_core)
+
+add_executable(kantoku_mcp_tests
+  tests/test_mcp.cpp
+)
+target_link_libraries(kantoku_mcp_tests PRIVATE kantoku_core)
+target_compile_definitions(kantoku_mcp_tests PRIVATE
+  KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/mcp-test-tmp"
+)
+add_dependencies(kantoku_mcp_tests kantoku_mcp_mock_server)
+add_test(NAME kantoku_mcp_tests COMMAND kantoku_mcp_tests)
+
+add_executable(kantoku_mcp_server_tests
+  tests/test_mcp_server.cpp
+)
+target_link_libraries(kantoku_mcp_server_tests PRIVATE kantoku_core)
+target_compile_definitions(kantoku_mcp_server_tests PRIVATE
+  KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/mcp-server-test-tmp"
+)
+add_dependencies(kantoku_mcp_server_tests kantoku-cli)
+add_test(NAME kantoku_mcp_server_tests COMMAND kantoku_mcp_server_tests)
+
+add_executable(kantoku_project_tests
+  tests/test_project.cpp
+)
+target_link_libraries(kantoku_project_tests PRIVATE kantoku_core)
+target_compile_definitions(kantoku_project_tests PRIVATE
+  KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/project-test-tmp"
+)
+add_test(NAME kantoku_project_tests COMMAND kantoku_project_tests)
+
+# Replay evaluation tool for real session logs (design §4.4.2 / §9.4).
+add_library(kantoku_replay STATIC
+  tools/replay/replay.cpp
+)
+target_link_libraries(kantoku_replay PUBLIC kantoku_core)
+target_include_directories(kantoku_replay PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/tools/replay"
+)
+
+add_executable(kantoku-replay
+  tools/replay/main.cpp
+)
+target_link_libraries(kantoku-replay PRIVATE kantoku_replay)
+
+add_executable(kantoku_router_tests
+  tests/test_router.cpp
+  tests/test_router_main.cpp
+)
+target_link_libraries(kantoku_router_tests PRIVATE kantoku_replay)
+target_compile_definitions(kantoku_router_tests PRIVATE
+  KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/router-test-tmp"
+)
+add_test(NAME kantoku_router_tests COMMAND kantoku_router_tests)
+
+add_executable(kantoku_tui_tests
+  tests/test_tui.cpp
+  tests/test_tui_main.cpp
+)
+target_link_libraries(kantoku_tui_tests PRIVATE kantoku_tui)
+target_compile_definitions(kantoku_tui_tests PRIVATE
+  KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/tui-test-tmp"
+)
+add_test(NAME kantoku_tui_tests COMMAND kantoku_tui_tests)

@@ -1,0 +1,263 @@
+// Converts raw Session entries (RPC session.read) into renderable models for
+// the chat timeline.  Pure: no DOM access, so it is easy to test.
+
+import { truncate } from "./format.js";
+
+function stringify(value) {
+  if (value == null) return "";
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function textFromBlocks(value) {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    return value
+      .map((block) => {
+        if (typeof block === "string") return block;
+        if (block && typeof block === "object") {
+          if (typeof block.text === "string") return block.text;
+          if (typeof block.content === "string") return block.content;
+        }
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  return stringify(value);
+}
+
+export function normalizeContent(content) {
+  if (content == null) return [];
+  if (typeof content === "string") return [{ type: "text", text: content }];
+  if (Array.isArray(content)) {
+    const blocks = [];
+    for (const item of content) {
+      if (typeof item === "string") {
+        blocks.push({ type: "text", text: item });
+        continue;
+      }
+      if (!item || typeof item !== "object") {
+        blocks.push({ type: "text", text: String(item) });
+        continue;
+      }
+      const type = String(item.type || "");
+      if (type === "text" || type === "input_text" || type === "output_text") {
+        blocks.push({ type: "text", text: String(item.text ?? "") });
+      } else if (type === "tool_use" || type === "tool_call") {
+        blocks.push({
+          type: "tool",
+          name: String(item.name || item.tool || "tool"),
+          input: item.input ?? item.arguments ?? {},
+          id: item.id || item.tool_use_id || "",
+        });
+      } else if (type === "tool_result" || type === "tool_response") {
+        blocks.push({
+          type: "tool_result",
+          name: String(item.name || item.tool || item.tool_use_id || "result"),
+          text: textFromBlocks(item.content ?? item.output ?? item.result),
+          error: Boolean(item.is_error || item.isError),
+        });
+      } else if (type === "thinking" || type === "reasoning") {
+        blocks.push({
+          type: "thinking",
+          text: String(item.thinking ?? item.text ?? ""),
+        });
+      } else if (type === "image") {
+        blocks.push({ type: "image", media: String(item.media_type || "image") });
+      } else {
+        blocks.push({ type: "json", value: item });
+      }
+    }
+    return blocks;
+  }
+  if (typeof content === "object") {
+    if (Array.isArray(content.blocks)) return normalizeContent(content.blocks);
+    if (typeof content.text === "string") return [{ type: "text", text: content.text }];
+    return [{ type: "json", value: content }];
+  }
+  return [{ type: "text", text: String(content) }];
+}
+
+export function roleLabel(role) {
+  switch (String(role || "")) {
+    case "user":
+      return "User";
+    case "assistant":
+      return "Supervisor";
+    case "tool":
+      return "Tool";
+    case "system":
+      return "System";
+    case "worker":
+      return "Worker";
+    default:
+      return role ? String(role) : "Assistant";
+  }
+}
+
+function messageModel(entry) {
+  const role = String(entry.role || "assistant");
+  const blocks = normalizeContent(entry.content);
+  return {
+    kind: "message",
+    id: entry.id || "",
+    role,
+    roleLabel: roleLabel(role),
+    blocks,
+    model: entry.model || "",
+    usage: entry.usage || null,
+    ts: entry.ts || "",
+    text: blocks
+      .filter((block) => block.type === "text")
+      .map((block) => block.text)
+      .join("\n"),
+  };
+}
+
+export function entryToModel(entry) {
+  if (!entry || typeof entry !== "object") return { kind: "unknown", value: entry };
+  const type = String(entry.type || "message");
+  switch (type) {
+    case "message":
+      return messageModel(entry);
+    case "session_input":
+      return {
+        kind: "input",
+        id: entry.id || "",
+        ts: entry.ts || "",
+        text: textFromBlocks(entry.content),
+        fromSession: entry.fromSession || "",
+        port: entry.port || "",
+        version: entry.version || 0,
+      };
+    case "session_output":
+      return {
+        kind: "output",
+        id: entry.id || "",
+        ts: entry.ts || "",
+        output: entry.output,
+        version: entry.version || 0,
+      };
+    case "compaction":
+      return {
+        kind: "notice",
+        tone: "compaction",
+        title: "Context compacted",
+        text: String(entry.summary || ""),
+        meta: entry.tokensBefore ? `${entry.tokensBefore} tokens before` : "",
+        ts: entry.ts || "",
+      };
+    case "branch_summary":
+      return {
+        kind: "notice",
+        tone: "branch",
+        title: "Branch summary",
+        text: String(entry.summary || ""),
+        meta: entry.fromSession ? `from ${entry.fromSession}` : "",
+        ts: entry.ts || "",
+      };
+    case "model_change":
+      return {
+        kind: "notice",
+        tone: "model",
+        title: "Model changed",
+        text: String(entry.model || ""),
+        meta: entry.reasoning || "",
+        ts: entry.ts || "",
+      };
+    case "usage":
+      return {
+        kind: "usage",
+        id: entry.id || "",
+        role: entry.role || "",
+        usage: entry.usage || {},
+        ts: entry.ts || "",
+      };
+    case "label":
+      return {
+        kind: "notice",
+        tone: "label",
+        title: "Label",
+        text: String(entry.note || ""),
+        meta: entry.targetId || "",
+        ts: entry.ts || "",
+      };
+    case "task_link":
+      return {
+        kind: "notice",
+        tone: "task",
+        title: `Task ${entry.action || "linked"}`,
+        text: String(entry.taskId || ""),
+        meta: entry.note || "",
+        ts: entry.ts || "",
+      };
+    case "context_edit":
+      return {
+        kind: "notice",
+        tone: "edit",
+        title: entry.exclude ? "Context pruned" : "Context edited",
+        text: String(entry.targetId || ""),
+        meta: "",
+        ts: entry.ts || "",
+      };
+    case "project_move":
+      return {
+        kind: "notice",
+        tone: "move",
+        title: "Moved project",
+        text: `${entry.fromProject || "(workspace)"} → ${entry.toProject || "(workspace)"}`,
+        meta: entry.actor || "",
+        ts: entry.ts || "",
+      };
+    case "parent_change":
+      return {
+        kind: "notice",
+        tone: "move",
+        title: "Parent changed",
+        text: `${entry.fromParent || "(root)"} → ${entry.toParent || "(root)"}`,
+        meta: entry.actor || "",
+        ts: entry.ts || "",
+      };
+    default:
+      return {
+        kind: "json",
+        type,
+        title: type.replace(/_/g, " "),
+        value: entry,
+        ts: entry.ts || "",
+      };
+  }
+}
+
+export function modelsForEntries(entries) {
+  return (entries || []).map(entryToModel);
+}
+
+export function summarizeToolInput(input) {
+  if (input == null) return "";
+  if (typeof input === "string") return truncate(input, 100);
+  if (typeof input === "object") {
+    const keys = Object.keys(input);
+    if (keys.length === 0) return "";
+    const first = input[keys[0]];
+    const value =
+      typeof first === "string" ? first : first == null ? "" : JSON.stringify(first);
+    return truncate(`${keys[0]}: ${value}`, 100);
+  }
+  return truncate(String(input), 100);
+}
+
+export function usageSummary(usage) {
+  if (!usage || typeof usage !== "object") return "";
+  const parts = [];
+  if (usage.inputTokens) parts.push(`in ${usage.inputTokens}`);
+  if (usage.outputTokens) parts.push(`out ${usage.outputTokens}`);
+  if (usage.cacheReadTokens) parts.push(`cache ${usage.cacheReadTokens}`);
+  if (usage.totalTokens) parts.push(`total ${usage.totalTokens}`);
+  return parts.join(" · ");
+}

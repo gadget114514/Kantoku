@@ -1,0 +1,135 @@
+// Bridges the optional kantoku_pty terminal host to the plain IPtyHost
+// interface used by the RPC dispatcher.  The core never sees ConPTY types.
+
+#include "gui/pty_host.h"
+
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <system_error>
+#include <utility>
+
+#include "platform/platform.h"
+#include "pty/terminal_host.h"
+
+namespace kantoku::gui {
+namespace {
+
+std::string trim_trailing(std::string value) {
+  while (!value.empty() && (value.back() == ' ' || value.back() == '\0')) {
+    value.pop_back();
+  }
+  return value;
+}
+
+std::string env_value(const char* name) {
+#ifdef _WIN32
+  char* value = nullptr;
+  std::size_t length = 0;
+  if (_dupenv_s(&value, &length, name) != 0 || value == nullptr) {
+    return {};
+  }
+  std::string result(value);
+  std::free(value);
+  return result;
+#else
+  const char* value = std::getenv(name);
+  return value != nullptr ? std::string(value) : std::string();
+#endif
+}
+
+std::string default_shell() {
+#ifdef _WIN32
+  // CreateProcess does not search the PowerShell directory, so prefer the
+  // absolute Windows PowerShell path and fall back to ComSpec.
+  const std::string system_root = env_value("SystemRoot");
+  if (!system_root.empty()) {
+    const std::string powershell =
+        system_root + "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    std::error_code code;
+    if (std::filesystem::is_regular_file(
+            kantoku::platform::path_from_utf8(powershell), code)) {
+      return '"' + powershell + "\" -NoLogo";
+    }
+  }
+  const std::string comspec = env_value("ComSpec");
+  return comspec.empty() ? std::string("cmd.exe") : comspec;
+#else
+  const std::string shell = env_value("SHELL");
+  return shell.empty() ? std::string("/bin/sh") : shell;
+#endif
+}
+
+class TerminalHostAdapter final : public rpc::IPtyHost {
+ public:
+  TerminalHostAdapter() : host_(pty::make_terminal_host()) {}
+
+  bool start(const rpc::PtyLaunchOptions& options,
+             std::string* error) override {
+    pty::TerminalLaunchOptions launch;
+    launch.command =
+        options.command.empty() ? default_shell() : options.command;
+    launch.working_directory = options.working_directory;
+    launch.size = pty::TerminalSize{options.size.columns, options.size.rows};
+    launch.scrollback_limit = options.scrollback_limit;
+    return host_->start(launch, error);
+  }
+
+  bool write(std::string_view data) override { return host_->write(data); }
+
+  bool resize(rpc::PtySize size) override {
+    return host_->resize(pty::TerminalSize{size.columns, size.rows});
+  }
+
+  bool kill(int exit_code) override { return host_->kill(exit_code); }
+  bool running() const override { return host_->running(); }
+  int exit_code() const override { return host_->exit_code(); }
+
+  std::optional<rpc::PtyEvent> poll(int timeout_ms) override {
+    const auto event = host_->poll(timeout_ms);
+    if (!event.has_value()) {
+      return std::nullopt;
+    }
+    rpc::PtyEvent result;
+    result.type = event->type == pty::TerminalEventType::Exit
+                      ? rpc::PtyEventType::Exit
+                      : rpc::PtyEventType::Output;
+    result.data = event->data;
+    result.exit_code = event->exit_code;
+    return result;
+  }
+
+  void attach() override { host_->attach(); }
+  void detach() override { host_->detach(); }
+  bool attached() const override { return host_->attached(); }
+
+  rpc::PtyScreen snapshot() const override {
+    const pty::TerminalSnapshot snapshot = host_->snapshot();
+    rpc::PtyScreen screen;
+    screen.columns = snapshot.columns;
+    screen.rows = snapshot.rows;
+    screen.cursor_row = snapshot.cursor_row;
+    screen.cursor_column = snapshot.cursor_column;
+    screen.scrollback_count = snapshot.scrollback_count;
+    screen.visible.reserve(snapshot.visible.size());
+    for (const auto& line : snapshot.visible) {
+      screen.visible.push_back(line);
+    }
+    screen.scrollback.reserve(snapshot.scrollback.size());
+    for (const auto& line : snapshot.scrollback) {
+      screen.scrollback.push_back(trim_trailing(line));
+    }
+    return screen;
+  }
+
+ private:
+  std::unique_ptr<pty::ITerminalHost> host_;
+};
+
+}  // namespace
+
+std::unique_ptr<rpc::IPtyHost> make_pty_host() {
+  return std::make_unique<TerminalHostAdapter>();
+}
+
+}  // namespace kantoku::gui
