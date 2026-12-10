@@ -1,6 +1,6 @@
 # Kantoku（監督）実装タスクカード
 
-出典: [basic-design.md](./basic-design.md)（v1.0 Baseline）
+出典: [basic-design.md](./basic-design.md)（v1.0 Baseline ＋ Supervisor ハーネス設計議論の反映）
 
 - 形式: Hancho `direction import` 互換（`## <番号> <タイトル>` + `Depends on:`）
 - 進め方: Phase 0 → Phase 1 でヘッドレス＆TUI（`kantoku-cli`）を実用化し、Phase 2 で WebView GUI（`kantoku`）、Phase 3 で Hancho/MCP 連携、Phase 4 で Optional PTY と Linux/macOS 展開を行う。
@@ -17,12 +17,14 @@
 | | `101-2` | Local Pipe Runner（Job Object・UTF-8/PS7・ストリーム正規化・出力射影） | `100-1` |
 | | `101-3` | Supervisor Engine（圧縮ダイジェスト・`supervise` ループ・承認ポリシー） | `100-4, 101-1, 101-2` |
 | | `101-4` | `kantoku-cli tui`（ゼロ依存 VT 差分レンダラ・対話操作） | `101-3` |
+| | `101-5` | RAG Recall（Worker 生出力の外部ストア索引・断片検索） | `101-2` |
 | **Phase 2** | `102-1` | JSONL RPC プロトコル & 共通コマンドディスパッチャ | `101-3` |
 | | `102-2` | Win32 + WebView2 ホストシェル & 埋め込みアセット・ネイティブブリッジ | `102-1` |
 | | `102-3` | 3ペイン・タブ切替 WebView UI（Sessions/Tasks・Chat・Resources/PTY） | `102-2` |
 | | `102-4` | GUI 監督操作（チェックボックス・分岐・`context_edit` 剪定・Usage メーター） | `102-3` |
 | **Phase 3** | `103-1` | 常駐 MCP クライアント（Named Pipe / stdio・長期タイムアウト・キャッシュ） | `101-2` |
 | | `103-2` | Hancho ブリッジ（Task/Queue/BT/Triage/Usage/Memory 同期） | `101-3, 103-1` |
+| | `103-3` | 圧縮戦略ルーター・差し替え可能コンポーネント・実タスク分布リプレイ評価 | `100-4, 101-3, 101-5` |
 | **Phase 4** | `104-1` | Optional PTY モジュール `kantoku_pty`（Windows ConPTY + 共通 VT バッファ） | `100-1` |
 | | `104-2` | GUI 右ペイン `PTY` タブ連携（Attach / Detach / ストリーム入出力） | `102-3, 104-1` |
 | | `104-3` | POSIX 移植（`platform_posix.cpp`・POSIX PTY・Linux/macOS ビルド） | `101-4, 104-1` |
@@ -76,10 +78,11 @@ Depends on: 100-2, 100-3
 - **作業**:
   - Context Assembler を実装し、静的 System Prefix の不変性と過去 Ephemeral Brief の自動除外を保証する。
   - Steering キュー（ターン途中割込）と Follow-up キュー（完了後投入）を備えた Agent Loop を実装する。
-  - 最小組み込みツール登録機構（`read` 行範囲制限付、`skill_load` オンデマンド読込）と、Compaction 自動トリガー（閾値超過時）を実装する。
+  - 最小組み込みツール登録機構（`read` 行範囲制限付、`skill_load` オンデマンド読込）と、Compaction 自動トリガー（コンテキスト窓の 70〜80%、設定可能）を実装する。
+  - 圧縮エンドポイントを `ICompactor` として抽象化し、機械的圧縮（定型ログ除去・重複行折りたたみ・末尾優先切り詰め）→ 閾値超過時のみ LLM 要約、のハイブリッドを既定とする。LLM 要約先は OpenAI 互換エンドポイント（Ollama + Qwen 系などのローカル LLM／安価なクラウドモデル）を設定で差し替え可能にする。
   - `kantoku-cli -p "<prompt>"` および `--resume` / `--branch` / `--model` / `--data-dir` CLI オプションを接続する。
 - **触ってよいファイル**: `src/core/agent/**`, `src/core/tools/**`, `src/cli/**`, `tests/test_agent*.cpp`, `CMakeLists.txt`
-- **完了条件**: モック Provider を用いた統合テストで、ツール実行・Steering/Follow-up・Compaction・セッション永続化＆再開が通り、`kantoku-cli -p` が実 API で 1 ターン完走できる。
+- **完了条件**: モック Provider を用いた統合テストで、ツール実行・Steering/Follow-up・Compaction（機械的のみで閾値未満に収まる場合は LLM を呼ばないことを含む）・セッション永続化＆再開が通り、`kantoku-cli -p` が実 API で 1 ターン完走できる。
 
 ---
 
@@ -122,8 +125,10 @@ Depends on: 100-4, 101-1, 101-2
   - イベント駆動 `supervise` ループを実装する（並列投入 → 待機中は LLM 呼び出しゼロ → 完了/失敗/Escalation/Triage 到着で自動起床 → 全 Task 終端で停止）。
   - ツール単位の `allow` / `confirm` / `deny` ポリシーエンジンと承認待ちイベントを実装する。
   - `task_manage` / `dispatch` / `resolve` / `memory_query` の Supervisor 組み込みツールとエラー正規化（`error_class`, `next_actions`）を接続する。
+  - 「一手ずつ」プロトコルをハーネス側で強制する（設計書 3.5/3.6 節）: 応答の厳格パース、1 ターン 1 アクション検証（複数アクション・スキーマ不一致・空応答の検出）、修正要求の自動再プロンプト（最大 1〜2 回、超過で Escalation）、最大ターン数・連続同一アクション・予算上限によるループ停止。
+  - Worker の生出力は Supervisor に直接渡さず、射影・要約した結果のみを次ターンへフィードバックする。
 - **触ってよいファイル**: `src/core/supervisor/**`, `src/core/tools/**`, `src/cli/**`, `tests/test_supervisor*.cpp`, `CMakeLists.txt`
-- **完了条件**: `kantoku-cli supervise` の自動テストで「Task 作成 → 並列投入 → スリープ待機 → 失敗検知＆起床 → リトライ → 完了」および承認ガード発動が確認できる。
+- **完了条件**: `kantoku-cli supervise` の自動テストで「Task 作成 → 並列投入 → スリープ待機 → 失敗検知＆起床 → リトライ → 完了」、承認ガード発動、および不正応答（複数アクション・パース不能）に対する再プロンプト→Escalation とループ停止条件が確認できる。
 
 ## 101-4 kantoku-cli tui（ゼロ依存 VT 差分レンダラ・対話操作）
 
@@ -136,6 +141,18 @@ Depends on: 101-3
   - スラッシュコマンドとオーバーレイ（`/tree`, `/tasks`, `/triage`, `/prune`, `/compact`, `/branch`, `/resume`, `/model`）および Steering / Follow-up 入力を実装する。
 - **触ってよいファイル**: `src/tui/**`, `src/cli/**`, `tests/test_tui*.cpp`, `CMakeLists.txt`
 - **完了条件**: 仮想画面バッファテストで差分描画・リサイズ・オーバーレイ切替が pass し、Windows Terminal 上で `kantoku-cli tui` が対話動作する。
+
+## 101-5 RAG Recall（Worker 生出力の外部ストア索引・断片検索）
+
+Depends on: 101-2
+
+- **目的**: Supervisor の窓には要約だけを置き、Worker の生出力・過去履歴は外部ストアから関連断片だけを検索して渡す（設計書 4.6 節）。
+- **作業**:
+  - `<data-dir>/logs/` と Session 履歴を対象に、軽量なキーワード／BM25 インデックス（増分更新）を実装する。
+  - `memory_query`（または専用 `recall`）ツールから、Task ID・ジョブ ID・キーワードで断片（前後行付き・上限バイト付き）を取り出せるようにする。
+  - 埋め込み検索（ローカル埋め込みモデル）を後から差し替えられるよう、検索バックエンドをインターフェース化する。
+- **触ってよいファイル**: `src/core/recall/**`, `src/core/tools/**`, `tests/test_recall*.cpp`, `CMakeLists.txt`
+- **完了条件**: 大量ログに対し、関連断片だけが上限内で返り、全文がコンテキストに入らないことを単体テストで確認できる。
 
 ---
 
@@ -220,6 +237,19 @@ Depends on: 101-3, 103-1
   - `taskqueue_wait` / `bt_wait` のイベントを `supervise` ループの起床トリガーに接続し、`ok:false` エラーを正規化する。
 - **触ってよいファイル**: `src/core/hancho/**`, `src/core/supervisor/**`, `tests/test_hancho_bridge*.cpp`, `CMakeLists.txt`
 - **完了条件**: 実 Hancho（またはモック）連携で、Hancho 上のキュー／BT／Triage／Usage が Kantoku のダイジェストと GUI/TUI に反映され、完了・Escalation で自動起床できる。
+
+## 103-3 圧縮戦略ルーター・差し替え可能コンポーネント・リプレイ評価
+
+Depends on: 100-4, 101-3, 101-5
+
+- **目的**: 圧縮・ルーター・評価を差し替え可能にし、圧縮戦略をタスク種別で切り替え、その良し悪しを実際のタスク分布で測れるようにする（設計書 4.4.2 / 9.4 節）。
+- **作業**:
+  - `ICompactor` / `IRouter` / `IEvaluator` を設定（JSON のパイプライン定義）で差し替え可能にする。ノードエディタ UI は作らない。
+  - 圧縮戦略ルーター（例: A=機械的のみ / B=構造化要約 / C=Task 単位要約＋RAG 退避）をタスク種別（調査・実装監督・障害対応）で選択する。
+  - `IEvaluator` は既定で機械的成功検証を使い、LLM 評価は重要タスクのみ明示的に有効化する（層は 2〜3 層まで）。
+  - 実セッションログのリプレイ評価ツールを実装し、判断一致率・再調査回数・トークン削減率・圧縮コストを戦略別に出力する。
+- **触ってよいファイル**: `src/core/compaction/**`, `src/core/router/**`, `src/core/eval/**`, `tools/replay/**`, `tests/test_router*.cpp`, `CMakeLists.txt`
+- **完了条件**: 設定変更のみで圧縮戦略・ルーター・評価器を切り替えられ、リプレイ評価が実セッションログに対し戦略別の指標レポートを出力できる。
 
 ---
 
