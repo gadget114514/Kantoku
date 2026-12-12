@@ -1,7 +1,10 @@
 #include "core/rpc/rpc_agent.h"
 
+#include <algorithm>
+#include <optional>
 #include <utility>
 
+#include "core/harness/resolve.h"
 #include "core/rpc/rpc_util.h"
 
 namespace kantoku::rpc {
@@ -38,6 +41,43 @@ const char* agent_event_type(agent::AgentEventType type) {
       return "agent.usage";
   }
   return "agent.notice";
+}
+
+// Maps a harness model_role onto the configured role models. "default" (and
+// an unknown role) uses the default model.
+std::string model_for_harness_role(const agent::AgentConfig& config,
+                                   const std::string& model_role) {
+  if (model_role.empty() || model_role == "default") {
+    return config.roles.default_model.empty() ? config.provider.model
+                                              : config.roles.default_model;
+  }
+  const agent::Role role = agent::role_from_string(model_role);
+  std::string model = config.roles.model_for(role);
+  if (model.empty()) {
+    model = config.provider.model;
+  }
+  return model;
+}
+
+// Removes the write/edit tools from a registry (double defense for write
+// permissions that allow no writes at all).
+tools::ToolRegistry without_write_tools(const tools::ToolRegistry& source) {
+  tools::ToolRegistry filtered;
+  for (const auto& tool : source.tools()) {
+    if (tool.name == "write" || tool.name == "edit") {
+      continue;
+    }
+    filtered.add(tool);
+  }
+  return filtered;
+}
+
+std::string entry_string(const session::SessionEntry& entry, const char* key) {
+  const auto it = entry.value.find(key);
+  if (it == entry.value.end() || !it->is_string()) {
+    return {};
+  }
+  return it->get<std::string>();
 }
 
 }  // namespace
@@ -104,10 +144,84 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
     return nullptr;
   }
 
+  // --- Harness resolution (harness-switching spec §3-§5) -------------------
+  std::string effective_harness_id =
+      session::effective_harness(*loaded, loaded->active_leaf());
+  if (!request.harness.empty() && request.harness != effective_harness_id) {
+    if (options_.harness_registry.size() > 0 &&
+        options_.harness_registry.find(request.harness) == nullptr) {
+      *target_error = "unknown harness: " + request.harness;
+      return nullptr;
+    }
+    loaded->append_harness_change(request.harness, effective_harness_id,
+                                  "user");
+    effective_harness_id = request.harness;
+  }
+  const harness::HarnessDefinition* harness_definition =
+      options_.harness_registry.find(effective_harness_id);
+  std::optional<harness::ResolvedHarness> resolved;
+  if (harness_definition != nullptr) {
+    harness::ResolveInputs inputs;
+    inputs.all_tools = &options_.tools;
+    inputs.workspace = options_.workspace;
+    inputs.skill_index_lines = options_.skill_index_lines;
+    for (const auto& raw : request.allowed_read_dirs) {
+      if (!raw.empty()) {
+        inputs.session_read_dirs.push_back(platform::path_from_utf8(raw));
+      }
+    }
+    for (const auto& raw : request.allowed_write_dirs) {
+      if (!raw.empty()) {
+        inputs.session_write_dirs.push_back(platform::path_from_utf8(raw));
+      }
+    }
+    for (const auto& raw : request.denied_dirs) {
+      if (!raw.empty()) {
+        inputs.session_denied_dirs.push_back(platform::path_from_utf8(raw));
+      }
+    }
+    resolved = harness::resolve(*harness_definition, inputs);
+  }
+  if (resolved.has_value() && resolved->driver == "supervisor") {
+    *target_error = "harness '" + resolved->id +
+                    "' runs via the supervisor loop (not yet wired)";
+    return nullptr;
+  }
+
+  tools::ToolRegistry run_tools = options_.tools;
+  if (resolved.has_value()) {
+    run_tools = resolved->tools;
+    // An empty write list means workspace-wide in the tool layer, so the
+    // "no write" cases must remove the tools as well.
+    if (resolved->permissions.write == harness::WritePermission::None ||
+        resolved->permissions.write_scope_empty) {
+      run_tools = without_write_tools(run_tools);
+    }
+    effective_config.compaction.trigger_ratio =
+        resolved->compaction.trigger_ratio;
+    effective_config.compaction.keep_recent_messages =
+        resolved->compaction.keep_recent_messages;
+    effective_config.compaction.harness_scoped = true;
+  }
+
   agent::AgentRunOptions run_options;
-  run_options.system_prefix = options_.system_prefix;
+  run_options.system_prefix = resolved.has_value()
+                                  ? resolved->system_prefix
+                                  : options_.system_prefix;
   run_options.model_override = request.model;
-  run_options.max_turns = request.max_turns;
+  if (resolved.has_value() && !request.model_explicit &&
+      effective_config.harness_switch.follow_model_role) {
+    const std::string harness_model =
+        model_for_harness_role(effective_config, resolved->model_role);
+    if (!harness_model.empty()) {
+      run_options.model_override = harness_model;
+    }
+  }
+  if (request.max_turns > 0) {
+    run_options.max_turns = request.max_turns;
+  } else if (resolved.has_value()) {
+    run_options.max_turns = resolved->loop.max_turns;
+  }
   run_options.workspace = options_.workspace;
   run_options.data_dir = options_.data_dir;
   for (const auto& dir : request.allowed_dirs) {
@@ -115,26 +229,77 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
       run_options.allowed_dirs.push_back(platform::path_from_utf8(dir));
     }
   }
-  for (const auto& dir : request.allowed_read_dirs) {
-    if (!dir.empty()) {
-      run_options.allowed_read_dirs.push_back(platform::path_from_utf8(dir));
+  if (resolved.has_value()) {
+    run_options.allowed_read_dirs = resolved->permissions.read_dirs;
+    run_options.allowed_write_dirs = resolved->permissions.write_dirs;
+    run_options.denied_dirs = resolved->permissions.denied_dirs;
+  } else {
+    for (const auto& dir : request.allowed_read_dirs) {
+      if (!dir.empty()) {
+        run_options.allowed_read_dirs.push_back(platform::path_from_utf8(dir));
+      }
     }
-  }
-  for (const auto& dir : request.allowed_write_dirs) {
-    if (!dir.empty()) {
-      run_options.allowed_write_dirs.push_back(platform::path_from_utf8(dir));
+    for (const auto& dir : request.allowed_write_dirs) {
+      if (!dir.empty()) {
+        run_options.allowed_write_dirs.push_back(platform::path_from_utf8(dir));
+      }
     }
-  }
-  for (const auto& dir : request.denied_dirs) {
-    if (!dir.empty()) {
-      run_options.denied_dirs.push_back(platform::path_from_utf8(dir));
+    for (const auto& dir : request.denied_dirs) {
+      if (!dir.empty()) {
+        run_options.denied_dirs.push_back(platform::path_from_utf8(dir));
+      }
     }
   }
   run_options.approve_outside_path = request.approve_outside_path;
+  if (resolved.has_value() &&
+      (!resolved->permissions.allow_outside_path ||
+       resolved->permissions.write_scope_empty)) {
+    // SECURITY: an empty allowed_write_dirs list is workspace-wide in the tool
+    // layer, so outside-path approval must be denied explicitly.
+    run_options.approve_outside_path =
+        [](const std::string&, const std::filesystem::path&,
+           const std::string&) { return false; };
+  }
+  // One-shot ephemeral context (topic-shift child handover): injected as the
+  // first block of the first LLM call only.
+  run_options.leading_brief = request.ephemeral_context;
+
+  // Ephemeral switch notice: injected once for the first run after a
+  // harness_change entry. It is never persisted (same mechanism as the
+  // supervisor brief) and disappears once the run appends messages.
+  {
+    const std::vector<std::string> path_ids =
+        loaded->path_to(loaded->active_leaf());
+    if (!path_ids.empty()) {
+      const session::SessionEntry* last = loaded->find(path_ids.back());
+      if (last != nullptr && last->type == session::EntryType::HarnessChange) {
+        std::string available;
+        for (const auto& tool : run_tools.tools()) {
+          if (!available.empty()) {
+            available += ", ";
+          }
+          available += tool.name;
+        }
+        const std::string notice =
+            "[harness: " + entry_string(*last, "previous") + " -> " +
+            entry_string(*last, "harness") + "] Tools now available: " +
+            available;
+        const auto existing_brief = run_options.brief_provider;
+        run_options.brief_provider = [existing_brief, notice]() {
+          std::string text =
+              existing_brief ? existing_brief() : std::string();
+          if (!text.empty()) {
+            text += "\n\n";
+          }
+          return text + notice;
+        };
+      }
+    }
+  }
 
   auto loop = std::make_shared<agent::AgentLoop>(
-      *loaded, std::move(effective_provider), options_.tools,
-      options_.compactor, effective_config, run_options);
+      *loaded, std::move(effective_provider), run_tools, options_.compactor,
+      effective_config, run_options);
 
   std::string run_id;
   {
@@ -244,6 +409,117 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
           {"followupsConsumed", result.followups_consumed},
           {"usage", usage_to_json(result.usage)},
           {"error", result_error}};
+}
+
+bool SessionAgentService::check_topic_shift(
+    const AgentPromptRequest& request, topic::TopicProposal* proposal,
+    std::string* error) {
+  if (proposal == nullptr) {
+    return false;
+  }
+  *proposal = {};
+  if (request.prompt.empty()) {
+    return false;
+  }
+
+  std::shared_ptr<llm::ILlmProvider> provider;
+  agent::AgentConfig config;
+  bool run_active = false;
+  int cooldown_until = 0;
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    provider = options_.provider;
+    config = options_.config;
+    run_active = active_ != nullptr;
+    const auto cooldown = topic_cooldown_until_.find(request.session_id);
+    if (cooldown != topic_cooldown_until_.end()) {
+      cooldown_until = cooldown->second;
+    }
+  }
+  if (provider == nullptr || !config.topic_shift.enabled) {
+    return false;
+  }
+
+  const std::filesystem::path path =
+      find_session_file(options_.data_dir, request.session_id);
+  if (path.empty()) {
+    return false;
+  }
+  std::string load_error;
+  auto loaded = session::Session::load(path, &load_error);
+  if (!loaded.has_value()) {
+    if (error != nullptr) {
+      *error = load_error;
+    }
+    return false;
+  }
+
+  const std::string harness_id =
+      request.harness.empty()
+          ? session::effective_harness(*loaded, loaded->active_leaf())
+          : request.harness;
+  const harness::HarnessDefinition* definition =
+      options_.harness_registry.find(harness_id);
+  if (definition != nullptr && definition->context.topic_shift == "off") {
+    return false;
+  }
+
+  const int turns = topic::user_turn_count(*loaded);
+  topic::PreFilterInput filter;
+  filter.input = request.prompt;
+  filter.user_turns = turns;
+  filter.run_active = run_active;
+  filter.cooldown_active = turns < cooldown_until;
+  filter.harness_allows =
+      definition == nullptr || definition->context.topic_shift != "off";
+  filter.settings = config.topic_shift;
+  if (topic::pre_filter(filter) != topic::PreFilterDecision::Classify) {
+    return false;
+  }
+
+  std::string model = config.roles.model_for(agent::Role::Router);
+  if (model.empty()) {
+    model = config.provider.model;
+  }
+  topic::LlmTopicClassifier classifier(std::move(provider), std::move(model));
+  topic::TopicClassifyRequest classify_request;
+  classify_request.input = request.prompt;
+  classify_request.session_title = loaded->header().title;
+  classify_request.recent_summary = topic::recent_summary(*loaded);
+  const topic::TopicClassification classification =
+      classifier.classify(classify_request);
+  if (!topic::should_propose(classification, config.topic_shift)) {
+    return false;
+  }
+
+  proposal->title =
+      classification.title.empty() ? "New topic" : classification.title;
+  proposal->harness = classification.harness.empty() ? "coding"
+                                                      : classification.harness;
+  proposal->prompt = request.prompt;
+  proposal->confidence = classification.confidence;
+  return true;
+}
+
+void SessionAgentService::note_topic_shift_rejected(
+    const std::string& session_id) {
+  agent::AgentConfig config;
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    config = options_.config;
+  }
+  int turns = 0;
+  const std::filesystem::path path =
+      find_session_file(options_.data_dir, session_id);
+  if (!path.empty()) {
+    auto loaded = session::Session::load(path);
+    if (loaded.has_value()) {
+      turns = topic::user_turn_count(*loaded);
+    }
+  }
+  std::lock_guard<std::mutex> guard(mutex_);
+  topic_cooldown_until_[session_id] =
+      turns + std::max(0, config.topic_shift.cooldown_turns);
 }
 
 std::shared_ptr<agent::AgentLoop> SessionAgentService::active_loop(

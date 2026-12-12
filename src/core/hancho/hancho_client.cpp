@@ -22,19 +22,21 @@ HanchoCliResult failure_result(std::string error, std::string error_class) {
 
 }  // namespace
 
-HanchoCommandRunner make_cli_runner(exec::IProcessRunner& runner,
-                                    std::filesystem::path cli_path,
-                                    std::filesystem::path data_dir) {
-  return [&runner, cli_path = std::move(cli_path),
+namespace {
+
+HanchoCommandRunner make_cli_runner_impl(exec::IProcessRunner& runner,
+                                         std::vector<std::string> cli_argv,
+                                         std::filesystem::path data_dir) {
+  return [&runner, cli_argv = std::move(cli_argv),
           data_dir = std::move(data_dir)](const std::vector<std::string>& args,
                                          int timeout_ms) {
     HanchoCliResult result;
-    if (cli_path.empty()) {
+    if (cli_argv.empty()) {
       return failure_result("hancho-cli was not found (set HANCHO_CLI)",
                             "hancho_unavailable");
     }
     exec::ProcessRequest request;
-    request.argv.push_back(platform::path_to_utf8(cli_path));
+    request.argv = cli_argv;
     request.argv.push_back("--json");
     request.argv.push_back("--data-dir");
     request.argv.push_back(platform::path_to_utf8(data_dir));
@@ -91,6 +93,28 @@ HanchoCommandRunner make_cli_runner(exec::IProcessRunner& runner,
     }
     return result;
   };
+}
+
+}  // namespace
+
+HanchoCommandRunner make_cli_runner(exec::IProcessRunner& runner,
+                                    std::filesystem::path cli_path,
+                                    std::filesystem::path data_dir) {
+  if (cli_path.empty()) {
+    return [](const std::vector<std::string>&, int) {
+      return failure_result("hancho-cli was not found (set HANCHO_CLI)",
+                            "hancho_unavailable");
+    };
+  }
+  return make_cli_runner_impl(runner, {platform::path_to_utf8(cli_path)},
+                             std::move(data_dir));
+}
+
+HanchoCommandRunner make_cli_runner(exec::IProcessRunner& runner,
+                                    std::vector<std::string> cli_argv,
+                                    std::filesystem::path data_dir) {
+  return make_cli_runner_impl(runner, std::move(cli_argv),
+                             std::move(data_dir));
 }
 
 std::filesystem::path find_hancho_cli() {

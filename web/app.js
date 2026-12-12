@@ -29,6 +29,13 @@ import { ShortcutRegistry } from "./js/shortcuts.js";
 import { reorderIds } from "./js/order.js";
 import { installDemoBridge } from "./js/demo.js";
 import { t, getLocale, setLocale, applyTranslations } from "./js/i18n.js";
+import {
+  cycleHarnessId,
+  harnessColor,
+  harnessLabel,
+  harnessOptions,
+  migrateSessionPrefs,
+} from "./js/harness.js";
 
 const CONTEXT_WINDOW_TOKENS = 200000;
 const WORKSPACE_STORAGE_KEY = "kantoku.workspaces.v1";
@@ -62,6 +69,9 @@ const state = {
   agentStatus: null,
   activeSessionId: "",
   activeSession: null,
+  harnesses: [],
+  harnessErrors: [],
+  activeHarness: null,
   collapsedProjects: new Set(),
   collapsedSessions: new Set(),
   leftTree: null,
@@ -711,7 +721,7 @@ function applyWorkspaceStatus(value) {
 }
 
 async function refreshWorkspaceData({ reloadActive = false } = {}) {
-  const [status, projects, sessions, graph, tasks, escalations, triage, mcp, usage, approvals, agent, memory, skills] =
+  const [status, projects, sessions, graph, tasks, escalations, triage, mcp, usage, approvals, agent, memory, skills, harnesses] =
     await Promise.all([
       attempt("workspace.status"),
       attempt("project.list"),
@@ -726,6 +736,7 @@ async function refreshWorkspaceData({ reloadActive = false } = {}) {
       attempt("agent.status"),
       attempt("memory.query", { limit: 12 }),
       attempt("skill.list"),
+      attempt("harness.list"),
     ]);
 
   if (status.ok) applyWorkspaceStatus(status.value);
@@ -748,6 +759,10 @@ async function refreshWorkspaceData({ reloadActive = false } = {}) {
   if (agent.ok) state.agentStatus = agent.value;
   if (memory.ok) state.memoryHits = memory.value.fragments || [];
   if (skills.ok) state.skills = skills.value.skills || [];
+  if (harnesses.ok) {
+    state.harnesses = harnesses.value.harnesses || [];
+    state.harnessErrors = harnesses.value.errors || [];
+  }
 
   if (!state.activeSessionId || !state.sessions.some((item) => item.sessionId === state.activeSessionId)) {
     const preferred = pickInitialSession();
@@ -801,12 +816,15 @@ async function loadActiveSession({ seen = false } = {}) {
   if (token !== selectionToken) return;
   if (!detail.ok) {
     state.activeSession = null;
+    state.activeHarness = null;
     chat.setTitle("Session unavailable");
     chat.clear();
     chat.showError(describeError(detail.error), detail.error?.data || null);
+    renderHarnessPill();
     return;
   }
   state.activeSession = detail.value;
+  await refreshActiveHarness(id);
   if (read.ok) {
     const entries = read.value.entries || [];
     chat.loadSession({
@@ -844,6 +862,7 @@ async function selectSession(id, { seen = true } = {}) {
   saveLastActiveSession(id);
   if (changed) {
     state.activeSession = null;
+    state.activeHarness = null;
     chat.setTitle("Loading…");
     chat.clear();
     restoreSessionUiState(id);
@@ -968,7 +987,20 @@ function renderAll() {
 function loadSessionPrefs() {
   try {
     const raw = window.localStorage.getItem("kantoku.sessionPrefs.v1");
-    return raw ? JSON.parse(raw) : {};
+    const parsed = raw ? JSON.parse(raw) : {};
+    // One-time (idempotent) migration of the old build/plan mode field.
+    const migrated = migrateSessionPrefs(parsed);
+    if (migrated.changed) {
+      try {
+        window.localStorage.setItem(
+          "kantoku.sessionPrefs.v1",
+          JSON.stringify(migrated.prefs),
+        );
+      } catch {
+        // Storage unavailable; the migrated prefs stay in memory.
+      }
+    }
+    return migrated.prefs;
   } catch {
     return {};
   }
@@ -1015,20 +1047,53 @@ function sessionFoldersList() {
   return [...new Set(raw.map((item) => String(item || "").trim()).filter(Boolean))];
 }
 
-function sessionModeLabel() {
-  const raw =
-    currentSessionPref()?.mode ||
-    state.activeSession?.execution?.mode ||
-    state.activeSession?.info?.mode ||
-    state.activeSession?.session?.mode ||
-    "";
-  if (String(raw).toLowerCase() === "plan") {
-    return "Plan";
+function sessionHarnessId() {
+  const active = state.activeHarness;
+  if (
+    active &&
+    active.sessionId === state.activeSessionId &&
+    active.harness
+  ) {
+    return String(active.harness);
   }
-  if (String(raw).toLowerCase() === "build") {
-    return "Build";
-  }
-  return raw ? String(raw) : "Build";
+  const pref = currentSessionPref();
+  if (pref?.harness) return String(pref.harness);
+  const header =
+    state.activeSession?.session?.harness ||
+    state.activeSession?.info?.harness ||
+    state.activeSession?.execution?.harness;
+  return header ? String(header) : "coding";
+}
+
+function sessionHarnessLabel() {
+  return harnessDisplayLabel(sessionHarnessId());
+}
+
+function harnessDisplayLabel(harnessId) {
+  const label = harnessLabel(state.harnesses, harnessId);
+  return label.startsWith("@") ? t(label.slice(1), label) : label;
+}
+
+function localizedHarnessOptions() {
+  return harnessOptions(state.harnesses).map((option) => ({
+    ...option,
+    label: option.label.startsWith("@")
+      ? t(option.label.slice(1), option.label)
+      : option.label,
+  }));
+}
+
+function harnessWritePolicy(harnessId) {
+  const definition = (state.harnesses || []).find(
+    (item) => String(item.id) === String(harnessId),
+  );
+  return {
+    write: String(definition?.permissions?.write || "session"),
+    writeScope: Array.isArray(definition?.permissions?.writeScope)
+      ? definition.permissions.writeScope
+      : [],
+    label: harnessDisplayLabel(harnessId),
+  };
 }
 
 function sessionProviderLabel() {
@@ -1054,10 +1119,10 @@ function sessionMetaSummary() {
   const folders = sessionFoldersList();
   const primary = basename(folders[0] || "") || "–";
   const folder = folders.length > 1 ? `${primary} (+${folders.length - 1})` : primary;
-  const mode = sessionModeLabel();
+  const harness = sessionHarnessLabel();
   const provider = sessionProviderLabel();
   const model = sessionModelLabel();
-  const parts = [folder, mode, `${provider}/${model}`];
+  const parts = [folder, harness, `${provider}/${model}`];
   const project = activeProjectTitle();
   if (project && project !== "All projects") {
     parts.push(project);
@@ -1079,7 +1144,7 @@ function renderHeader() {
     metaEl.classList.toggle("clickable", Boolean(state.activeSessionId));
     metaEl.title = `Folders (click to manage):\n${
       folders.length ? folders.map((f) => `- ${f}`).join("\n") : "- –"
-    }\nMode: ${sessionModeLabel()}\nProvider: ${sessionProviderLabel()}\nModel: ${sessionModelLabel()}`;
+    }\nHarness: ${sessionHarnessLabel()}\nProvider: ${sessionProviderLabel()}\nModel: ${sessionModelLabel()}`;
   }
 
   const totals = state.usage?.totals || null;
@@ -1125,6 +1190,134 @@ function renderHeader() {
         : state.connection === "bad"
           ? "Native bridge error"
           : "Connecting…";
+  renderHarnessPill();
+}
+
+function renderHarnessPill() {
+  const pill = $("harness-pill");
+  if (!pill) return;
+  const id = sessionHarnessId();
+  const label = harnessDisplayLabel(id);
+  const color = harnessColor(state.harnesses, id);
+  pill.textContent = label;
+  pill.dataset.harness = id;
+  pill.dataset.color = color || "teal";
+  pill.disabled = !state.activeSessionId;
+  pill.title = `${t("harness.pill.title", "Switch harness")} (Ctrl+Shift+H)`;
+  const pending = $("harness-pending-hint");
+  if (pending) {
+    const isPending = Boolean(state.activeHarness?.pending);
+    pending.hidden = !isPending;
+    pending.textContent = t("harness.pending", "Next turn");
+    pending.title = t(
+      "harness.pending.title",
+      "The harness switch applies from the next turn",
+    );
+  }
+}
+
+async function refreshActiveHarness(sessionId = state.activeSessionId) {
+  if (!sessionId) {
+    state.activeHarness = null;
+    renderHarnessPill();
+    return;
+  }
+  const res = await attempt("session.harness.get", { sessionId });
+  if (state.activeSessionId !== sessionId) return;
+  if (res.ok && res.value) {
+    state.activeHarness = { sessionId, ...res.value };
+    const prefs = state.sessionPrefs || loadSessionPrefs();
+    state.sessionPrefs = prefs;
+    const pref = prefs[sessionId];
+    if (pref && res.value.harness && pref.harness !== res.value.harness) {
+      saveSessionPref(sessionId, { ...pref, harness: res.value.harness });
+    }
+  } else {
+    state.activeHarness = null;
+  }
+  renderHarnessPill();
+}
+
+async function setHarness(harnessId, { reason = "user" } = {}) {
+  if (!state.activeSessionId) {
+    showToast(t("harness.selectSession", "Select a session first"), {
+      kind: "info",
+    });
+    return;
+  }
+  const target = String(harnessId || "").trim().toLowerCase();
+  if (!target || target === sessionHarnessId()) return;
+  const res = await attempt("session.harness.set", {
+    sessionId: state.activeSessionId,
+    harness: target,
+    reason,
+  });
+  if (!res.ok) {
+    showToast(describeError(res.error), { kind: "error" });
+    return;
+  }
+  const value = res.value || {};
+  const previous = value.previous || sessionHarnessId();
+  const nextHarness = value.harness || target;
+  state.activeHarness = {
+    sessionId: state.activeSessionId,
+    harness: nextHarness,
+    previous,
+    pending: Boolean(value.pending),
+    source: "change",
+  };
+  saveSessionPref(state.activeSessionId, {
+    ...(currentSessionPref() || {}),
+    harness: nextHarness,
+  });
+  renderHeader();
+  chat.appendHarnessChange({
+    previous,
+    harness: nextHarness,
+    pending: Boolean(value.pending),
+  });
+  const label = harnessDisplayLabel(nextHarness);
+  showToast(
+    value.pending
+      ? `${label}: ${t("harness.pending", "Next turn")}`
+      : `${t("harness.selected", "Harness")}: ${label}`,
+  );
+}
+
+function cycleHarness() {
+  if (!state.activeSessionId) {
+    showToast(t("harness.selectSession", "Select a session first"), {
+      kind: "info",
+    });
+    return;
+  }
+  setHarness(cycleHarnessId(state.harnesses, sessionHarnessId()));
+}
+
+function openHarnessMenu() {
+  const anchor = $("harness-pill");
+  if (!anchor) return;
+  if (!state.activeSessionId) {
+    showToast(t("harness.selectSession", "Select a session first"), {
+      kind: "info",
+    });
+    return;
+  }
+  const current = sessionHarnessId();
+  const items = localizedHarnessOptions().map((option) => ({
+    label: option.label,
+    icon: option.value === current ? "●" : "○",
+    active: option.value === current,
+    hint: option.value === current ? t("harness.current", "current") : "",
+    onSelect: () => setHarness(option.value),
+  }));
+  if (items.length === 0) {
+    items.push({
+      label: t("harness.menu.empty", "No harnesses available"),
+      disabled: true,
+    });
+  }
+  openMenu(anchor, items);
 }
 
 function activeProjectId() {
@@ -1490,7 +1683,7 @@ async function createSession({
   purpose = "New session",
   cwd = "",
   folders = [],
-  mode = "build",
+  harness = "coding",
   writableDir = "",
   provider = "",
   model = "",
@@ -1504,13 +1697,12 @@ async function createSession({
     ),
   ];
   const primaryCwd = cleanFolders[0] || cwd || state.workspace?.workspace || "";
-  const params = { purpose };
+  const harnessId = String(harness || "coding").toLowerCase();
+  const params = { purpose, harness: harnessId };
   if (parentSessionId) params.parentSessionId = parentSessionId;
   else if (projectId !== undefined) params.projectId = projectId;
   if (primaryCwd) params.cwd = primaryCwd;
   if (cleanFolders.length > 0) params.folders = cleanFolders;
-  if (mode) params.mode = mode;
-  if (mode === "plan" && writableDir) params.writableDir = writableDir;
   if (provider) params.provider = provider;
   if (model) params.model = model;
   if (apiKeySpec) params.apiKeySpec = apiKeySpec;
@@ -1520,8 +1712,8 @@ async function createSession({
       saveSessionPref(result.sessionId, {
         cwd: primaryCwd,
         folders: cleanFolders.length > 0 ? cleanFolders : primaryCwd ? [primaryCwd] : [],
-        mode: mode || "build",
-        writableDir: mode === "plan" ? writableDir : "",
+        harness: harnessId,
+        writableDir: harnessId === "design" ? writableDir : "",
         provider: provider || "opencode",
         model: model || sessionModelLabel(),
         apiKeySpec: apiKeySpec || "",
@@ -1606,7 +1798,10 @@ function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
   ];
   formModal({
     title: "New Session",
-    subtitle: "Choose title, folder, mode, provider, and model.",
+    subtitle: t(
+      "harness.newSession.subtitle",
+      "Choose title, folders, harness, provider, and model.",
+    ),
     submitLabel: "Start Session",
     fields: [
       {
@@ -1638,27 +1833,30 @@ function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
         },
       },
       {
-        name: "mode",
-        label: "Mode",
+        name: "harness",
+        label: t("harness.field", "Harness"),
         type: "select",
-        value: "build",
-        options: [
-          { value: "build", label: "Build" },
-          { value: "plan", label: "Plan" },
-        ],
+        value: "coding",
+        options: localizedHarnessOptions(),
       },
       {
         name: "writableDir",
-        label: "Writable folder (Plan mode)",
+        label: t("harness.writableDir", "Writable folder (Design)"),
         type: "folder",
         browseLabel: "Browse…",
         value: state.workspace?.workspace || "",
         placeholder: "D:\\wsgit\\Kantoku\\doc",
-        hint: "Folder where Plan mode is allowed to write plans/docs.",
-        visibleWhen: (values) => values.mode === "plan",
+        hint: t(
+          "harness.writableDir.hint",
+          "Folder where the Design harness is allowed to write plans/docs.",
+        ),
+        visibleWhen: (values) => values.harness === "design",
         onBrowse: async (input) => {
           const picked = await attempt("gui.folder.pick", {
-            title: "Select writable folder for Plan mode",
+            title: t(
+              "harness.writableDir.browse",
+              "Select writable folder for Design",
+            ),
             initialDir: input.value.trim(),
           });
           if (picked.ok && picked.value?.path) {
@@ -1691,14 +1889,15 @@ function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
     ],
     onSubmit: async (values) => {
       const folders = (values.folders || []).map((f) => f.trim()).filter(Boolean);
+      const harnessId = values.harness || "coding";
       await createSession({
         parentSessionId,
         projectId,
         purpose: values.purpose.trim() || "New session",
         cwd: folders[0] || "",
         folders,
-        mode: values.mode || "build",
-        writableDir: values.mode === "plan" ? values.writableDir.trim() : "",
+        harness: harnessId,
+        writableDir: harnessId === "design" ? values.writableDir.trim() : "",
         provider: values.provider || defaultProvider,
         model: values.model.trim(),
       });
@@ -1872,17 +2071,39 @@ async function openPermissionsDialog() {
     writeDirs:
       Array.isArray(pref.writeDirs) && pref.writeDirs.length > 0
         ? pref.writeDirs
-        : pref.mode === "plan" && pref.writableDir
+        : pref.harness === "design" && pref.writableDir
           ? [pref.writableDir]
           : defaultRoots,
     denyDirs: Array.isArray(pref.denyDirs) ? pref.denyDirs : [],
   });
 
+  const harnessId = sessionHarnessId();
+  const policy = harnessWritePolicy(harnessId);
+  const policyText =
+    policy.write === "none"
+      ? t("harness.write.none", "writes are not allowed")
+      : policy.write === "scoped"
+        ? `${t("harness.write.scoped", "writes are limited to the harness scope")}${
+            policy.writeScope.length > 0 ? ` (${policy.writeScope.join(", ")})` : ""
+          }`
+        : t(
+            "harness.write.session",
+            "writes follow this session's permission tree",
+          );
+  const harnessNote = h(
+    "div",
+    { class: "field-hint harness-note" },
+    h("span", {
+      text: `${t("harness.restricted", "Restricted by harness")}: ${policy.label}`,
+    }),
+    h("span", { class: "harness-note-policy", text: policyText }),
+  );
+
   const modal = openModal({
     title: "Session Folder Permissions (Read / Write)",
     subtitle: "Overrides for this session. Expand ▸ on demand.",
     width: "min(680px, 92vw)",
-    body: editor.node,
+    body: h("div", { class: "modal-form" }, harnessNote, editor.node),
     actions: [
       { label: "Cancel", className: "ghost small", onSelect: () => modal.close("cancel") },
       {
@@ -2121,7 +2342,7 @@ async function openSettingsDialog() {
     };
   };
   const chkFolders = mkCheck("Session folders ([Session folders])", autoCfg.includeWorkspaceFolders);
-  const chkMode = mkCheck("Session mode & Plan writable folder ([Session mode])", autoCfg.includeMode);
+  const chkMode = mkCheck("Session harness & Design writable folder ([Session harness])", autoCfg.includeMode);
   const chkAttach = mkCheck("Attached file paths ([Attached files])", autoCfg.includeAttachments);
   const chkSessionInfo = mkCheck("Session title & provider/model ([Session info])", autoCfg.includeSessionInfo);
   const chkTimestamp = mkCheck("Current local date & time ([Timestamp])", autoCfg.includeTimestamp);
@@ -3146,7 +3367,8 @@ const SLASH_COMMANDS = [
   { cmd: "/attach", desc: "Attach one or more files to the prompt", takesArgs: false },
   { cmd: "/folder", desc: "Manage session folders (/folder or /folder add <path>)", takesArgs: true },
   { cmd: "/permissions", desc: "Open Read/Write folder permissions tree", takesArgs: false },
-  { cmd: "/mode", desc: "Switch mode: /mode build | /mode plan", takesArgs: true },
+  { cmd: "/mode", desc: "Alias for /harness: /mode plan|build|design|coding", takesArgs: true },
+  { cmd: "/harness", desc: "Switch harness: /harness <id> (no id = current)", takesArgs: true },
   { cmd: "/model", desc: "Set active session model: /model <name>", takesArgs: true },
   { cmd: "/models", desc: "List available models from the active provider", takesArgs: false },
   { cmd: "/provider", desc: "Set provider: /provider <opencode|opencode-go|openai|anthropic>", takesArgs: true },
@@ -3287,21 +3509,35 @@ async function runSlashCommand(rawText) {
     await openPermissionsDialog();
     return true;
   }
-  if (cmd === "/mode") {
+  if (cmd === "/mode" || cmd === "/harness") {
     if (!state.activeSessionId) {
       showToast("Select a session first", { kind: "info" });
       return true;
     }
-    const nextMode =
-      arg.toLowerCase() === "plan" || arg.toLowerCase() === "build"
-        ? arg.toLowerCase()
-        : sessionModeLabel().toLowerCase() === "plan"
-          ? "build"
-          : "plan";
-    const pref = currentSessionPref() || {};
-    saveSessionPref(state.activeSessionId, { ...pref, mode: nextMode });
-    renderHeader();
-    showToast(`Mode set to ${nextMode}`);
+    const requested = arg.toLowerCase();
+    if (!requested) {
+      showToast(
+        `Harness: ${sessionHarnessLabel()} (${(state.harnesses || [])
+          .map((item) => item.id)
+          .join(", ") || "coding, design, supervisor"})`,
+      );
+      return true;
+    }
+    const alias = { plan: "design", build: "coding" };
+    const target = alias[requested] || requested;
+    if (
+      state.harnesses.length > 0 &&
+      !state.harnesses.some((item) => String(item.id) === target)
+    ) {
+      showToast(
+        `Unknown harness: ${target}. Available: ${state.harnesses
+          .map((item) => item.id)
+          .join(", ")}`,
+        { kind: "info" },
+      );
+      return true;
+    }
+    await setHarness(target, { reason: "user" });
     return true;
   }
   if (cmd === "/model") {
@@ -3571,10 +3807,10 @@ async function submitComposer(steer = false) {
     );
   }
   if (autoCfg.includeMode) {
-    const mode = sessionModeLabel();
+    const harness = sessionHarnessLabel();
     const writable = currentSessionPref()?.writableDir || "";
     contextBlocks.push(
-      `[Session mode]\nmode: ${mode}${mode.toLowerCase() === "plan" && writable ? `\nwritableDir: ${writable}` : ""}`,
+      `[Session harness]\nharness: ${harness}${writable ? `\nwritableDir: ${writable}` : ""}`,
     );
   }
   if (autoCfg.includeWorkspaceFolders && folders.length > 0) {
@@ -3640,12 +3876,10 @@ async function submitComposer(steer = false) {
   let deliveredNotice = false;
   try {
     const promptParams = { prompt: promptBody, sessionId };
+    const pref = currentSessionPref();
     const allowedDirs = [...folders];
-    if (
-      currentSessionPref()?.mode === "plan" &&
-      currentSessionPref()?.writableDir
-    ) {
-      allowedDirs.push(currentSessionPref().writableDir);
+    if (pref?.harness === "design" && pref?.writableDir) {
+      allowedDirs.push(pref.writableDir);
     }
     if (allowedDirs.length > 0) {
       promptParams.allowedDirs = [...new Set(allowedDirs)];
@@ -3662,7 +3896,7 @@ async function submitComposer(steer = false) {
     const writeDirs =
       Array.isArray(pref?.writeDirs) && pref.writeDirs.length > 0
         ? pref.writeDirs
-        : String(pref?.mode || "").toLowerCase() === "plan" && pref?.writableDir
+        : pref?.harness === "design" && pref?.writableDir
           ? [pref.writableDir]
           : projPerm.writeDirs.length > 0
             ? projPerm.writeDirs
@@ -3683,7 +3917,6 @@ async function submitComposer(steer = false) {
     if (denyDirs.length > 0) {
       promptParams.deniedDirs = denyDirs;
     }
-    const pref = currentSessionPref();
     const selectedModel = sessionModelLabel();
     if (selectedModel && selectedModel !== "default") {
       promptParams.model = selectedModel;
@@ -3804,6 +4037,7 @@ function subscribeEvents() {
     renderHeader();
   });
   rpc.on("session.*", () => refreshSessionsDebounced());
+  rpc.on("session.harness_changed", (params) => handleHarnessChanged(params));
   rpc.on("project.*", () => refreshSessionsDebounced());
   rpc.on("task.*", () => refreshTasksDebounced());
   rpc.on("escalation.*", () => refreshEscalationsDebounced());
@@ -3814,6 +4048,24 @@ function subscribeEvents() {
     refreshEscalationsDebounced();
   });
   rpc.on("agent.*", handleAgentEvent);
+}
+
+function handleHarnessChanged(params = {}) {
+  const sessionId = String(params.sessionId || "");
+  if (!sessionId || sessionId !== state.activeSessionId) return;
+  state.activeHarness = {
+    sessionId,
+    harness: String(params.harness || ""),
+    previous: String(params.previous || ""),
+    pending: Boolean(params.pending),
+    source: "change",
+  };
+  const pref = currentSessionPref();
+  if (pref && params.harness) {
+    saveSessionPref(sessionId, { ...pref, harness: String(params.harness) });
+  }
+  renderHeader();
+  chat.appendHarnessChange(params);
 }
 
 function handleAgentEvent(params) {
@@ -3845,6 +4097,7 @@ function handleAgentEvent(params) {
       chat.endStream(params);
       refreshUsageDebounced();
       refreshTasksDebounced();
+      refreshActiveHarness();
       break;
     default:
       break;
@@ -3882,6 +4135,7 @@ const chat = new ChatView({
     await call("approval.decide", params);
     await refreshEscalationsNow();
   },
+  harnessLabel: (id) => harnessDisplayLabel(id),
 });
 
 const sessionsView = new SessionsView({
@@ -4115,6 +4369,7 @@ function setupShortcuts() {
     })
     .add("Ctrl+N", "Create a session", () => createSession({ projectId: activeProjectId() }))
     .add("Ctrl+G", "Show the session graph", () => rightTabs.activate("graph"))
+    .add("Ctrl+Shift+H", "Cycle the session harness", () => cycleHarness())
     .add("Ctrl+B", "Toggle the navigation pane", () => panes.left.toggle())
     .add("Ctrl+Shift+B", "Toggle the resources pane", () => panes.right.toggle())
     .add("?", "Show the shortcut list", () => openShortcutHelp(), { allowInInput: false })
@@ -4276,6 +4531,7 @@ async function boot() {
   });
   $("permissions-button")?.addEventListener("click", () => openPermissionsDialog());
   $("attach-button")?.addEventListener("click", () => pickAttachments());
+  $("harness-pill")?.addEventListener("click", () => openHarnessMenu());
   $("chat-meta")?.addEventListener("click", () => {
     if (state.activeSessionId) openSessionFoldersDialog();
   });

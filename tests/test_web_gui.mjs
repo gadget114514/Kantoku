@@ -15,6 +15,15 @@ import {
 } from "../web/js/task-actions.js";
 import { eventMatches, parseCombo } from "../web/js/shortcuts.js";
 import { reorderIds } from "../web/js/order.js";
+import { entryToModel } from "../web/js/chat-model.js";
+import {
+  cycleHarnessId,
+  formatHarnessChange,
+  harnessLabel,
+  harnessOptions,
+  migrateSessionPref,
+  migrateSessionPrefs,
+} from "../web/js/harness.js";
 
 const NODES = [
   {
@@ -129,4 +138,64 @@ test("reorderIds moves an entry onto another position", () => {
   assert.deepEqual(reorderIds(["a", "b", "c"], "c", "a"), ["c", "a", "b"]);
   assert.deepEqual(reorderIds(["a", "b", "c"], "b", "c"), ["a", "c", "b"]);
   assert.deepEqual(reorderIds(["a", "b"], "x", "a"), ["a", "b"]);
+});
+
+const HARNESSES = [
+  { id: "supervisor", label: "Supervisor", ui: { order: 10, color: "amber" } },
+  { id: "design", label: "Design", ui: { order: 20, color: "violet" } },
+  { id: "coding", label: "Coding", ui: { order: 30, color: "teal" } },
+];
+
+test("harness helpers order, label and cycle definitions", () => {
+  assert.equal(harnessLabel(HARNESSES, "design"), "Design");
+  assert.equal(harnessLabel(HARNESSES, "custom"), "Custom");
+  assert.deepEqual(
+    harnessOptions(HARNESSES).map((item) => item.value),
+    ["supervisor", "design", "coding"],
+  );
+  assert.equal(cycleHarnessId(HARNESSES, "coding"), "supervisor");
+  assert.equal(cycleHarnessId(HARNESSES, "design"), "coding");
+  assert.equal(cycleHarnessId([], "design"), "coding");
+});
+
+test("session prefs migrate from mode to harness", () => {
+  const plan = migrateSessionPref({ mode: "plan", writableDir: "D:/doc" });
+  assert.equal(plan.changed, true);
+  assert.equal(plan.pref.harness, "design");
+  assert.equal(plan.pref.writableDir, "D:/doc");
+  assert.equal("mode" in plan.pref, false);
+  const build = migrateSessionPref({ mode: "build" });
+  assert.equal(build.pref.harness, "coding");
+  const untouched = migrateSessionPref({ harness: "design" });
+  assert.equal(untouched.changed, false);
+  const all = migrateSessionPrefs({
+    a: { mode: "plan" },
+    b: { harness: "coding" },
+  });
+  assert.equal(all.changed, true);
+  assert.equal(all.prefs.a.harness, "design");
+  assert.equal(all.prefs.b.harness, "coding");
+});
+
+test("formatHarnessChange renders the separator line", () => {
+  assert.equal(
+    formatHarnessChange("design", "coding", (id) => harnessLabel(HARNESSES, id)),
+    "— Design → Coding —",
+  );
+  assert.equal(formatHarnessChange("supervisor", "design"), "— Supervisor → Design —");
+});
+
+test("harness_change entries become separators in the chat timeline", () => {
+  const model = entryToModel({
+    id: "e1",
+    type: "harness_change",
+    previous: "design",
+    harness: "coding",
+    reason: "user",
+    ts: "2026-12-12T10:00:00Z",
+  });
+  assert.equal(model.kind, "harness");
+  assert.equal(model.previous, "design");
+  assert.equal(model.harness, "coding");
+  assert.equal(model.reason, "user");
 });

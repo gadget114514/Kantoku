@@ -245,8 +245,9 @@ CompactionOutcome HybridCompactor::compact(const CompactionRequest& request) {
     return outcome;
   }
 
-  const std::size_t keep_recent =
-      std::max<std::size_t>(1, config_.keep_recent_messages);
+  const std::size_t keep_recent = std::max<std::size_t>(
+      1, request.keep_recent_messages > 0 ? request.keep_recent_messages
+                                          : config_.keep_recent_messages);
   if (request.history.size() <= keep_recent) {
     outcome.tokens_after = tokens_before;
     return outcome;

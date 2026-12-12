@@ -194,6 +194,9 @@ bool AgentLoop::maybe_compact(const std::string& brief,
   request.estimated_tokens = probe.estimated_tokens;
   request.context_window = window;
   request.trigger_ratio = ratio;
+  if (config_.compaction.harness_scoped) {
+    request.keep_recent_messages = config_.compaction.keep_recent_messages;
+  }
 
   for (const auto& item : session_.build_context(options_.leaf)) {
     if (!item.message.is_object()) {
@@ -278,8 +281,13 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
         options_.brief_provider ? options_.brief_provider() : std::string();
     maybe_compact(brief, on_event);
 
+    std::string leading_brief;
+    if (!leading_brief_used_) {
+      leading_brief = options_.leading_brief;
+      leading_brief_used_ = true;
+    }
     const AssembledContext context = assembler.assemble(
-        session_, tools_.definitions(), brief, options_.leaf);
+        session_, tools_.definitions(), brief, options_.leaf, leading_brief);
 
     llm::LlmRequest request;
     request.model = model_for(Role::Supervisor);

@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "description": "Argument grammar of the hancho-cli surface used by Kantoku. Global flags may appear before or after the command. Verbs and flags exercised by the C++ integration come from src/core/hancho and src/core/supervisor/hancho_work_backend.cpp.",
+  "global_flags": {
+    "--json": { "takes_value": false },
+    "--data-dir": { "takes_value": true }
+  },
+  "commands": {
+    "status": {
+      "flags": {
+        "--brief": { "takes_value": false },
+        "--limit": { "takes_value": true }
+      },
+      "positionals": { "min": 0, "max": 0 }
+    },
+    "task create": {
+      "flags": {
+        "--title": { "takes_value": true, "required": true },
+        "--intent": { "takes_value": true, "required": true }
+      },
+      "positionals": { "min": 0, "max": 0 }
+    },
+    "task note": {
+      "flags": {},
+      "positionals": { "min": 2, "max": 2 }
+    },
+    "task close": {
+      "flags": {
+        "--result": { "takes_value": true },
+        "--reason": { "takes_value": true }
+      },
+      "positionals": { "min": 1, "max": 1 }
+    },
+    "task show": {
+      "flags": {},
+      "positionals": { "min": 1, "max": 1 }
+    },
+    "task list": {
+      "flags": {},
+      "positionals": { "min": 0, "max": 0 }
+    },
+    "bt start": {
+      "flags": {
+        "--file": { "takes_value": true, "required": true },
+        "--task": { "takes_value": true }
+      },
+      "positionals": { "min": 0, "max": 0 }
+    },
+    "bt wait": {
+      "flags": {
+        "--id": { "takes_value": true },
+        "--timeout-ms": { "takes_value": true },
+        "--since-version": { "takes_value": true },
+        "--since-event-seq": { "takes_value": true },
+        "--all": { "takes_value": false }
+      },
+      "positionals": { "min": 0, "max": 0 }
+    },
+    "bt status": {
+      "flags": {
+        "--id": { "takes_value": true, "required": true }
+      },
+      "positionals": { "min": 0, "max": 0 }
+    },
+    "bt get": {
+      "flags": {
+        "--id": { "takes_value": true, "required": true }
+      },
+      "positionals": { "min": 0, "max": 0 }
+    },
+    "bt list": {
+      "flags": {},
+      "positionals": { "min": 0, "max": 0 }
+    },
+    "taskqueue add": {
+      "flags": {
+        "--file": { "takes_value": true, "required": true },
+        "--task": { "takes_value": true },
+        "--dry-run": { "takes_value": false }
+      },
+      "positionals": { "min": 0, "max": 0 }
+    },
+    "taskqueue wait": {
+      "flags": {
+        "--timeout-ms": { "takes_value": true },
+        "--since": { "takes_value": true }
+      },
+      "positionals": { "min": 1, "max": 1 }
+    },
+    "taskqueue get": {
+      "flags": {
+        "--digest": { "takes_value": false },
+        "--lines": { "takes_value": true }
+      },
+      "positionals": { "min": 1, "max": 1 }
+    },
+    "taskqueue list": {
+      "flags": {},
+      "positionals": { "min": 0, "max": 1 }
+    },
+    "triage list": {
+      "flags": {},
+      "positionals": { "min": 0, "max": 0 }
+    },
+    "usage stats": {
+      "flags": {},
+      "positionals": { "min": 0, "max": 0 }
+    },
+    "memory stats": {
+      "flags": {},
+      "positionals": { "min": 0, "max": 0 }
+    },
+    "memory search": {
+      "flags": {
+        "--limit": { "takes_value": true }
+      },
+      "positionals": { "min": 1, "max": 1 }
+    }
+  }
+}

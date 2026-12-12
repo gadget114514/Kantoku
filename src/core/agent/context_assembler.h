@@ -29,7 +29,8 @@ class ContextAssembler {
   AssembledContext assemble(const session::Session& session,
                             const std::vector<llm::LlmTool>& tools,
                             const std::string& ephemeral_brief = {},
-                            const std::string& leaf = {}) const;
+                            const std::string& leaf = {},
+                            const std::string& leading_brief = {}) const;
 
   static bool is_ephemeral_content(std::string_view content);
   static std::string content_to_text(const nlohmann::json& content);

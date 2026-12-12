@@ -15,6 +15,7 @@ namespace {
 constexpr std::string_view kTypeSession = "session";
 constexpr std::string_view kTypeMessage = "message";
 constexpr std::string_view kTypeModelChange = "model_change";
+constexpr std::string_view kTypeHarnessChange = "harness_change";
 constexpr std::string_view kTypeCompaction = "compaction";
 constexpr std::string_view kTypeBranchSummary = "branch_summary";
 constexpr std::string_view kTypeProjectMove = "project_move";
@@ -86,6 +87,8 @@ std::string_view entry_type_name(EntryType type) {
       return kTypeMessage;
     case EntryType::ModelChange:
       return kTypeModelChange;
+    case EntryType::HarnessChange:
+      return kTypeHarnessChange;
     case EntryType::Compaction:
       return kTypeCompaction;
     case EntryType::BranchSummary:
@@ -116,6 +119,7 @@ EntryType entry_type_from_string(std::string_view name) {
   if (name == kTypeSession) return EntryType::Session;
   if (name == kTypeMessage) return EntryType::Message;
   if (name == kTypeModelChange) return EntryType::ModelChange;
+  if (name == kTypeHarnessChange) return EntryType::HarnessChange;
   if (name == kTypeCompaction) return EntryType::Compaction;
   if (name == kTypeBranchSummary) return EntryType::BranchSummary;
   if (name == kTypeProjectMove) return EntryType::ProjectMove;
@@ -144,6 +148,9 @@ nlohmann::json SessionHeader::to_json() const {
   if (!parentSessionId.empty()) {
     value["parentSessionId"] = parentSessionId;
   }
+  if (!harness.empty()) {
+    value["harness"] = harness;
+  }
   if (!tags.empty()) {
     value["tags"] = tags;
   }
@@ -159,6 +166,7 @@ SessionHeader SessionHeader::from_json(const nlohmann::json& value) {
   header.createdAt = string_field(value, "createdAt");
   header.projectId = string_field(value, "projectId");
   header.parentSessionId = string_field(value, "parentSessionId");
+  header.harness = string_field(value, "harness");
   if (value.contains("tags") && value["tags"].is_array()) {
     for (const auto& tag : value["tags"]) {
       if (tag.is_string()) {
@@ -579,6 +587,20 @@ std::string Session::append_model_change(const std::string& model,
   return append_entry(std::move(value));
 }
 
+std::string Session::append_harness_change(const std::string& harness,
+                                           const std::string& previous,
+                                           const std::string& reason) {
+  nlohmann::json value = {
+      {"type", std::string(kTypeHarnessChange)},
+      {"harness", harness},
+      {"previous", previous},
+  };
+  if (!reason.empty()) {
+    value["reason"] = reason;
+  }
+  return append_entry(std::move(value));
+}
+
 std::string Session::append_compaction(const std::string& summary,
                                        const std::string& firstKeptEntryId,
                                        std::int64_t tokensBefore) {
@@ -788,6 +810,10 @@ std::vector<ContextItem> Session::build_context(const std::string& leaf) const {
       case EntryType::ModelChange:
         active_model = string_field(entry->value, "model");
         break;
+      case EntryType::HarnessChange:
+        // Harness switches are state, not messages: never inject them into
+        // the assembled context.
+        break;
       case EntryType::BranchSummary: {
         nlohmann::json message = {
             {"role", "system"},
@@ -894,6 +920,27 @@ bool Session::fork_to_file(const std::filesystem::path& destination,
                            std::string* error) const {
   Session fork = fork_branch();
   return fork.save(destination, error);
+}
+
+std::string effective_harness(const Session& session,
+                              const std::string& leaf) {
+  const std::string target =
+      leaf.empty() ? session.active_leaf() : leaf;
+  const std::vector<std::string> ids = session.path_to(target);
+  for (auto it = ids.rbegin(); it != ids.rend(); ++it) {
+    const SessionEntry* entry = session.find(*it);
+    if (entry == nullptr || entry->type != EntryType::HarnessChange) {
+      continue;
+    }
+    const std::string harness = string_field(entry->value, "harness");
+    if (!harness.empty()) {
+      return harness;
+    }
+  }
+  if (!session.header().harness.empty()) {
+    return session.header().harness;
+  }
+  return "coding";
 }
 
 }  // namespace kantoku::session

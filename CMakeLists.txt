@@ -107,6 +107,11 @@ add_library(kantoku_core STATIC
   src/core/agent/context_assembler.cpp
   src/core/agent/compactor.cpp
   src/core/agent/agent_loop.cpp
+  src/core/harness/harness.cpp
+  src/core/harness/builtin_harnesses.cpp
+  src/core/harness/harness_registry.cpp
+  src/core/harness/resolve.cpp
+  src/core/topic/topic_shift.cpp
   src/core/router/task_kind.cpp
   src/core/router/router.cpp
   src/core/rpc/rpc_protocol.cpp
@@ -130,6 +135,10 @@ add_library(kantoku_core STATIC
   src/core/supervisor/session_manager.cpp
   src/core/supervisor/supervisor_loop.cpp
   src/core/supervisor/supervisor_llm.cpp
+  src/core/supervisor/work_backend.cpp
+  src/core/supervisor/session_work_backend.cpp
+  src/core/supervisor/hancho_work_backend.cpp
+  src/core/supervisor/tool_set.cpp
   src/core/tools/tool.cpp
   src/core/tools/tool_registry.cpp
   src/core/tools/builtin_tools.cpp
@@ -299,6 +308,26 @@ target_compile_definitions(kantoku_agent_tests PRIVATE
 )
 add_test(NAME kantoku_agent_tests COMMAND kantoku_agent_tests)
 
+add_executable(kantoku_harness_tests
+  tests/test_harness.cpp
+  tests/test_harness_main.cpp
+)
+target_link_libraries(kantoku_harness_tests PRIVATE kantoku_core)
+target_compile_definitions(kantoku_harness_tests PRIVATE
+  KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/harness-test-tmp"
+)
+add_test(NAME kantoku_harness_tests COMMAND kantoku_harness_tests)
+
+add_executable(kantoku_topic_tests
+  tests/test_topic.cpp
+  tests/test_topic_main.cpp
+)
+target_link_libraries(kantoku_topic_tests PRIVATE kantoku_core)
+target_compile_definitions(kantoku_topic_tests PRIVATE
+  KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/topic-test-tmp"
+)
+add_test(NAME kantoku_topic_tests COMMAND kantoku_topic_tests)
+
 add_executable(kantoku_supervisor_tests
   tests/test_supervisor.cpp
   tests/test_supervisor_main.cpp
@@ -419,3 +448,21 @@ add_dependencies(kantoku_catalog_core_tests
   awesome-free-ai-apis
 )
 add_test(NAME kantoku_catalog_core_tests COMMAND kantoku_catalog_core_tests)
+
+# Data-driven regression suite: a Python runner over JSON cases, plus a small
+# C++ probe that drives real core components (tests/regression/README.md).
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_executable(kantoku_regress_probe
+    tests/regression/probe_main.cpp
+  )
+  target_link_libraries(kantoku_regress_probe PRIVATE kantoku_core)
+
+  add_test(NAME kantoku_regression
+    COMMAND Python3::Interpreter
+      tests/regression/run_regression.py
+      --build-dir ${CMAKE_BINARY_DIR}
+      --config $<CONFIG>)
+  set_tests_properties(kantoku_regression PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+endif()

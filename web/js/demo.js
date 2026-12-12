@@ -508,6 +508,39 @@ export function installDemoBridge() {
   const approvals = structuredClone(APPROVALS);
   const transcript = structuredClone(TRANSCRIPT);
   let nextDemoEntry = 100;
+  let demoHarness = "coding";
+  const demoHarnesses = [
+    {
+      id: "supervisor",
+      label: "Supervisor",
+      driver: "supervisor",
+      modelRole: "supervisor",
+      tools: { allow: ["read", "memory_query", "skill_load", "dispatch", "wait", "status", "resolve"], deny: [] },
+      permissions: { write: "none", writeScope: [], exec: "read_only" },
+      context: { brief: true, foreignToolBlocks: "keep", topicShift: "off" },
+      ui: { color: "amber", icon: "crown", order: 10 },
+    },
+    {
+      id: "design",
+      label: "Design",
+      driver: "agent",
+      modelRole: "design",
+      tools: { allow: ["read", "memory_query", "skill_load", "mcp:*", "write", "edit"], deny: ["bash"] },
+      permissions: { write: "scoped", writeScope: ["doc/"], exec: "none" },
+      context: { brief: false, foreignToolBlocks: "keep", topicShift: "suggest" },
+      ui: { color: "violet", icon: "compass", order: 20 },
+    },
+    {
+      id: "coding",
+      label: "Coding",
+      driver: "agent",
+      modelRole: "default",
+      tools: { allow: ["*"], deny: [] },
+      permissions: { write: "session", writeScope: [], exec: "full" },
+      context: { brief: false, foreignToolBlocks: "keep", topicShift: "suggest" },
+      ui: { color: "teal", icon: "terminal", order: 30 },
+    },
+  ];
 
   const emit = (payload) => {
     for (const listener of listeners) listener({ data: payload });
@@ -569,6 +602,43 @@ export function installDemoBridge() {
         return { configured: true, running: false, runs: 3 };
       case "session.get":
         return sessionDetail(params.sessionId);
+      case "harness.list":
+        return { harnesses: demoHarnesses, errors: [] };
+      case "session.harness.get":
+        return {
+          sessionId: params.sessionId,
+          harness: demoHarness,
+          source: "default",
+          entryId: "",
+          leaf: "",
+        };
+      case "session.harness.set": {
+        const previous = demoHarness;
+        demoHarness = params.harness || demoHarness;
+        const entry = {
+          id: `e${nextDemoEntry++}`,
+          type: "harness_change",
+          ts: new Date().toISOString(),
+          harness: demoHarness,
+          previous,
+          reason: params.reason || "user",
+        };
+        transcript.push(entry);
+        emitEvent("session.harness_changed", {
+          sessionId: params.sessionId,
+          harness: demoHarness,
+          previous,
+          reason: entry.reason,
+          pending: false,
+        });
+        return {
+          sessionId: params.sessionId,
+          harness: demoHarness,
+          previous,
+          pending: false,
+          entryId: entry.id,
+        };
+      }
       case "session.read":
         return {
           sessionId: params.sessionId,

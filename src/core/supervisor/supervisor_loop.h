@@ -4,12 +4,14 @@
 #include <deque>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "core/hancho/hancho_bridge.h"
 #include "core/exec/process.h"
+#include "core/harness/resolve.h"
 #include "core/llm/provider.h"
 #include "core/supervisor/action_protocol.h"
 #include "core/supervisor/boundary_guard.h"
@@ -17,6 +19,7 @@
 #include "core/supervisor/policy.h"
 #include "core/supervisor/runtime.h"
 #include "core/supervisor/session_manager.h"
+#include "core/supervisor/work_backend.h"
 #include "core/tools/tool_registry.h"
 
 namespace kantoku::supervisor {
@@ -33,6 +36,9 @@ struct SupervisorLoopOptions {
   // <workspace>/.hancho exists; Off forces standalone mode.
   hancho::HanchoMode hancho_mode = hancho::HanchoMode::Auto;
   std::filesystem::path hancho_data_dir;
+  // Resolved supervisor harness (harness-switching spec §4). When set, the
+  // system prompt, tool set, permissions and loop limits come from it.
+  std::optional<harness::ResolvedHarness> harness;
 };
 
 struct SupervisorLimits {
@@ -89,6 +95,8 @@ struct SupervisorLoopDeps {
   // Optional hancho-cli runner; when empty the loop resolves hancho-cli from
   // PATH (only used for live queries, with the data-dir as a fallback).
   hancho::HanchoCommandRunner hancho_runner = {};
+  // Work backends for the abstracted dispatch/wait/status tools (§5.5).
+  std::vector<IWorkBackend*> work_backends;
 };
 
 // Event-driven supervisor loop (design §3.1): one action per turn, sleeps
@@ -132,6 +140,12 @@ class SupervisorLoop {
   ActionOutcome execute_action(const SupervisorAction& action);
   std::string execute_tool(const std::string& name,
                            nlohmann::json arguments);
+  std::vector<llm::LlmTool> harness_tool_definitions() const;
+  ProtocolSchema protocol_schema() const;
+  IWorkBackend* select_backend(const std::string& requested,
+                               std::string* error) const;
+  std::string execute_work_tool(const std::string& name,
+                                const nlohmann::json& arguments);
   std::vector<llm::LlmTool> hancho_tool_definitions() const;
   std::string execute_hancho_tool(const std::string& name,
                                   const nlohmann::json& arguments);
@@ -175,6 +189,7 @@ class SupervisorLoop {
   int same_action_count_ = 0;
   int approval_counter_ = 0;
   bool final_prompt_sent_ = false;
+  std::vector<WorkRef> dispatched_refs_;
 };
 
 }  // namespace kantoku::supervisor

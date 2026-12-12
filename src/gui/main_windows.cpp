@@ -25,6 +25,7 @@
 
 #include "core/agent/agent_config.h"
 #include "core/agent/compactor.h"
+#include "core/harness/harness_registry.h"
 #include "core/llm/model_catalog.h"
 #include "core/llm/provider.h"
 #include "core/mcp/mcp_manager.h"
@@ -845,6 +846,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                                             false, !model_override.empty());
   }
 
+  std::vector<std::string> harness_errors;
+  kantoku::harness::HarnessRegistry harness_registry =
+      kantoku::harness::HarnessRegistry::load(
+          {data_dir, workspace, true}, &harness_errors);
+
   std::unique_ptr<kantoku::platform::IHttpClient> http;
   std::shared_ptr<kantoku::llm::ILlmProvider> provider;
   std::shared_ptr<kantoku::llm::ILlmProvider> compaction_provider;
@@ -925,6 +931,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   }
   options.mcp = &mcp_manager;
   options.recall = recall.get();
+  options.harness_registry = harness_registry;
   auto dispatcher = std::make_unique<kantoku::rpc::RpcDispatcher>(options);
   if (http != nullptr) {
     std::filesystem::path skills_dir = config.tools.skills_dir;
@@ -939,6 +946,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     agent_options.provider = provider;
     agent_options.config = config;
     agent_options.tools = tool_registry;
+    agent_options.harness_registry = harness_registry;
+    agent_options.skill_index_lines =
+        kantoku::tools::skill_index_lines(skills);
     agent_options.compactor = compactor.get();
     agent_options.system_prefix = kantoku::agent::build_static_system_prefix(
         kantoku::platform::path_to_utf8(workspace),

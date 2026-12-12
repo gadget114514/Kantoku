@@ -1719,6 +1719,111 @@ pre.json {
   align-items: center;
 }
 
+/* Harness pill (left of the composer input) */
+
+.composer-harness {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 22px;
+}
+
+.harness-pill {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  padding: 2px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--text-2);
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.harness-pill::before {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--harness-color, #3ddc97);
+  content: "";
+}
+
+.harness-pill[data-color="amber"] {
+  --harness-color: #f5b74e;
+}
+
+.harness-pill[data-color="violet"] {
+  --harness-color: #b58cff;
+}
+
+.harness-pill[data-color="teal"] {
+  --harness-color: #3ddc97;
+}
+
+.harness-pill[data-color="blue"] {
+  --harness-color: #6ea8fe;
+}
+
+.harness-pill[data-color="red"] {
+  --harness-color: #ff6b6b;
+}
+
+.harness-pill:hover:not(:disabled) {
+  border-color: var(--harness-color, var(--accent));
+  color: var(--text);
+}
+
+.harness-pill:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.harness-pending {
+  padding: 1px 7px;
+  border: 1px dashed var(--warn);
+  border-radius: 999px;
+  color: var(--warn);
+  font-size: 10px;
+}
+
+.harness-separator {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
+  margin: 10px 8px;
+  color: var(--faint);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+}
+
+.harness-separator.pending .harness-separator-label {
+  color: var(--warn);
+}
+
+.harness-separator-pending {
+  padding: 1px 6px;
+  border: 1px dashed var(--warn);
+  border-radius: 999px;
+  color: var(--warn);
+  font-size: 9px;
+  text-transform: none;
+}
+
+.harness-note {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 6px;
+}
+
+.harness-note-policy {
+  color: var(--faint);
+}
+
 .composer-hint {
   flex: 1;
   min-width: 0;

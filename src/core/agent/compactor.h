@@ -24,6 +24,9 @@ struct CompactionRequest {
   std::int64_t estimated_tokens = 0;
   std::int64_t context_window = 128000;
   double trigger_ratio = 0.75;
+  // Per-run override from the effective harness; 0 keeps the compactor's own
+  // configured value.
+  std::size_t keep_recent_messages = 0;
 };
 
 struct CompactionOutcome {

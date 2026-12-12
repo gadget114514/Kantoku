@@ -7,6 +7,7 @@
 
 #include "core/agent/agent_config.h"
 #include "core/agent/compactor.h"
+#include "core/harness/harness_registry.h"
 #include "core/llm/provider.h"
 #include "core/mcp/mcp_manager.h"
 #include "core/mcp/mcp_tools.h"
@@ -28,6 +29,7 @@ namespace kantoku::cli {
 namespace {
 
 namespace agent = kantoku::agent;
+namespace harness = kantoku::harness;
 namespace llm = kantoku::llm;
 namespace mcp = kantoku::mcp;
 namespace platform = kantoku::platform;
@@ -86,6 +88,10 @@ int run_rpc_mode(const std::string& data_dir_arg,
   agent::AgentConfig config = loaded.ok ? loaded.config
                                         : agent::default_agent_config(data_dir);
   std::string config_error = loaded.ok ? std::string() : loaded.error;
+
+  std::vector<std::string> harness_errors;
+  harness::HarnessRegistry harness_registry = harness::HarnessRegistry::load(
+      {data_dir, workspace, true}, &harness_errors);
 
   std::unique_ptr<platform::IHttpClient> http;
   std::shared_ptr<llm::ILlmProvider> provider;
@@ -174,6 +180,7 @@ int run_rpc_mode(const std::string& data_dir_arg,
   }
   options.mcp = &mcp_manager;
   options.recall = recall.get();
+  options.harness_registry = harness_registry;
   rpc::RpcDispatcher dispatcher(options);
 
   if (provider != nullptr) {
@@ -189,6 +196,8 @@ int run_rpc_mode(const std::string& data_dir_arg,
     agent_options.provider = provider;
     agent_options.config = config;
     agent_options.tools = tool_registry;
+    agent_options.harness_registry = harness_registry;
+    agent_options.skill_index_lines = tools::skill_index_lines(skills);
     agent_options.compactor = compactor.get();
     agent_options.system_prefix = agent::build_static_system_prefix(
         platform::path_to_utf8(workspace), tools::skill_index_lines(skills));

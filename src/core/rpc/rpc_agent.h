@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -11,7 +12,9 @@
 #include "core/agent/agent_config.h"
 #include "core/agent/agent_loop.h"
 #include "core/agent/compactor.h"
+#include "core/harness/harness_registry.h"
 #include "core/llm/provider.h"
+#include "core/topic/topic_shift.h"
 #include "core/tools/tool_registry.h"
 
 namespace kantoku::rpc {
@@ -25,10 +28,22 @@ struct AgentPromptRequest {
   std::string session_id;
   std::string prompt;
   std::string model;
+  // True when `model` came from the caller instead of a dispatcher default;
+  // harness model_role following only applies when it is false.
+  bool model_explicit = false;
+  // Optional harness to switch to before this run (recorded as a
+  // harness_change entry, same as session.harness.set).
+  std::string harness;
   std::string provider;
   std::string api_key_spec;
   int max_turns = 0;
   std::string run_id;
+  // Skip the topic-shift check for this prompt (resolve accept/reject and
+  // callers that already decided).
+  bool skip_topic_check = false;
+  // One-shot ephemeral context injected as the first block (never persisted).
+  // Used to hand the parent's recent summary to a topic-shift child.
+  std::string ephemeral_context;
   std::vector<std::string> allowed_dirs;
   std::vector<std::string> allowed_read_dirs;
   std::vector<std::string> allowed_write_dirs;
@@ -49,6 +64,22 @@ class IAgentService {
   virtual nlohmann::json prompt(const AgentPromptRequest& request,
                                 const RpcEventSink& on_event,
                                 std::string* error) = 0;
+  // Topic-shift pre-check (harness-switching spec §6.4). Returns true and
+  // fills `proposal` when a new session should be proposed for this prompt.
+  // Best effort: false is returned when the check is disabled, skipped or
+  // fails. Implementations must not run the prompt themselves.
+  virtual bool check_topic_shift(const AgentPromptRequest& request,
+                                 topic::TopicProposal* proposal,
+                                 std::string* error) {
+    (void)request;
+    (void)proposal;
+    (void)error;
+    return false;
+  }
+  // Starts the post-rejection cooldown for a session.
+  virtual void note_topic_shift_rejected(const std::string& session_id) {
+    (void)session_id;
+  }
   virtual bool steer(const std::string& session_id, const std::string& text,
                      std::string* error) = 0;
   virtual bool follow_up(const std::string& session_id,
@@ -63,8 +94,16 @@ struct SessionAgentServiceOptions {
   platform::IHttpClient* http = nullptr;  // not owned
   std::shared_ptr<llm::ILlmProvider> provider;
   agent::AgentConfig config;
+  // Full tool registry: the harness narrows it per run.
   tools::ToolRegistry tools;
+  // Harness definitions. When empty the legacy single-prefix behavior is
+  // kept (coding-equivalent).
+  harness::HarnessRegistry harness_registry;
+  // Lines rendered into the harness prompt (already formatted).
+  std::vector<std::string> skill_index_lines;
   agent::ICompactor* compactor = nullptr;  // not owned
+  // Fallback system prefix used when the registry has no definition for the
+  // effective harness.
   std::string system_prefix;
 };
 
@@ -78,6 +117,10 @@ class SessionAgentService final : public IAgentService {
   nlohmann::json prompt(const AgentPromptRequest& request,
                         const RpcEventSink& on_event,
                         std::string* error) override;
+  bool check_topic_shift(const AgentPromptRequest& request,
+                         topic::TopicProposal* proposal,
+                         std::string* error) override;
+  void note_topic_shift_rejected(const std::string& session_id) override;
   bool steer(const std::string& session_id, const std::string& text,
              std::string* error) override;
   bool follow_up(const std::string& session_id, const std::string& text,
@@ -98,6 +141,9 @@ class SessionAgentService final : public IAgentService {
   std::string active_session_;
   std::string active_run_;
   int runs_ = 0;
+  // Absolute user-turn count until which topic-shift proposals are suppressed
+  // for a session (set when the user rejects a proposal).
+  std::map<std::string, int> topic_cooldown_until_;
 };
 
 }  // namespace kantoku::rpc

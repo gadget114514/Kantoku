@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "name": "harness.list exposes the built-in harnesses",
+      "kind": "rpc",
+      "steps": [
+        {
+          "request": { "method": "harness.list", "params": {} },
+          "expect": {
+            "result": {
+              "harnesses": {
+                "$contains": [
+                  { "id": "supervisor" },
+                  { "id": "design" },
+                  { "id": "coding" }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "session harness get/set follows harness changes",
+      "kind": "rpc",
+      "steps": [
+        {
+          "request": {
+            "method": "session.create",
+            "params": {
+              "purpose": "design a regression suite",
+              "harness": "design"
+            }
+          },
+          "expect": {
+            "result": { "ok": true, "sessionId": "$regex:^ses" }
+          }
+        },
+        {
+          "request": {
+            "method": "session.harness.get",
+            "params": { "sessionId": "${steps.0.result.sessionId}" }
+          },
+          "expect": { "result": { "harness": "design" } }
+        },
+        {
+          "request": {
+            "method": "session.harness.set",
+            "params": {
+              "sessionId": "${steps.0.result.sessionId}",
+              "harness": "coding"
+            }
+          },
+          "expect": { "result": { "harness": "coding" } }
+        },
+        {
+          "request": {
+            "method": "session.harness.get",
+            "params": { "sessionId": "${steps.0.result.sessionId}" }
+          },
+          "expect": { "result": { "harness": "coding" } }
+        }
+      ]
+    },
+    {
+      "name": "unknown harness is rejected",
+      "kind": "rpc",
+      "steps": [
+        {
+          "request": {
+            "method": "session.create",
+            "params": { "purpose": "bad harness", "harness": "no-such-harness" }
+          },
+          "expect": { "error": { "message": "$regex:unknown harness" } }
+        }
+      ]
+    }
+  ]
+}

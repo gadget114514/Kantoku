@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+#include "core/harness/builtin_harnesses.h"
+#include "core/harness/resolve.h"
 #include "core/session/session.h"
 #include "core/supervisor/action_protocol.h"
 #include "core/supervisor/boundary_guard.h"
@@ -20,9 +22,13 @@
 #include "core/supervisor/policy.h"
 #include "core/supervisor/runtime.h"
 #include "core/supervisor/session_manager.h"
+#include "core/supervisor/session_work_backend.h"
 #include "core/supervisor/supervisor_llm.h"
 #include "core/supervisor/supervisor_loop.h"
+#include "core/supervisor/tool_set.h"
 #include "core/supervisor/types.h"
+#include "core/supervisor/work_backend.h"
+#include "core/tools/builtin_tools.h"
 #include "core/tools/supervisor_tools.h"
 #include "platform/platform.h"
 #include "test_support.h"
@@ -34,6 +40,7 @@ using kantoku::platform::Path;
 using namespace kantoku::supervisor;
 namespace task = kantoku::task;
 namespace session = kantoku::session;
+namespace harness = kantoku::harness;
 
 int g_temp_counter = 0;
 
@@ -352,6 +359,54 @@ class FakeProcessRunner : public kantoku::exec::IProcessRunner {
     last_request = request;
     return next_result;
   }
+};
+
+class FakeWorkBackend : public IWorkBackend {
+ public:
+  FakeWorkBackend(std::string backend_name, bool is_available)
+      : name_(std::move(backend_name)), is_available_(is_available) {}
+
+  std::string name() const override { return name_; }
+  bool available() const override { return is_available_; }
+
+  WorkRef dispatch(const DispatchRequest& request,
+                   std::string* error) override {
+    ++dispatch_calls;
+    last_request = request;
+    if (dispatch_ref.id.empty()) {
+      if (error != nullptr) {
+        *error = "fake backend has no work";
+      }
+      return {};
+    }
+    return dispatch_ref;
+  }
+
+  std::vector<SupervisorEvent> wait(const std::vector<WorkRef>& refs,
+                                   int timeout_ms) override {
+    (void)refs;
+    last_wait_timeout_ms = timeout_ms;
+    ++wait_calls;
+    return wait_events;
+  }
+
+  WorkStatus status(const WorkRef& ref) const override {
+    last_status_ref = ref;
+    return next_status;
+  }
+
+  bool is_available_;
+  WorkRef dispatch_ref;
+  WorkStatus next_status;
+  std::vector<SupervisorEvent> wait_events;
+  DispatchRequest last_request;
+  mutable WorkRef last_status_ref;
+  int dispatch_calls = 0;
+  int wait_calls = 0;
+  int last_wait_timeout_ms = 0;
+
+ private:
+  std::string name_;
 };
 
 SupervisorResponse tool_response(const std::string& name,
@@ -869,6 +924,22 @@ void test_session_manager() {
   CHECK(has_parent_summary);
   CHECK(has_purpose);
 
+  // Harness header defaults survive in SessionManager's in-memory copy.
+  SessionManageRequest harness_create;
+  harness_create.action = "create";
+  harness_create.purpose = "HARNESS-CHILD";
+  harness_create.harness = "design";
+  const auto harness_created = manager.handle(harness_create);
+  CHECK(harness_created.ok);
+  const auto harness_session = manager.session(harness_created.session_id);
+  CHECK(harness_session.has_value());
+  CHECK_EQ(harness_session->header().harness, std::string("design"));
+  std::string harness_error;
+  CHECK(manager.set_harness(child_id, "supervisor", &harness_error));
+  const auto updated_child = manager.session(child_id);
+  CHECK(updated_child.has_value());
+  CHECK_EQ(updated_child->header().harness, std::string("supervisor"));
+
   // Publish from the child: only the summary travels to the parent.
   SessionManageRequest publish;
   publish.action = "publish_output";
@@ -1369,6 +1440,197 @@ void test_queueing_llm() {
   CHECK_EQ(concurrency.active_llm("provider-a"), 0);
 }
 
+// ---------------------------------------------------------------------------
+// Work backends / supervisor harness tool set
+// ---------------------------------------------------------------------------
+
+void test_supervisor_tool_set() {
+  const auto definitions = supervisor_tool_definitions();
+  CHECK_EQ(definitions.size(), std::size_t(7));
+  const std::vector<std::string> expected = {"read", "write", "edit",
+                                            "dispatch", "wait", "status",
+                                            "resolve"};
+  for (const auto& name : expected) {
+    const bool found = std::any_of(
+        definitions.begin(), definitions.end(),
+        [&](const kantoku::llm::LlmTool& tool) { return tool.name == name; });
+    CHECK(found);
+  }
+
+  const ProtocolSchema write_schema = supervisor_protocol_schema(true);
+  const auto write_ok = parse_supervisor_response(
+      tool_response("write", {{"path", "doc/a.md"}, {"content", "x"}}),
+      write_schema);
+  CHECK(write_ok.ok);
+  const auto wait_missing =
+      parse_supervisor_response(tool_response("wait", {}), write_schema);
+  CHECK(!wait_missing.ok);
+  CHECK(wait_missing.violation.code == ViolationCode::MissingArgument);
+  const auto dispatch_goal = parse_supervisor_response(
+      tool_response("dispatch", {{"goal", "build it"}}), write_schema);
+  CHECK(dispatch_goal.ok);
+
+  const ProtocolSchema read_only_schema = supervisor_protocol_schema(false);
+  const auto write_denied = parse_supervisor_response(
+      tool_response("write", {{"path", "doc/a.md"}, {"content", "x"}}),
+      read_only_schema);
+  CHECK(!write_denied.ok);
+  CHECK(write_denied.violation.code == ViolationCode::ForbiddenTool);
+}
+
+void test_work_backend_selection() {
+  FakeWorkBackend hancho_backend("hancho", true);
+  FakeWorkBackend session_backend("session", true);
+  std::vector<IWorkBackend*> backends = {&hancho_backend, &session_backend};
+
+  std::string error;
+  IWorkBackend* selected = select_work_backend(backends, "", &error);
+  CHECK(selected == &hancho_backend);
+  CHECK(error.empty());
+
+  hancho_backend.is_available_ = false;
+  selected = select_work_backend(backends, "", &error);
+  CHECK(selected == &session_backend);
+
+  selected = select_work_backend(backends, "hancho", &error);
+  CHECK(selected == nullptr);
+  CHECK(contains(error, "available: session"));
+
+  selected = select_work_backend(backends, "unknown", &error);
+  CHECK(selected == nullptr);
+  CHECK(contains(error, "unknown"));
+
+  selected = select_work_backend(backends, "session", &error);
+  CHECK(selected == &session_backend);
+}
+
+void test_session_work_backend() {
+  FakeRuntime runtime;
+  SessionWorkBackend backend(runtime);
+
+  std::string error;
+  DispatchRequest request;
+  request.goal = "implement the widget";
+  const WorkRef ref = backend.dispatch(request, &error);
+  CHECK(error.empty());
+  CHECK_EQ(ref.backend, std::string("session"));
+  CHECK(!ref.id.empty());
+  CHECK_EQ(runtime.tasks.size(), std::size_t(1));
+
+  WorkerJob job;
+  job.id = "J-9";
+  job.task_id = runtime.tasks.begin()->first;
+  job.state = JobState::Succeeded;
+  job.summary = "Status: BLOCKED\nwaiting for credentials";
+  runtime.job_list.push_back(job);
+
+  const WorkStatus status = backend.status(WorkRef{"session", "J-9"});
+  CHECK_EQ(status.state, std::string("succeeded"));
+  CHECK_EQ(status.report_status, std::string("BLOCKED"));
+  CHECK(contains(status.summary, "waiting for credentials"));
+
+  CHECK_EQ(parse_report_status("Status: DONE\nall good"), std::string("DONE"));
+  CHECK_EQ(parse_report_status("no report here"), std::string());
+  CHECK_EQ(parse_report_status("Status: FAILED"), std::string("FAILED"));
+}
+
+void test_harness_supervisor_loop() {
+  const Path root = fresh_root();
+  FakeRuntime runtime;
+  FakeEventSource events;
+  FakeLlm llm;
+  kantoku::tools::ToolRegistry tools;
+  kantoku::tools::register_builtin_tools(tools, {});
+  kantoku::tools::SupervisorToolDeps tool_deps;
+  tool_deps.runtime = &runtime;
+  kantoku::tools::register_supervisor_tools(tools, tool_deps);
+
+  harness::ResolveInputs inputs;
+  inputs.all_tools = &tools;
+  inputs.workspace = root;
+  inputs.session_write_dirs = {root / "doc"};
+  inputs.variables["plan_dir"] = (root / "plans").string();
+  kantoku::harness::HarnessDefinition definition;
+  for (const auto& item : kantoku::harness::builtin_harnesses()) {
+    if (item.id == "supervisor") {
+      definition = item;
+    }
+  }
+  CHECK_EQ(definition.id, std::string("supervisor"));
+  const harness::ResolvedHarness resolved =
+      kantoku::harness::resolve(definition, inputs);
+
+  FakeWorkBackend hancho_backend("hancho", true);
+  hancho_backend.dispatch_ref = WorkRef{"hancho", "H-1"};
+  hancho_backend.next_status =
+      WorkStatus{"running", "bt running", "DONE"};
+  FakeWorkBackend session_backend("session", true);
+  session_backend.dispatch_ref = WorkRef{"session", "J-1"};
+
+  SupervisorLoopDeps deps;
+  deps.llm = &llm;
+  deps.runtime = &runtime;
+  deps.events = &events;
+  deps.tools = &tools;
+  deps.work_backends = {&hancho_backend, &session_backend};
+  SupervisorLoopOptions options;
+  options.goal = "supervise";
+  options.workspace = root;
+  options.current_session_id = "sess_supervisor";
+  options.harness = resolved;
+  SupervisorLoop loop(deps, options);
+
+  llm.script = {
+      tool_response("dispatch", {{"goal", "do the work"}}),
+      tool_response("status", {{"id", "H-1"}}),
+      tool_response("dispatch", {{"backend", "bogus"}, {"goal", "x"}}),
+      tool_response("write",
+                    {{"path", "src/secret.txt"}, {"content", "nope"}}),
+      final_response("done"),
+  };
+
+  const SupervisorLoopResult result = loop.run();
+  CHECK(result.reason == SupervisorStopReason::Final);
+  CHECK_EQ(result.final_text, std::string("done"));
+  CHECK_EQ(hancho_backend.dispatch_calls, 1);
+  CHECK_EQ(session_backend.dispatch_calls, 0);
+  CHECK_EQ(hancho_backend.last_request.goal, std::string("do the work"));
+
+  // Every turn exposes exactly the seven supervisor tools.
+  for (const auto& prompt : llm.prompts) {
+    std::vector<std::string> names;
+    for (const auto& tool : prompt.tools) {
+      names.push_back(tool.name);
+    }
+    std::sort(names.begin(), names.end());
+    const std::vector<std::string> expected = {
+        "dispatch", "edit", "read", "resolve", "status", "wait", "write"};
+    CHECK(names == expected);
+  }
+
+  bool saw_status = false;
+  bool saw_bad_backend = false;
+  bool saw_write_denied = false;
+  for (std::size_t index = 0; index < llm.prompts.size(); ++index) {
+    for (const auto& message : llm.prompts[index].messages) {
+      if (contains(message.content, "report=DONE")) {
+        saw_status = true;
+      }
+      if (contains(message.content, "backend_unavailable")) {
+        saw_bad_backend = true;
+      }
+      if (contains(message.content, "out_of_workspace") ||
+          contains(message.content, "escapes the workspace boundary")) {
+        saw_write_denied = true;
+      }
+    }
+  }
+  CHECK(saw_status);
+  CHECK(saw_bad_backend);
+  CHECK(saw_write_denied);
+  CHECK(!std::filesystem::exists(root / "src" / "secret.txt"));
+}
+
 }  // namespace
 
 int run_supervisor_tests() {
@@ -1388,6 +1650,10 @@ int run_supervisor_tests() {
   test_loop_session_flow();
   test_task_worker_runtime();
   test_queueing_llm();
+  test_supervisor_tool_set();
+  test_work_backend_selection();
+  test_session_work_backend();
+  test_harness_supervisor_loop();
   return kantoku_test::failures() - before;
 }
 

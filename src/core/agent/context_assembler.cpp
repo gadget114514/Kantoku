@@ -77,7 +77,8 @@ bool ContextAssembler::is_ephemeral_content(std::string_view content) {
 
 AssembledContext ContextAssembler::assemble(
     const session::Session& session, const std::vector<llm::LlmTool>& tools,
-    const std::string& ephemeral_brief, const std::string& leaf) const {
+    const std::string& ephemeral_brief, const std::string& leaf,
+    const std::string& leading_brief) const {
   AssembledContext context;
   context.system = static_prefix_;
   context.tools = tools;
@@ -105,6 +106,14 @@ AssembledContext ContextAssembler::assemble(
     message.name = json_string(item.message, "name");
     message.tool_call_id = json_string(item.message, "tool_call_id");
     context.messages.push_back(std::move(message));
+  }
+
+  if (!leading_brief.empty()) {
+    llm::LlmMessage leading;
+    leading.role = "user";
+    leading.content =
+        std::string(kEphemeralBriefMarker) + "\n" + leading_brief;
+    context.messages.insert(context.messages.begin(), std::move(leading));
   }
 
   if (!ephemeral_brief.empty()) {

@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "name": "bt dispatch creates a task then starts the tree",
+      "kind": "hancho_cli",
+      "request": {
+        "title": "Fix parser",
+        "goal": "Parse nested expressions",
+        "bt": "tree.json"
+      },
+      "responses": {
+        "task create": { "ok": true, "id": "task_1" },
+        "bt start": { "ok": true, "id": "bt_1" }
+      },
+      "expect": {
+        "ok": true,
+        "ref": { "backend": "hancho", "id": "bt_1" },
+        "calls": [
+          {
+            "verb": "task create",
+            "globalFlags": { "$contains": ["--json", "--data-dir"] },
+            "flags": {
+              "--title": "Fix parser",
+              "--intent": "Parse nested expressions"
+            }
+          },
+          {
+            "verb": "bt start",
+            "globalFlags": { "$contains": ["--json", "--data-dir"] },
+            "flags": { "--file": "tree.json", "--task": "task_1" }
+          }
+        ]
+      }
+    },
+    {
+      "name": "queue dispatch adds the jobs file",
+      "kind": "hancho_cli",
+      "request": {
+        "title": "Run jobs",
+        "goal": "Run the job queue",
+        "queue": "jobs.json"
+      },
+      "responses": {
+        "task create": { "ok": true, "id": "task_2" },
+        "taskqueue add": { "ok": true, "id": "job_1" }
+      },
+      "expect": {
+        "ok": true,
+        "ref": { "backend": "hancho", "id": "job_1" },
+        "calls": [
+          {
+            "verb": "task create",
+            "globalFlags": { "$contains": ["--json", "--data-dir"] },
+            "flags": {
+              "--title": "Run jobs",
+              "--intent": "Run the job queue"
+            }
+          },
+          {
+            "verb": "taskqueue add",
+            "globalFlags": { "$contains": ["--json", "--data-dir"] },
+            "flags": { "--file": "jobs.json", "--task": "task_2" }
+          }
+        ]
+      }
+    },
+    {
+      "name": "existing taskIds skip task creation",
+      "kind": "hancho_cli",
+      "request": {
+        "title": "Follow up",
+        "taskIds": ["task_9"],
+        "bt": "tree.json"
+      },
+      "responses": {
+        "bt start": { "ok": true, "id": "bt_2" }
+      },
+      "expect": {
+        "ok": true,
+        "ref": { "backend": "hancho", "id": "bt_2" },
+        "calls": [
+          {
+            "verb": "bt start",
+            "globalFlags": { "$contains": ["--json", "--data-dir"] },
+            "flags": { "--file": "tree.json", "--task": "task_9" }
+          }
+        ]
+      }
+    },
+    {
+      "name": "neither bt nor queue is an error with zero calls",
+      "kind": "hancho_cli",
+      "request": { "title": "Nothing to run" },
+      "expect": {
+        "ok": false,
+        "error": "$regex:requires bt",
+        "calls": []
+      }
+    }
+  ]
+}

@@ -139,10 +139,13 @@
 | `session.read` | `sessionId?`, `types?`, `limit?`（既定 50・末尾から）, `fromStart?` | `entries[]`（生エントリ）, `matched`, `total`, `activeLeaf`。 |
 | `session.output` | `sessionId?` | 最新の `session_output` エントリ: `found`, `entryId`, `version`, `output`。 |
 | `session.use` | `sessionId` | 既定 Session を確立し未読を解除する。`{sessionId, path, default:true}`。 |
-| `session.create` | `purpose`, `parentSessionId?`, `projectId?`, `scope?`, `ports?`, `taskIds?`, `message?` | 作成した Session が既定になる。 |
+| `session.create` | `purpose`, `parentSessionId?`, `projectId?`, `scope?`, `ports?`, `taskIds?`, `message?`, `harness?` | 作成した Session が既定になる。`harness` はヘッダ既定として保存される。 |
 | `session.fork` | `sessionId`, `entryId?` | 分岐コピーを作る。 |
 | `session.branch` | `sessionId`, `entryId` | アクティブリーフを切り替える。 |
 | `session.switch` | `sessionId` | Supervisor の現在 Session を切り替える。 |
+| `session.harness.get` | `sessionId?`, `leaf?` | `{sessionId, harness, source, entryId, leaf}`。`source` は `header` / `change` / `default`。 |
+| `session.harness.set` | `sessionId?`, `harness`, `reason?` | `harness_change` エントリを追加する。実行中なら `{pending:true}` を返し、次ターンから適用する。 |
+| `session.topic_shift.resolve` | `proposalId`, `accept` | 話題転換の提案を解決する。`accept:true` は子セッション（`parentSessionId` = 親）を作成し、そこで元の入力を実行する。`accept:false` は現セッションで実行し、クールダウンを開始する。結果は `agent.prompt` と同じ形式に `accepted` / `proposalId`（accept 時は `parentSessionId` / `childSessionId`）を加えたもの。 |
 | `session.plan` | `plan` / `sessions`, `projectId?`, `goal?` | Session Plan を検証して一括作成する。 |
 | `session.move` | `sessionId`, `projectId?` / `parentSessionId?` / `root:true`, `approved?` | 子孫ごと移動。循環は拒否。 |
 | `session.send` | `sessionId?`, `message` | `in.instructions` に書き込み、下流を起床する。 |
@@ -152,6 +155,12 @@
 | `session.archive` | `sessionId?`, `approved?`, `parentSessionId?` | 承認必須。子孫の扱いを `parentSessionId` で指定できる。 |
 | `session.pin` | `sessionId?`, `pinned?`, `order?` | `{sessionId, pinned, pinOrder}`。 |
 | `session.status` | `sessionId?`, `status` | `active` / `idle` / `dormant` / `archived`。 |
+
+### 5.3.1 `harness.*`
+
+| メソッド | params | result |
+| :--- | :--- | :--- |
+| `harness.list` | なし | `harnesses[]`（`id`, `label`, `driver`, `modelRole`, `tools{allow,deny}`, `permissions{write,writeScope,exec}`, `context`, `ui`）, `errors[]`（不正な定義の読み込みエラー） |
 
 ### 5.4 `port.*`
 
@@ -188,7 +197,7 @@ Task JSON は設計書 6.2 節の形式（`id`, `projectId`, `parentId`, `title`
 
 | メソッド | params | result |
 | :--- | :--- | :--- |
-| `agent.prompt` | `prompt`, `sessionId?`, `model?`, `provider?`, `apiKeySpec?`, `allowedDirs?`, `allowedReadDirs?`, `allowedWriteDirs?`, `deniedDirs?`, `maxTurns?`, `runId?` | `runId`, `sessionId`, `status`, `text`, `turns`, `toolCalls`, `steeringConsumed`, `followupsConsumed`, `usage`, `error` |
+| `agent.prompt` | `prompt`, `sessionId?`, `model?`, `harness?`, `provider?`, `apiKeySpec?`, `allowedDirs?`, `allowedReadDirs?`, `allowedWriteDirs?`, `deniedDirs?`, `maxTurns?`, `runId?`, `skipTopicCheck?` | `runId`, `sessionId`, `status`, `text`, `turns`, `toolCalls`, `steeringConsumed`, `followupsConsumed`, `usage`, `error`。話題転換が提案された場合は実行せず `{status:"topic_shift_proposed", proposal:{proposalId,title,harness,confidence,prompt}}` を返す。 |
 | `agent.steer` | `text`, `sessionId?` | `{ok, sessionId, action:"steer"}` |
 | `agent.follow_up` | `text`, `sessionId?` | `{ok, sessionId, action:"follow_up"}` |
 | `agent.cancel` | `sessionId?` | `{ok, sessionId, action:"cancel"}`（キャンセルは steering メッセージとして次ターンに届く） |
@@ -205,6 +214,10 @@ Task JSON は設計書 6.2 節の形式（`id`, `projectId`, `parentId`, `title`
 | `agent.compaction` | `runId`, `sessionId`, `summary`, `tokensBefore`, `tokensAfter`, `text` |
 | `agent.usage` | `runId`, `sessionId`, `usage`（`inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `totalTokens`） |
 | `agent.done` | `runId`, `sessionId`, `status`（`completed` / `max_turns` / `error` / `empty`）, `text`, `turns`, `toolCalls`, `usage`, `error?` |
+
+`agent.prompt` の `harness` は `session.harness.set` と同義で、`harness_change` エントリとして記録されてからそのターンが実行される。`harness` 省略時はセッションの実効ハーネス（`harness_change` → ヘッダ既定 → `coding`）を使う。
+
+`agent.prompt` は実行前に話題転換の判定を行う（`skipTopicCheck: true` で省略）。提案時はイベント `session.topic_shift_proposed`（params: `sessionId`, `proposal`）を発行し、`session.topic_shift.resolve` で accept / reject を決める。accept の子セッションは親の cwd・権限ディレクトリを引き継ぎ、親の直近要約を ephemeral ブロックとして 1 回だけ受け取る。親には子を指す `label` エントリが残る。
 
 ### 5.7 `mcp.*`
 
@@ -319,6 +332,8 @@ Supervisor ループが破壊的操作で承認待ちになると `pending` に�
 | Session | `session.ports` | `port.set`。 |
 | Session | `session.pinned` | `session.pin`。 |
 | Session | `session.status` | `session.status`。 |
+| Session | `session.harness_changed` | `session.harness.set` / `agent.prompt`（`harness` 指定）。params は `sessionId`, `harness`, `previous`, `reason`, `pending`。 |
+| Session | `session.topic_shift_proposed` | `agent.prompt` が別話題と判定した。params は `sessionId`, `proposal`（`proposalId`, `title`, `harness`, `confidence`, `prompt`）。 |
 | Session | `session.lifecycle` | `idle` / `dormant` / `wake` / `seen` 等。 |
 | Project | `project.created` / `project.updated` / `project.pinned` / `project.archived` / `project.merged` | 各 `project.*` 操作。 |
 | Task | `task.created` / `task.updated` / `task.status` / `task.dependency` / `task.imported` / `task.deleted` | 各 `task.*` 操作。 |

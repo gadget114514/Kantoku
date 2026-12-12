@@ -21,7 +21,8 @@ bool has_string(const nlohmann::json& arguments, const char* key,
 }
 
 std::optional<ProtocolViolation> validate_arguments(
-    const std::string& tool, const nlohmann::json& arguments) {
+    const std::string& tool, const nlohmann::json& arguments,
+    const ProtocolSchema& schema) {
   if (tool == "exec") {
     if (!has_string(arguments, "command")) {
       return ProtocolViolation{ViolationCode::MissingArgument,
@@ -44,15 +45,27 @@ std::optional<ProtocolViolation> validate_arguments(
   }
   if (tool == "dispatch") {
     const auto it = arguments.find("taskIds");
-    if (it == arguments.end() || !it->is_array() || it->empty()) {
+    const bool has_tasks =
+        it != arguments.end() && it->is_array() && !it->empty();
+    if (schema.work_dispatch) {
+      if (!has_tasks && !has_string(arguments, "goal") &&
+          !has_string(arguments, "title")) {
+        return ProtocolViolation{
+            ViolationCode::MissingArgument,
+            "dispatch requires taskIds, or a non-empty 'goal' or 'title'"};
+      }
+    } else if (!has_tasks) {
       return ProtocolViolation{
           ViolationCode::MissingArgument,
           "dispatch requires a non-empty 'taskIds' array"};
     }
-    for (const auto& value : *it) {
-      if (!value.is_string() || value.get<std::string>().empty()) {
-        return ProtocolViolation{ViolationCode::InvalidArgumentType,
-                                 "dispatch 'taskIds' must contain task id strings"};
+    if (has_tasks) {
+      for (const auto& value : *it) {
+        if (!value.is_string() || value.get<std::string>().empty()) {
+          return ProtocolViolation{
+              ViolationCode::InvalidArgumentType,
+              "dispatch 'taskIds' must contain task id strings"};
+        }
       }
     }
     return std::nullopt;
@@ -63,6 +76,44 @@ std::optional<ProtocolViolation> validate_arguments(
       return ProtocolViolation{
           ViolationCode::MissingArgument,
           "resolve requires 'escalationId', 'answer' and 'rationale'"};
+    }
+    return std::nullopt;
+  }
+  if (tool == "read") {
+    if (!has_string(arguments, "path")) {
+      return ProtocolViolation{ViolationCode::MissingArgument,
+                               "read requires a non-empty string 'path'"};
+    }
+    return std::nullopt;
+  }
+  if (tool == "write") {
+    if (!has_string(arguments, "path")) {
+      return ProtocolViolation{ViolationCode::MissingArgument,
+                               "write requires a non-empty string 'path'"};
+    }
+    if (!arguments.contains("content") ||
+        !arguments.at("content").is_string()) {
+      return ProtocolViolation{ViolationCode::MissingArgument,
+                               "write requires a string 'content'"};
+    }
+    return std::nullopt;
+  }
+  if (tool == "edit") {
+    if (!has_string(arguments, "path") ||
+        !has_string(arguments, "oldText") ||
+        !has_string(arguments, "newText")) {
+      return ProtocolViolation{
+          ViolationCode::MissingArgument,
+          "edit requires 'path', 'oldText' and 'newText'"};
+    }
+    return std::nullopt;
+  }
+  if (tool == "wait") {
+    if (!arguments.contains("timeout_sec") ||
+        !arguments.at("timeout_sec").is_number()) {
+      return ProtocolViolation{
+          ViolationCode::MissingArgument,
+          "wait requires a numeric 'timeout_sec'"};
     }
     return std::nullopt;
   }
@@ -119,7 +170,7 @@ ProtocolParseResult from_tool_call(const llm::ToolCall& call,
     }
   }
 
-  if (const auto violation = validate_arguments(call.name, arguments)) {
+  if (const auto violation = validate_arguments(call.name, arguments, schema)) {
     result.violation = *violation;
     return result;
   }

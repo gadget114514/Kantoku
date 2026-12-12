@@ -129,6 +129,30 @@ std::string session_status_name(const std::string& status) {
   return {};
 }
 
+const char* write_permission_name(harness::WritePermission value) {
+  switch (value) {
+    case harness::WritePermission::None:
+      return "none";
+    case harness::WritePermission::Scoped:
+      return "scoped";
+    case harness::WritePermission::Session:
+      return "session";
+  }
+  return "session";
+}
+
+const char* exec_permission_name(harness::ExecPermission value) {
+  switch (value) {
+    case harness::ExecPermission::None:
+      return "none";
+    case harness::ExecPermission::ReadOnly:
+      return "read_only";
+    case harness::ExecPermission::Full:
+      return "full";
+  }
+  return "full";
+}
+
 nlohmann::json task_totals_json(const std::vector<task::Task>& tasks) {
   std::map<std::string, int> by_status;
   int open = 0;
@@ -583,6 +607,7 @@ class RpcPtyService {
 
 RpcDispatcher::RpcDispatcher(RpcDispatcherOptions options)
     : options_(std::move(options)),
+      harness_registry_(options_.harness_registry),
       sessions_([&]() {
         supervisor::SessionManagerOptions session_options;
         session_options.data_dir = options_.data_dir;
@@ -606,6 +631,11 @@ RpcDispatcher::RpcDispatcher(RpcDispatcherOptions options)
       [this](const std::string& type, nlohmann::json params) {
         emit_event(type, std::move(params));
       });
+
+  if (harness_registry_.size() == 0) {
+    harness_registry_ = harness::HarnessRegistry::load(
+        {options_.data_dir, options_.workspace, true}, &harness_errors_);
+  }
 
   std::string error;
   tasks_.initialize(&error);
@@ -729,6 +759,14 @@ void RpcDispatcher::register_methods() {
                   [this](const auto& p) { return session_pin(p); });
   register_method("session.status",
                   [this](const auto& p) { return session_set_status(p); });
+  register_method("session.harness.get",
+                  [this](const auto& p) { return session_harness_get(p); });
+  register_method("session.harness.set",
+                  [this](const auto& p) { return session_harness_set(p); });
+
+  // harness.*
+  register_method("harness.list",
+                  [this](const auto& p) { return harness_list(p); });
 
   // port.*
   register_method("port.list",
@@ -771,6 +809,8 @@ void RpcDispatcher::register_methods() {
   // agent.*
   register_method("agent.prompt",
                   [this](const auto& p) { return agent_prompt(p); });
+  register_method("session.topic_shift.resolve",
+                  [this](const auto& p) { return topic_shift_resolve(p); });
   register_method("agent.steer", [this](const auto& p) {
     return agent_control("steer", p);
   });
@@ -1398,6 +1438,125 @@ nlohmann::json RpcDispatcher::session_set_status(
   return {{"sessionId", id}, {"status", status}};
 }
 
+nlohmann::json RpcDispatcher::session_harness_get(
+    const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = session_id_param(params);
+  if (id.empty()) {
+    fail(ErrorCode::InvalidParams, "sessionId is required");
+  }
+  std::string error;
+  const auto loaded = load_session(id, &error);
+  if (!loaded.has_value()) {
+    fail(ErrorCode::NotFound,
+         error.empty() ? "session not found: " + id : error);
+  }
+  const std::string leaf = param_string(params, "leaf");
+  const std::string target =
+      leaf.empty() ? loaded->active_leaf() : leaf;
+  const std::string effective = session::effective_harness(*loaded, leaf);
+
+  std::string source = "default";
+  std::string entry_id;
+  const std::vector<std::string> path = loaded->path_to(target);
+  for (auto it = path.rbegin(); it != path.rend(); ++it) {
+    const session::SessionEntry* entry = loaded->find(*it);
+    if (entry != nullptr && entry->type == session::EntryType::HarnessChange) {
+      source = "change";
+      entry_id = entry->id();
+      break;
+    }
+  }
+  if (source == "default" && !loaded->header().harness.empty()) {
+    source = "header";
+  }
+  return {{"sessionId", id},
+          {"harness", effective},
+          {"source", source},
+          {"entryId", entry_id},
+          {"leaf", target}};
+}
+
+nlohmann::json RpcDispatcher::session_harness_set(
+    const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = session_id_param(params);
+  if (id.empty()) {
+    fail(ErrorCode::InvalidParams, "sessionId is required");
+  }
+  const std::string harness_id = require_string(params, "harness");
+  if (harness_registry_.size() > 0 &&
+      harness_registry_.find(harness_id) == nullptr) {
+    fail(ErrorCode::InvalidParams, "unknown harness: " + harness_id,
+         {{"harness", harness_id}});
+  }
+  const std::string reason = param_string(params, "reason", "user");
+  std::string error;
+  auto loaded = load_session(id, &error);
+  if (!loaded.has_value()) {
+    fail(ErrorCode::NotFound,
+         error.empty() ? "session not found: " + id : error);
+  }
+  const std::string previous =
+      session::effective_harness(*loaded, loaded->active_leaf());
+  const std::string entry_id =
+      loaded->append_harness_change(harness_id, previous, reason);
+  if (!loaded->save(&error)) {
+    fail(ErrorCode::ApplicationError,
+         error.empty() ? "failed to save session" : error);
+  }
+
+  // A harness change only takes effect at the next turn boundary, so an
+  // active run reports pending instead of failing.
+  bool pending = false;
+  if (agent_ != nullptr) {
+    const nlohmann::json status = agent_->status();
+    const std::string running_session = status.value("sessionId", std::string());
+    pending = status.value("running", false) &&
+              (running_session.empty() || running_session == id);
+  }
+  emit_event("session.harness_changed",
+             {{"sessionId", id},
+              {"harness", harness_id},
+              {"previous", previous},
+              {"reason", reason},
+              {"pending", pending}});
+  return {{"sessionId", id},
+          {"harness", harness_id},
+          {"previous", previous},
+          {"pending", pending},
+          {"entryId", entry_id}};
+}
+
+nlohmann::json RpcDispatcher::harness_list(const nlohmann::json& params) {
+  (void)params;
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  nlohmann::json items = nlohmann::json::array();
+  for (const auto* definition : harness_registry_.list()) {
+    items.push_back(
+        {{"id", definition->id},
+         {"label", definition->label},
+         {"driver", definition->driver},
+         {"modelRole", definition->model_role},
+         {"tools",
+          {{"allow", definition->tools.allow},
+           {"deny", definition->tools.deny}}},
+         {"permissions",
+          {{"write", write_permission_name(definition->permissions.write)},
+           {"writeScope", definition->permissions.write_scope},
+           {"exec", exec_permission_name(definition->permissions.exec)}}},
+         {"context",
+          {{"brief", definition->context.brief},
+           {"foreignToolBlocks", definition->context.foreign_tool_blocks},
+           {"topicShift", definition->context.topic_shift}}},
+         {"ui",
+          {{"color", definition->ui.color},
+           {"icon", definition->ui.icon},
+           {"order", definition->ui.order}}}});
+  }
+  return {{"harnesses", std::move(items)}, {"errors", harness_errors_}};
+}
+
 nlohmann::json RpcDispatcher::session_manage(const std::string& action,
                                              nlohmann::json params) {
   std::lock_guard<std::mutex> guard(state_mutex_);
@@ -1421,6 +1580,14 @@ nlohmann::json RpcDispatcher::session_manage(const std::string& action,
   if (!params.contains("sessionId") && action != "create" &&
       action != "plan" && !default_session_id_.empty()) {
     params["sessionId"] = default_session_id_;
+  }
+
+  const std::string harness_id =
+      action == "create" ? param_string(params, "harness") : std::string();
+  if (!harness_id.empty() && harness_registry_.size() > 0 &&
+      harness_registry_.find(harness_id) == nullptr) {
+    fail(ErrorCode::InvalidParams, "unknown harness: " + harness_id,
+         {{"harness", harness_id}});
   }
 
   auto request = supervisor::SessionManageRequest::from_json(params);
@@ -1448,6 +1615,16 @@ nlohmann::json RpcDispatcher::session_manage(const std::string& action,
 
   if (action == "create" && !result.session_id.empty()) {
     default_session_id_ = result.session_id;
+    if (!harness_id.empty()) {
+      // SessionManager keeps an in-memory copy of every session, so the
+      // harness header must be updated there as well (not only on disk).
+      std::string harness_error;
+      if (sessions_.set_harness(result.session_id, harness_id, &harness_error)) {
+        result.data["harness"] = harness_id;
+      } else {
+        result.data["harnessError"] = harness_error;
+      }
+    }
   }
 
   nlohmann::json event_params = {{"sessionId", result.session_id},
@@ -1747,10 +1924,13 @@ nlohmann::json RpcDispatcher::agent_prompt(const nlohmann::json& params) {
   request.session_id = id;
   request.prompt = require_string(params, "prompt");
   request.model = param_string(params, "model", options_.model);
+  request.model_explicit = param_has(params, "model");
+  request.harness = param_string(params, "harness");
   request.provider = param_string(params, "provider");
   request.api_key_spec = param_string(params, "apiKeySpec");
   request.max_turns = param_int(params, "maxTurns", 0);
   request.run_id = param_string(params, "runId");
+  request.skip_topic_check = param_bool(params, "skipTopicCheck", false);
   if (params.contains("allowedDirs") && params["allowedDirs"].is_array()) {
     for (const auto& item : params["allowedDirs"]) {
       if (item.is_string() && !item.get<std::string>().empty()) {
@@ -1862,6 +2042,76 @@ nlohmann::json RpcDispatcher::agent_prompt(const nlohmann::json& params) {
     return false;
   };
 
+  // Topic-shift check (harness-switching spec §6.4): the agent service decides
+  // whether this prompt looks like a different topic. When it proposes a new
+  // session the prompt is NOT run; the caller resolves the proposal with
+  // session.topic_shift.resolve.
+  if (!request.skip_topic_check) {
+    topic::TopicProposal proposal;
+    std::string topic_error;
+    if (agent_->check_topic_shift(request, &proposal, &topic_error)) {
+      if (proposal.title.empty()) {
+        proposal.title = "New topic";
+      }
+      if (proposal.harness.empty()) {
+        proposal.harness = "coding";
+      }
+      if (proposal.prompt.empty()) {
+        proposal.prompt = request.prompt;
+      }
+      nlohmann::json proposal_json;
+      {
+        std::lock_guard<std::mutex> guard(topic_mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = topic_proposals_.begin(); it != topic_proposals_.end();) {
+          if (now - it->second.created_at > std::chrono::minutes(30)) {
+            it = topic_proposals_.erase(it);
+          } else {
+            ++it;
+          }
+        }
+        proposal.id = "topic-" + std::to_string(++topic_proposal_seq_);
+        topic_proposals_[proposal.id] = TopicProposalState{
+            proposal, request, now};
+        proposal_json = {{"proposalId", proposal.id},
+                         {"title", proposal.title},
+                         {"harness", proposal.harness},
+                         {"confidence", proposal.confidence},
+                         {"prompt", proposal.prompt}};
+      }
+      emit_event("session.topic_shift_proposed",
+                 {{"sessionId", id}, {"proposal", proposal_json}});
+      return {{"status", "topic_shift_proposed"},
+              {"proposal", std::move(proposal_json)}};
+    }
+  }
+
+  return run_agent_prompt(request);
+}
+
+nlohmann::json RpcDispatcher::run_agent_prompt(
+    const AgentPromptRequest& request) {
+  if (agent_ == nullptr) {
+    fail(ErrorCode::Unsupported, "agent runtime is not configured");
+  }
+  const std::string id = request.session_id;
+  if (!request.harness.empty()) {
+    std::string harness_error;
+    const auto before = load_session(id, &harness_error);
+    if (before.has_value()) {
+      const std::string previous =
+          session::effective_harness(*before, before->active_leaf());
+      if (previous != request.harness) {
+        emit_event("session.harness_changed",
+                   {{"sessionId", id},
+                    {"harness", request.harness},
+                    {"previous", previous},
+                    {"reason", "user"},
+                    {"pending", false}});
+      }
+    }
+  }
+
   std::string error;
   const nlohmann::json result = agent_->prompt(
       request,
@@ -1873,6 +2123,118 @@ nlohmann::json RpcDispatcher::agent_prompt(const nlohmann::json& params) {
     fail(ErrorCode::ApplicationError,
          error.empty() ? "agent prompt failed" : error);
   }
+  return result;
+}
+
+nlohmann::json RpcDispatcher::topic_shift_resolve(
+    const nlohmann::json& params) {
+  if (agent_ == nullptr) {
+    fail(ErrorCode::Unsupported, "agent runtime is not configured");
+  }
+  const std::string proposal_id = require_string(params, "proposalId");
+  const bool accept = param_bool(params, "accept", false);
+
+  TopicProposalState state;
+  {
+    std::lock_guard<std::mutex> guard(topic_mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = topic_proposals_.begin(); it != topic_proposals_.end();) {
+      if (now - it->second.created_at > std::chrono::minutes(30)) {
+        it = topic_proposals_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    const auto found = topic_proposals_.find(proposal_id);
+    if (found == topic_proposals_.end()) {
+      fail(ErrorCode::NotFound,
+           "topic shift proposal not found or expired: " + proposal_id,
+           {{"proposalId", proposal_id}});
+    }
+    state = found->second;
+    topic_proposals_.erase(found);
+  }
+
+  const std::string parent_id = state.request.session_id;
+  std::string parent_error;
+  auto parent = load_session(parent_id, &parent_error);
+  if (!parent.has_value()) {
+    fail(ErrorCode::NotFound,
+         parent_error.empty() ? "session not found: " + parent_id
+                              : parent_error,
+         {{"sessionId", parent_id}});
+  }
+  const std::string parent_summary = topic::recent_summary(*parent);
+
+  if (!accept) {
+    agent_->note_topic_shift_rejected(parent_id);
+    AgentPromptRequest in_place = state.request;
+    in_place.skip_topic_check = true;
+    nlohmann::json result = run_agent_prompt(in_place);
+    result["accepted"] = false;
+    result["proposalId"] = proposal_id;
+    return result;
+  }
+
+  // Make sure SessionManager knows the parent so the child keeps the
+  // parentSessionId link and inherits the project/depth.
+  {
+    std::lock_guard<std::mutex> guard(state_mutex_);
+    if (sessions_.node(parent_id) == nullptr) {
+      sessions_.attach_root(std::move(*parent), "topic shift parent");
+    }
+  }
+
+  nlohmann::json create_params = {{"purpose", state.proposal.title},
+                                  {"parentSessionId", parent_id}};
+  if (!state.proposal.harness.empty()) {
+    create_params["harness"] = state.proposal.harness;
+  }
+  const nlohmann::json created = session_manage("create", create_params);
+  const std::string child_id = created.value("sessionId", std::string());
+  if (child_id.empty()) {
+    fail(ErrorCode::ApplicationError,
+         "failed to create the topic shift child session");
+  }
+
+  // SessionManager tracks the parent in its graph; also stamp it on the child
+  // header so loaders that only read the file see the relationship.
+  {
+    auto child_session = load_session(child_id, &parent_error);
+    if (child_session.has_value() &&
+        child_session->header().parentSessionId != parent_id) {
+      child_session->header().parentSessionId = parent_id;
+      std::string save_error;
+      child_session->save(&save_error);
+    }
+  }
+
+  // Parent entry pointing at the child (session_output-style label). Load from
+  // disk so a just-finished agent run in the parent is never clobbered by a
+  // stale SessionManager copy.
+  {
+    auto parent_session = load_session(parent_id, &parent_error);
+    if (parent_session.has_value()) {
+      parent_session->append_label(child_id,
+                                   "topic_shift: " + state.proposal.title);
+      std::string save_error;
+      parent_session->save(&save_error);
+    }
+  }
+
+  AgentPromptRequest child = state.request;
+  child.session_id = child_id;
+  child.harness.clear();
+  child.skip_topic_check = true;
+  child.ephemeral_context = parent_summary;
+  if (!state.proposal.prompt.empty()) {
+    child.prompt = state.proposal.prompt;
+  }
+  nlohmann::json result = run_agent_prompt(child);
+  result["accepted"] = true;
+  result["proposalId"] = proposal_id;
+  result["parentSessionId"] = parent_id;
+  result["childSessionId"] = child_id;
   return result;
 }
 

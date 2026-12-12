@@ -423,6 +423,13 @@ void test_compactor_mechanical_only_skips_llm() {
   CHECK(outcome.tokens_before > outcome.tokens_after);
   CHECK_EQ(outcome.first_kept_entry_id, std::string("e5"));
 
+  // The harness can override keep_recent_messages per run.
+  CompactionRequest overridden = request;
+  overridden.keep_recent_messages = 1;
+  const CompactionOutcome overridden_outcome = compactor.compact(overridden);
+  CHECK(overridden_outcome.compacted);
+  CHECK_EQ(overridden_outcome.first_kept_entry_id, std::string("e6"));
+
   const std::string boiler = HybridCompactor::strip_boilerplate(
       "[INFO] drop me\nkeep me\n[DEBUG] drop too\n");
   CHECK(boiler.find("drop me") == std::string::npos);

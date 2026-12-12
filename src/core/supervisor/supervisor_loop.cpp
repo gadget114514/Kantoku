@@ -7,6 +7,8 @@
 #include <thread>
 #include <utility>
 
+#include "core/supervisor/tool_set.h"
+
 namespace kantoku::supervisor {
 namespace {
 
@@ -22,6 +24,20 @@ std::string json_string(const nlohmann::json& value, const char* key) {
     return {};
   }
   return value.at(key).get<std::string>();
+}
+
+std::vector<std::string> json_strings(const nlohmann::json& value,
+                                      const char* key) {
+  std::vector<std::string> result;
+  if (!value.is_object() || !value.contains(key) || !value.at(key).is_array()) {
+    return result;
+  }
+  for (const auto& item : value.at(key)) {
+    if (item.is_string()) {
+      result.push_back(item.get<std::string>());
+    }
+  }
+  return result;
 }
 
 std::string elapsed_label(std::int64_t started_ms) {
@@ -124,6 +140,17 @@ SupervisorLoop::SupervisorLoop(SupervisorLoopDeps deps,
       options_(std::move(options)),
       limits_(limits),
       guard_(ExecGuardOptions{15000, 30000, limits.max_consecutive_investigation}) {
+  if (options_.harness.has_value()) {
+    if (options_.harness->permissions.write != harness::WritePermission::None) {
+      policy_.set("write", PolicyDecision::Allow,
+                  "scoped supervisor file editing");
+      policy_.set("edit", PolicyDecision::Allow,
+                  "scoped supervisor file editing");
+    }
+    policy_.set("wait", PolicyDecision::Allow,
+                "waiting on dispatched work is blocking, not polling");
+    policy_.set("status", PolicyDecision::Allow, "read-only work status");
+  }
   hancho_ = deps_.hancho;
   if (hancho_ == nullptr) {
     hancho::HanchoSettings settings = hancho::resolve_hancho_settings(
@@ -157,7 +184,17 @@ void SupervisorLoop::follow_up(std::string text) {
 }
 
 std::string SupervisorLoop::build_system_prompt() const {
-  std::string prompt = kDefaultSystemPrompt;
+  std::string prompt;
+  if (options_.harness.has_value() &&
+      !options_.harness->system_prefix.empty()) {
+    prompt = options_.harness->system_prefix;
+    if (!options_.system_prompt.empty()) {
+      prompt += "\n";
+      prompt += options_.system_prompt;
+    }
+    return prompt;
+  }
+  prompt = kDefaultSystemPrompt;
   if (!options_.system_prompt.empty()) {
     prompt += "\n";
     prompt += options_.system_prompt;
@@ -166,6 +203,194 @@ std::string SupervisorLoop::build_system_prompt() const {
     prompt += "\nWorkspace: " + options_.workspace.string() + "\n";
   }
   return prompt;
+}
+
+std::vector<llm::LlmTool> SupervisorLoop::harness_tool_definitions() const {
+  std::vector<llm::LlmTool> result;
+  if (!options_.harness.has_value()) {
+    return result;
+  }
+  for (const auto& definition : options_.harness->tools.definitions()) {
+    if (options_.harness->permissions.write_scope_empty &&
+        (definition.name == "write" || definition.name == "edit")) {
+      continue;
+    }
+    result.push_back(definition);
+  }
+  for (const auto& definition : supervisor_tool_definitions()) {
+    if (definition.name != "wait" && definition.name != "status") {
+      continue;
+    }
+    const bool exists =
+        std::any_of(result.begin(), result.end(),
+                    [&](const llm::LlmTool& tool) {
+                      return tool.name == definition.name;
+                    });
+    if (!exists) {
+      result.push_back(definition);
+    }
+  }
+  return result;
+}
+
+ProtocolSchema SupervisorLoop::protocol_schema() const {
+  if (options_.harness.has_value()) {
+    return supervisor_protocol_schema(
+        options_.harness->permissions.write != harness::WritePermission::None &&
+        !options_.harness->permissions.write_scope_empty);
+  }
+  ProtocolSchema protocol;
+  if (hancho_ != nullptr && hancho_->enabled()) {
+    protocol.allowed_tools.push_back("taskqueue_wait");
+    protocol.allowed_tools.push_back("bt_wait");
+    protocol.allowed_tools.push_back("hancho_query");
+  }
+  return protocol;
+}
+
+IWorkBackend* SupervisorLoop::select_backend(const std::string& requested,
+                                             std::string* error) const {
+  return select_work_backend(deps_.work_backends, requested, error);
+}
+
+std::string SupervisorLoop::execute_work_tool(
+    const std::string& name, const nlohmann::json& arguments) {
+  if (name == "dispatch") {
+    DispatchRequest request;
+    request.backend = json_string(arguments, "backend");
+    request.goal = json_string(arguments, "goal");
+    request.title = json_string(arguments, "title");
+    request.queue = json_string(arguments, "queue");
+    request.bt = json_string(arguments, "bt");
+    request.worker = json_string(arguments, "worker");
+    request.model = json_string(arguments, "model");
+    request.session_id = options_.current_session_id;
+    request.task_ids = json_strings(arguments, "taskIds");
+
+    std::string error;
+    IWorkBackend* backend = select_backend(request.backend, &error);
+    if (backend == nullptr) {
+      return "ERROR (backend_unavailable): " + error;
+    }
+    const WorkRef ref = backend->dispatch(request, &error);
+    if (ref.id.empty()) {
+      return "ERROR (dispatch_failed): " +
+             (error.empty() ? "the backend started no work" : error);
+    }
+    dispatched_refs_.push_back(ref);
+    return "DISPATCHED [" + ref.backend + "] " + ref.id;
+  }
+
+  if (name == "wait") {
+    int timeout_sec = 0;
+    if (arguments.is_object() && arguments.contains("timeout_sec") &&
+        arguments.at("timeout_sec").is_number()) {
+      timeout_sec = arguments.at("timeout_sec").get<int>();
+    }
+    if (timeout_sec <= 0) {
+      return "ERROR (invalid_arguments): wait requires a positive timeout_sec";
+    }
+    std::vector<std::string> ids = json_strings(arguments, "ids");
+    const std::string requested = json_string(arguments, "backend");
+
+    std::vector<WorkRef> refs;
+    for (const auto& ref : dispatched_refs_) {
+      if (!requested.empty() && ref.backend != requested) {
+        continue;
+      }
+      if (!ids.empty() &&
+          std::find(ids.begin(), ids.end(), ref.id) == ids.end()) {
+        continue;
+      }
+      refs.push_back(ref);
+    }
+    if (refs.empty()) {
+      return "No matching dispatched work to wait for.";
+    }
+
+    std::vector<SupervisorEvent> events;
+    for (std::size_t index = 0; index < deps_.work_backends.size(); ++index) {
+      IWorkBackend* backend = deps_.work_backends[index];
+      if (backend == nullptr) {
+        continue;
+      }
+      std::vector<WorkRef> group;
+      for (const auto& ref : refs) {
+        if (ref.backend == backend->name()) {
+          group.push_back(ref);
+        }
+      }
+      if (group.empty()) {
+        continue;
+      }
+      const auto part = backend->wait(group, timeout_sec * 1000);
+      events.insert(events.end(), part.begin(), part.end());
+    }
+
+    if (events.empty()) {
+      return "WAIT TIMEOUT after " + std::to_string(timeout_sec) +
+             "s; no completion event arrived.";
+    }
+    std::ostringstream out;
+    for (std::size_t index = 0; index < events.size(); ++index) {
+      if (index > 0) {
+        out << "\n";
+      }
+      out << format_event(events[index]);
+    }
+    return out.str();
+  }
+
+  if (name == "status") {
+    std::string id = json_string(arguments, "id");
+    const std::string requested = json_string(arguments, "backend");
+    std::vector<WorkRef> refs;
+    if (id.empty()) {
+      refs = dispatched_refs_;
+    } else {
+      for (const auto& ref : dispatched_refs_) {
+        if (ref.id == id) {
+          refs.push_back(ref);
+        }
+      }
+      if (refs.empty() && !requested.empty()) {
+        refs.push_back(WorkRef{requested, id});
+      }
+    }
+    if (!requested.empty()) {
+      refs.erase(std::remove_if(refs.begin(), refs.end(),
+                                [&](const WorkRef& ref) {
+                                  return ref.backend != requested;
+                                }),
+                 refs.end());
+    }
+    if (refs.empty()) {
+      return "No matching dispatched work.";
+    }
+    std::ostringstream out;
+    for (std::size_t index = 0; index < refs.size(); ++index) {
+      const WorkRef& ref = refs[index];
+      IWorkBackend* backend = select_backend(ref.backend, nullptr);
+      if (backend == nullptr) {
+        continue;
+      }
+      const WorkStatus status = backend->status(ref);
+      if (index > 0) {
+        out << "\n";
+      }
+      out << "[" << ref.backend << "] " << ref.id
+          << " state=" << status.state;
+      if (!status.report_status.empty()) {
+        out << " report=" << status.report_status;
+      }
+      if (!status.summary.empty()) {
+        out << ": " << status.summary;
+      }
+    }
+    return out.str();
+  }
+
+  return "ERROR (unknown_tool): " + name;
 }
 
 std::string SupervisorLoop::render_brief() const {
@@ -344,6 +569,13 @@ std::string SupervisorLoop::execute_tool(const std::string& name,
   if (deps_.tools == nullptr) {
     return "ERROR (tool_unavailable): no tools are registered";
   }
+  if (options_.harness.has_value() &&
+      (name == "write" || name == "edit") &&
+      (options_.harness->permissions.write == harness::WritePermission::None ||
+       options_.harness->permissions.write_scope_empty)) {
+    return "ERROR (policy_denied): the supervisor harness does not allow "
+           "file writes";
+  }
 
   PolicyContext context;
   context.current_session_id = options_.current_session_id;
@@ -416,6 +648,7 @@ std::string SupervisorLoop::execute_tool(const std::string& name,
   }
 
   if (hancho_ != nullptr && hancho_->enabled() &&
+      !options_.harness.has_value() &&
       (name == "taskqueue_wait" || name == "bt_wait" ||
        name == "hancho_query")) {
     try {
@@ -424,6 +657,16 @@ std::string SupervisorLoop::execute_tool(const std::string& name,
       return "ERROR (hancho_error): " + std::string(exception.what()) +
              "\nnext_actions: check the arguments, then retry";
     }
+  }
+
+  if (name == "wait" || name == "status") {
+    if (deps_.work_backends.empty()) {
+      return "ERROR (tool_unavailable): no work backend is configured";
+    }
+    return execute_work_tool(name, arguments);
+  }
+  if (name == "dispatch" && !deps_.work_backends.empty()) {
+    return execute_work_tool(name, arguments);
   }
 
   // One Design-role turn for plan / port proposals (design §6.0).  The design
@@ -519,6 +762,16 @@ std::string SupervisorLoop::execute_tool(const std::string& name,
   tool_context.workspace = options_.workspace;
   tool_context.data_dir = options_.data_dir;
   tool_context.session_id = options_.current_session_id;
+  if (options_.harness.has_value()) {
+    tool_context.allowed_read_dirs = options_.harness->permissions.read_dirs;
+    tool_context.allowed_write_dirs = options_.harness->permissions.write_dirs;
+    tool_context.denied_dirs = options_.harness->permissions.denied_dirs;
+    if (!options_.harness->permissions.allow_outside_path) {
+      tool_context.approve_outside_path =
+          [](const std::string&, const std::filesystem::path&,
+             const std::string&) { return false; };
+    }
+  }
   const tools::ToolResult result =
       deps_.tools->invoke(name, arguments, tool_context);
   std::string observation =
@@ -843,7 +1096,12 @@ SupervisorLoopResult SupervisorLoop::run() {
   while (true) {
     sync_hancho_tasks();
     drain_steering();
-    if (turns_ >= limits_.max_turns) {
+    if (options_.harness.has_value()) {
+      const int max_turns = options_.harness->loop.max_turns;
+      if (max_turns > 0 && turns_ >= max_turns) {
+        return finish(SupervisorStopReason::MaxTurns, "max turns reached");
+      }
+    } else if (turns_ >= limits_.max_turns) {
       return finish(SupervisorStopReason::MaxTurns, "max turns reached");
     }
     if (limits_.max_budget_tokens > 0 &&
@@ -861,17 +1119,21 @@ SupervisorLoopResult SupervisorLoop::run() {
     SupervisorPrompt prompt;
     prompt.system = build_system_prompt();
     prompt.model = options_.model;
-    if (deps_.tools != nullptr) {
-      prompt.tools = deps_.tools->definitions();
-    }
-    for (auto& definition : hancho_tool_definitions()) {
-      const bool exists =
-          std::any_of(prompt.tools.begin(), prompt.tools.end(),
-                      [&](const llm::LlmTool& tool) {
-                        return tool.name == definition.name;
-                      });
-      if (!exists) {
-        prompt.tools.push_back(std::move(definition));
+    if (options_.harness.has_value()) {
+      prompt.tools = harness_tool_definitions();
+    } else {
+      if (deps_.tools != nullptr) {
+        prompt.tools = deps_.tools->definitions();
+      }
+      for (auto& definition : hancho_tool_definitions()) {
+        const bool exists =
+            std::any_of(prompt.tools.begin(), prompt.tools.end(),
+                        [&](const llm::LlmTool& tool) {
+                          return tool.name == definition.name;
+                        });
+        if (!exists) {
+          prompt.tools.push_back(std::move(definition));
+        }
       }
     }
     prompt.messages = messages_;
@@ -927,12 +1189,7 @@ SupervisorLoopResult SupervisorLoop::run() {
       messages_.push_back({"assistant", assistant_text, {}, {}});
     }
 
-    ProtocolSchema protocol;
-    if (hancho_ != nullptr && hancho_->enabled()) {
-      protocol.allowed_tools.push_back("taskqueue_wait");
-      protocol.allowed_tools.push_back("bt_wait");
-      protocol.allowed_tools.push_back("hancho_query");
-    }
+    ProtocolSchema protocol = protocol_schema();
     const ProtocolParseResult parsed =
         parse_supervisor_response(response, protocol);
     if (!parsed.ok) {
@@ -962,7 +1219,8 @@ SupervisorLoopResult SupervisorLoop::run() {
     const SupervisorAction& action = parsed.action;
     const std::string signature = action_signature(action);
     const bool blocking_wait =
-        action.tool_name == "taskqueue_wait" || action.tool_name == "bt_wait";
+        action.tool_name == "taskqueue_wait" || action.tool_name == "bt_wait" ||
+        action.tool_name == "wait";
     if (blocking_wait) {
       last_signature_.clear();
       same_action_count_ = 0;
@@ -972,7 +1230,11 @@ SupervisorLoopResult SupervisorLoop::run() {
       last_signature_ = signature;
       same_action_count_ = 1;
     }
-    if (same_action_count_ >= limits_.max_consecutive_same_action) {
+    const int max_same_action =
+        options_.harness.has_value()
+            ? options_.harness->loop.max_consecutive_same_action
+            : limits_.max_consecutive_same_action;
+    if (max_same_action > 0 && same_action_count_ >= max_same_action) {
       return finish(SupervisorStopReason::RepeatedAction,
                     "the same action was repeated " +
                         std::to_string(same_action_count_) + " times");

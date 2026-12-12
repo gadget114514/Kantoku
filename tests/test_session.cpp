@@ -56,10 +56,10 @@ void test_entry_type_roundtrip() {
 
   const std::vector<EntryType> types = {
       EntryType::Session,       EntryType::Message,     EntryType::ModelChange,
-      EntryType::Compaction,    EntryType::BranchSummary, EntryType::ProjectMove,
-      EntryType::ParentChange,  EntryType::SessionInput, EntryType::SessionOutput,
-      EntryType::ContextEdit,   EntryType::TaskLink,    EntryType::Usage,
-      EntryType::Label,
+      EntryType::HarnessChange, EntryType::Compaction,  EntryType::BranchSummary,
+      EntryType::ProjectMove,   EntryType::ParentChange, EntryType::SessionInput,
+      EntryType::SessionOutput, EntryType::ContextEdit, EntryType::TaskLink,
+      EntryType::Usage,         EntryType::Label,
   };
   for (const EntryType type : types) {
     CHECK(entry_type_from_string(entry_type_name(type)) == type);
@@ -69,9 +69,10 @@ void test_entry_type_roundtrip() {
 void test_serialize_all_entry_types() {
   const auto dir = unique_dir("roundtrip");
   const std::vector<std::string> types = {
-      "message",      "model_change",  "compaction", "branch_summary",
-      "project_move", "parent_change", "session_input", "session_output",
-      "context_edit", "task_link",     "usage",      "label",
+      "message",      "model_change",  "harness_change", "compaction",
+      "branch_summary", "project_move", "parent_change",  "session_input",
+      "session_output", "context_edit", "task_link",       "usage",
+      "label",
   };
 
   int index = 0;
@@ -291,6 +292,68 @@ void test_append_only_incremental_write() {
   CHECK(after.find(entry) != std::string::npos);
 }
 
+void test_effective_harness_and_header() {
+  using kantoku::session::effective_harness;
+
+  Session session = make_session("sess_harness");
+  // No header value and no change entries: coding is the default.
+  CHECK_EQ(effective_harness(session), std::string("coding"));
+
+  session.header().harness = "design";
+  CHECK_EQ(effective_harness(session), std::string("design"));
+
+  const std::string message = session.append_message("user", "hello");
+  const std::string change =
+      session.append_harness_change("coding", "design", "user");
+  CHECK_EQ(effective_harness(session), std::string("coding"));
+  // The change entry is state, not a message.
+  const auto context = session.build_context();
+  CHECK(!has_item(context, change));
+  CHECK(has_item(context, message));
+
+  // A branch from before the change keeps the header default.
+  CHECK(session.set_active_leaf(message));
+  const std::string branch_message = session.append_message("user", "branch");
+  CHECK_EQ(effective_harness(session), std::string("design"));
+  CHECK_EQ(effective_harness(session, message), std::string("design"));
+  CHECK_EQ(effective_harness(session, branch_message),
+           std::string("design"));
+  CHECK_EQ(effective_harness(session, change), std::string("coding"));
+
+  // Nearest change wins when the path has several.
+  const std::string second =
+      session.append_harness_change("supervisor", "design", "user");
+  CHECK_EQ(effective_harness(session), std::string("supervisor"));
+  CHECK_EQ(effective_harness(session, second), std::string("supervisor"));
+  CHECK_EQ(effective_harness(session, branch_message),
+           std::string("design"));
+}
+
+void test_header_harness_roundtrip() {
+  const auto dir = unique_dir("harness_header");
+  Session session = make_session("sess_header");
+  session.header().harness = "design";
+  session.append_message("user", "hi");
+  const auto path = dir / "with_harness.jsonl";
+  CHECK(session.save(path));
+
+  const auto loaded = Session::load(path);
+  CHECK(loaded.has_value());
+  CHECK_EQ(loaded->header().harness, std::string("design"));
+
+  // Old files without the field still load and fall back to coding.
+  const auto legacy_path = dir / "legacy.jsonl";
+  {
+    std::ofstream stream(legacy_path, std::ios::binary);
+    stream << R"({"type":"session","version":1,"id":"sess_legacy","title":"old","cwd":".","createdAt":"2026-01-01T00:00:00Z"})"
+           << "\n";
+  }
+  const auto legacy = Session::load(legacy_path);
+  CHECK(legacy.has_value());
+  CHECK(legacy->header().harness.empty());
+  CHECK_EQ(kantoku::session::effective_harness(*legacy), std::string("coding"));
+}
+
 }  // namespace
 
 int run_session_tests() {
@@ -304,5 +367,7 @@ int run_session_tests() {
   test_fork_clone_branch_to_new_file();
   test_session_path_layout();
   test_append_only_incremental_write();
+  test_effective_harness_and_header();
+  test_header_harness_roundtrip();
   return kantoku_test::failures();
 }

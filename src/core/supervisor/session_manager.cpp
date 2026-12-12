@@ -171,6 +171,7 @@ SessionManageRequest SessionManageRequest::from_json(
   request.target_project_id = json_string(arguments, "targetProjectId");
   request.title = json_string(arguments, "title");
   request.goal = json_string(arguments, "goal");
+  request.harness = json_string(arguments, "harness");
   request.status = json_string(arguments, "status");
   request.message = json_string(arguments, "message");
   request.from_port = json_string(arguments, "fromPort");
@@ -628,6 +629,9 @@ SessionManageResult SessionManager::create(
   session::Session created =
       session::Session::create_in(options_.data_dir, request.purpose,
                                   options_.workspace.string(), header_project);
+  if (!request.harness.empty()) {
+    created.header().harness = request.harness;
+  }
 
   SessionNodeInfo info;
   info.id = created.header().id;
@@ -713,9 +717,22 @@ SessionManageResult SessionManager::create(
   return result;
 }
 
+bool SessionManager::set_harness(const std::string& id,
+                                 const std::string& harness,
+                                 std::string* error) {
+  const auto it = sessions_.find(id);
+  if (it == sessions_.end()) {
+    if (error != nullptr) {
+      *error = "session not found: " + id;
+    }
+    return false;
+  }
+  it->second.header().harness = harness;
+  return it->second.save(error);
+}
+
 SessionManageResult SessionManager::fork(
-    const SessionManageRequest& request, const std::string& actor) {
-  SessionManageResult result;
+    const SessionManageRequest& request, const std::string& actor) {  SessionManageResult result;
   const std::string source_id =
       request.session_id.empty() ? current_session_id_ : request.session_id;
   const auto* source = node(source_id);

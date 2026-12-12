@@ -170,6 +170,15 @@ export function entryToModel(entry) {
         meta: entry.reasoning || "",
         ts: entry.ts || "",
       };
+    case "harness_change":
+      return {
+        kind: "harness",
+        id: entry.id || "",
+        previous: String(entry.previous || ""),
+        harness: String(entry.harness || ""),
+        reason: String(entry.reason || ""),
+        ts: entry.ts || "",
+      };
     case "usage":
       return {
         kind: "usage",

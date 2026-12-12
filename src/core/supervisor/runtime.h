@@ -42,6 +42,14 @@ struct DispatchRequest {
   std::vector<std::string> task_ids;
   std::string worker;
   std::string model;
+  // Work-backend dispatch (harness-switching spec §5.5). The session and
+  // Hancho backends read the fields they support and ignore the rest.
+  std::string backend;     // "session" | "hancho" (empty = default)
+  std::string goal;        // worker instructions when no task ids are given
+  std::string title;       // task / child session title
+  std::string queue;       // Hancho jobs file (taskqueue add --file)
+  std::string bt;          // Hancho behavior tree file (bt start --file)
+  std::string session_id;  // parent (supervisor) session id
 };
 
 enum class SupervisorEventKind {

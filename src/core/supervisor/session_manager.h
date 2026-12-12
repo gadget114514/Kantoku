@@ -57,6 +57,7 @@ struct SessionManageRequest {
   std::string target_project_id;
   std::string title;
   std::string goal;
+  std::string harness;
   std::string status;
   std::string message;
   std::string from_port;
@@ -106,6 +107,10 @@ class SessionManager {
   const std::map<std::string, SessionNodeInfo>& nodes() const { return nodes_; }
   const SessionNodeInfo* node(const std::string& id) const;
   std::optional<session::Session> session(const std::string& id) const;
+  // Updates the in-memory copy (and the file) after the harness header of a
+  // session changed outside SessionManager::handle.
+  bool set_harness(const std::string& id, const std::string& harness,
+                   std::string* error = nullptr);
   bool is_descendant(const std::string& ancestor, const std::string& node) const;
   int depth(const std::string& id) const;
   std::string current_session_id() const { return current_session_id_; }

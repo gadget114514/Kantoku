@@ -15,6 +15,7 @@ enum class EntryType {
   Session,
   Message,
   ModelChange,
+  HarnessChange,
   Compaction,
   BranchSummary,
   ProjectMove,
@@ -39,6 +40,9 @@ struct SessionHeader {
   std::string createdAt;
   std::string projectId;
   std::string parentSessionId;
+  // Default harness for the session (harness-switching spec §5.1). Optional:
+  // old session files without it load fine and fall back to "coding".
+  std::string harness;
   std::vector<std::string> tags;
 
   nlohmann::json to_json() const;
@@ -130,6 +134,9 @@ class Session {
       const nlohmann::json& usage = nlohmann::json());
   std::string append_model_change(const std::string& model,
                                   const std::string& reasoning = {});
+  std::string append_harness_change(const std::string& harness,
+                                    const std::string& previous,
+                                    const std::string& reason = {});
   std::string append_compaction(const std::string& summary,
                                 const std::string& firstKeptEntryId,
                                 std::int64_t tokensBefore = 0);
@@ -182,5 +189,11 @@ class Session {
 };
 
 UsageTotals usage_from_json(const nlohmann::json& value);
+
+// Effective harness for `leaf`: the nearest harness_change on the path from
+// the leaf to the root, else the session header default, else "coding"
+// (harness-switching spec §5.1). An empty leaf uses the active leaf.
+std::string effective_harness(const Session& session,
+                              const std::string& leaf = {});
 
 }  // namespace kantoku::session

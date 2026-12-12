@@ -117,7 +117,7 @@
         </div>
         <div class="pane-body" id="panel-sessions" role="tabpanel" aria-label="Sessions">
           <div class="pane-toolbar">
-            <button type="button" class="small primary" id="new-session-button" data-i18n="left.newSession" data-i18n-title="left.newSession.title" title="フォルダ・Build/Plan モード・Provider・モデルを指定して新しいセッションを開始">+ New Session</button>
+            <button type="button" class="small primary" id="new-session-button" data-i18n="left.newSession" data-i18n-title="left.newSession.title" title="Choose folders, harness, provider and model, then start a new session">+ New Session</button>
             <button type="button" class="small ghost" id="new-project-button" data-i18n="left.newProject" data-i18n-title="left.newProject.title" title="新しいプロジェクトを作成">+ Project</button>
             <button type="button" class="small ghost attention-jump" id="attention-jump" data-i18n-title="left.attentionJump.title" title="対応が必要な次のセッションへ移動">
               ! 0
@@ -166,6 +166,19 @@
           <div class="slash-menu" id="slash-menu" role="listbox" aria-label="Slash commands" hidden></div>
           <div class="history-menu" id="history-menu" role="listbox" aria-label="Input history" hidden></div>
           <div class="composer-attachments" id="composer-attachments" hidden></div>
+          <div class="composer-harness">
+            <button
+              type="button"
+              class="harness-pill"
+              id="harness-pill"
+              aria-haspopup="menu"
+              data-i18n-title="harness.pill.title"
+              title="Switch harness (Ctrl+Shift+H)"
+            >
+              Coding
+            </button>
+            <span class="harness-pending" id="harness-pending-hint" hidden></span>
+          </div>
           <textarea
             id="composer-input"
             rows="1"

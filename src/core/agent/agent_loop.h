@@ -26,6 +26,9 @@ struct AgentRunOptions {
   std::filesystem::path workspace;
   std::filesystem::path data_dir;
   std::function<std::string()> brief_provider;
+  // Ephemeral context injected once, as the first message of the first LLM
+  // call of this run (never persisted). Used for topic-shift child handover.
+  std::string leading_brief;
   std::vector<std::filesystem::path> allowed_dirs;
   std::vector<std::filesystem::path> allowed_read_dirs;
   std::vector<std::filesystem::path> allowed_write_dirs;
@@ -110,6 +113,7 @@ class AgentLoop {
   mutable std::mutex queue_mutex_;
   std::vector<std::string> steering_;
   std::vector<std::string> followups_;
+  bool leading_brief_used_ = false;
   std::atomic<bool> abort_requested_{false};
 };
 

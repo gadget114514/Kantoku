@@ -15,6 +15,7 @@ import {
   usageSummary,
 } from "./chat-model.js";
 import { formatClock, formatTokens } from "./format.js";
+import { formatHarnessChange } from "./harness.js";
 
 function jsonBlock(value) {
   let text;
@@ -50,6 +51,7 @@ export class ChatView {
     onPrune = null,
     onEscalateAnswer = null,
     onApprovalDecide = null,
+    harnessLabel = null,
   } = {}) {
     this.timeline = timeline;
     this.onBranch = onBranch;
@@ -58,6 +60,7 @@ export class ChatView {
     this.onPrune = onPrune;
     this.onEscalateAnswer = onEscalateAnswer;
     this.onApprovalDecide = onApprovalDecide;
+    this.harnessLabel = harnessLabel;
     this.sessionId = "";
     this.header = null;
     this.stream = null;
@@ -296,6 +299,9 @@ export class ChatView {
       case "usage":
         node = this.renderUsage(model);
         break;
+      case "harness":
+        node = this.renderHarnessChange(model);
+        break;
       default:
         node = fold({
           className: "raw",
@@ -520,6 +526,61 @@ export class ChatView {
       h("span", { class: "chip", text: model.role ? `usage · ${model.role}` : "usage" }),
       h("span", { class: "usage-text", text: summary }),
     );
+  }
+
+  harnessLabelFor(id) {
+    if (this.harnessLabel) {
+      try {
+        return String(this.harnessLabel(id) || id || "");
+      } catch {
+        // Fall through to the plain id.
+      }
+    }
+    const key = String(id || "");
+    return key ? key.charAt(0).toUpperCase() + key.slice(1) : "";
+  }
+
+  renderHarnessChange(model = {}) {
+    const previous = String(model.previous || "");
+    const harness = String(model.harness || "");
+    const pending = Boolean(model.pending);
+    return h(
+      "div",
+      {
+        class: `harness-separator${pending ? " pending" : ""}`,
+        dataset: { from: previous, to: harness },
+        title: pending ? "Applies from the next turn" : "",
+      },
+      h("span", {
+        class: "harness-separator-label",
+        text: formatHarnessChange(previous, harness, (id) => this.harnessLabelFor(id)),
+      }),
+      pending
+        ? h("span", { class: "harness-separator-pending", text: "next turn" })
+        : null,
+    );
+  }
+
+  appendHarnessChange(params = {}) {
+    const previous = String(params.previous || "");
+    const harness = String(params.harness || "");
+    if (!harness) return null;
+    const last = this.timeline.lastElementChild;
+    if (
+      last?.classList?.contains("harness-separator") &&
+      last.dataset.from === previous &&
+      last.dataset.to === harness
+    ) {
+      return last;
+    }
+    const node = this.renderHarnessChange({
+      previous,
+      harness,
+      pending: Boolean(params.pending),
+    });
+    this.timeline.append(node);
+    this.follow();
+    return node;
   }
 
   // --- Streaming -----------------------------------------------------------

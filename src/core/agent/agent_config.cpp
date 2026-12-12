@@ -173,6 +173,8 @@ std::string_view role_name(Role role) {
       return "supervisor";
     case Role::Compaction:
       return "compaction";
+    case Role::Router:
+      return "router";
   }
   return "supervisor";
 }
@@ -183,6 +185,9 @@ Role role_from_string(std::string_view name) {
   }
   if (name == "compaction") {
     return Role::Compaction;
+  }
+  if (name == "router") {
+    return Role::Router;
   }
   return Role::Supervisor;
 }
@@ -200,6 +205,16 @@ std::string RoleModels::model_for(Role role) const {
       }
       break;
     case Role::Compaction:
+      if (!compaction.empty()) {
+        return compaction;
+      }
+      break;
+    case Role::Router:
+      if (!router.empty()) {
+        return router;
+      }
+      // The router is a cheap classifier: reuse the compaction model when no
+      // dedicated router model is configured.
       if (!compaction.empty()) {
         return compaction;
       }
@@ -241,6 +256,7 @@ AgentConfig default_agent_config(const std::filesystem::path& data_dir) {
   config.roles.supervisor = config.provider.model;
   config.roles.design = config.provider.model;
   config.roles.compaction = config.provider.model;
+  config.roles.router = config.provider.model;
 
   config.compaction.endpoint = config.provider;
   config.tools.skills_dir = default_skills_dir(data_dir);
@@ -338,6 +354,7 @@ void apply_provider_override(AgentConfig& config, std::string_view provider_name
   sync_role(config.roles.supervisor);
   sync_role(config.roles.design);
   sync_role(config.roles.compaction);
+  sync_role(config.roles.router);
   if (!config.compaction.has_endpoint) {
     config.compaction.endpoint = config.provider;
   }
@@ -398,11 +415,13 @@ AgentConfig parse_agent_config(const nlohmann::json& document,
     config.roles.design = read_string(roles, {"design"}, base_model);
     config.roles.supervisor = read_string(roles, {"supervisor"}, base_model);
     config.roles.compaction = read_string(roles, {"compaction"}, base_model);
+    config.roles.router = read_string(roles, {"router"}, {});
   } else {
     config.roles.default_model = base_model;
     config.roles.design = base_model;
     config.roles.supervisor = base_model;
     config.roles.compaction = base_model;
+    config.roles.router = base_model;
   }
   if (config.roles.default_model.empty()) {
     config.roles.default_model = config.provider.model;
@@ -415,6 +434,9 @@ AgentConfig parse_agent_config(const nlohmann::json& document,
   }
   if (config.roles.compaction.empty()) {
     config.roles.compaction = config.roles.default_model;
+  }
+  if (config.roles.router.empty()) {
+    config.roles.router = config.roles.compaction;
   }
 
   if (document.contains("compaction") && document.at("compaction").is_object()) {
@@ -470,6 +492,38 @@ AgentConfig parse_agent_config(const nlohmann::json& document,
   }
   if (config.tools.skills_dir.empty()) {
     config.tools.skills_dir = default_skills_dir(data_dir);
+  }
+
+  if (document.contains("harness_switch") &&
+      document.at("harness_switch").is_object()) {
+    config.harness_switch.follow_model_role = read_bool(
+        document.at("harness_switch"),
+        {"followModelRole", "follow_model_role"}, true);
+  }
+
+  if (document.contains("topic_shift") &&
+      document.at("topic_shift").is_object()) {
+    const auto& node = document.at("topic_shift");
+    config.topic_shift.enabled =
+        read_bool(node, {"enabled"}, config.topic_shift.enabled);
+    config.topic_shift.threshold =
+        read_double(node, {"threshold"}, config.topic_shift.threshold);
+    const auto cooldown = read_int(
+        node, {"cooldownTurns", "cooldown_turns"},
+        config.topic_shift.cooldown_turns);
+    if (cooldown >= 0) {
+      config.topic_shift.cooldown_turns = static_cast<int>(cooldown);
+    }
+    const auto min_chars = read_int(
+        node, {"minInputChars", "min_input_chars"},
+        config.topic_shift.min_input_chars);
+    if (min_chars >= 0) {
+      config.topic_shift.min_input_chars = static_cast<int>(min_chars);
+    }
+    if (!(config.topic_shift.threshold >= 0.0) ||
+        config.topic_shift.threshold > 1.0) {
+      config.topic_shift.threshold = 0.7;
+    }
   }
 
   if (document.contains("agent") && document.at("agent").is_object()) {

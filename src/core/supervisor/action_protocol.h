@@ -40,6 +40,9 @@ struct ProtocolSchema {
   };
   std::vector<std::string> forbidden_tools = {"write", "edit", "patch"};
   std::string dispatch_tool = "dispatch";
+  // Supervisor harness dispatch is backend work: a goal/title or taskIds is
+  // accepted instead of requiring taskIds.
+  bool work_dispatch = false;
 };
 
 struct ProtocolParseResult {

@@ -1,7 +1,9 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -16,6 +18,7 @@
 
 #include "core/project/graph.h"
 #include "core/project/project.h"
+#include "core/harness/harness_registry.h"
 #include "core/rpc/pty_host.h"
 #include "core/rpc/rpc_agent.h"
 #include "core/rpc/rpc_protocol.h"
@@ -57,6 +60,9 @@ struct RpcDispatcherOptions {
   // Optional externally owned gate; the dispatcher owns one when null.
   supervisor::ApprovalGate* approvals = nullptr;
   IAgentService* agent = nullptr;
+  // Harness definitions for harness.list / session.harness.*. When empty the
+  // dispatcher loads the built-ins plus data_dir/workspace definitions itself.
+  harness::HarnessRegistry harness_registry;
   int max_session_entries = 200;
 };
 
@@ -165,8 +171,12 @@ class RpcDispatcher {
   nlohmann::json session_output(const nlohmann::json& params);
   nlohmann::json session_pin(const nlohmann::json& params);
   nlohmann::json session_set_status(const nlohmann::json& params);
+  nlohmann::json session_harness_get(const nlohmann::json& params);
+  nlohmann::json session_harness_set(const nlohmann::json& params);
   nlohmann::json session_manage(const std::string& action,
                                 nlohmann::json params);
+
+  nlohmann::json harness_list(const nlohmann::json& params);
 
   nlohmann::json port_list(const nlohmann::json& params);
   nlohmann::json port_set(const nlohmann::json& params);
@@ -183,6 +193,8 @@ class RpcDispatcher {
   nlohmann::json task_events(const nlohmann::json& params);
 
   nlohmann::json agent_prompt(const nlohmann::json& params);
+  nlohmann::json topic_shift_resolve(const nlohmann::json& params);
+  nlohmann::json run_agent_prompt(const AgentPromptRequest& request);
   nlohmann::json agent_control(const std::string& action,
                                const nlohmann::json& params);
   nlohmann::json agent_status(const nlohmann::json& params);
@@ -232,6 +244,8 @@ class RpcDispatcher {
                                               std::string* error = nullptr) const;
 
   RpcDispatcherOptions options_;
+  harness::HarnessRegistry harness_registry_;
+  std::vector<std::string> harness_errors_;
   supervisor::SessionManager sessions_;
   task::TaskStore tasks_;
   supervisor::ApprovalGate owned_approvals_;
@@ -244,6 +258,17 @@ class RpcDispatcher {
 
   std::map<std::string, Handler> methods_;
   std::string default_session_id_;
+
+  // Topic-shift proposals awaiting session.topic_shift.resolve (expire after
+  // 30 minutes).
+  struct TopicProposalState {
+    topic::TopicProposal proposal;
+    AgentPromptRequest request;
+    std::chrono::steady_clock::time_point created_at;
+  };
+  std::mutex topic_mutex_;
+  std::map<std::string, TopicProposalState> topic_proposals_;
+  std::uint64_t topic_proposal_seq_ = 0;
 
   mutable std::mutex state_mutex_;
   std::mutex approval_wait_mutex_;

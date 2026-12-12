@@ -13,12 +13,14 @@
 
 #include "core/agent/agent_config.h"
 #include "core/agent/agent_loop.h"
+#include "core/harness/harness_registry.h"
 #include "core/llm/provider.h"
 #include "core/rpc/rpc_agent.h"
 #include "core/rpc/rpc_dispatcher.h"
 #include "core/rpc/rpc_protocol.h"
 #include "core/rpc/rpc_server.h"
 #include "core/rpc/rpc_util.h"
+#include "core/session/session.h"
 #include "core/supervisor/runtime.h"
 #include "core/tools/tool_registry.h"
 #include "platform/platform.h"
@@ -254,17 +256,34 @@ class FakeEventSource final : public kantoku::supervisor::IEventSource {
 class MockProvider final : public llm::ILlmProvider {
  public:
   int calls = 0;
+  llm::LlmRequest last_request;
+  std::vector<llm::LlmRequest> requests;
+  std::vector<llm::ToolCall> tool_calls;
+  // When set, requests whose system prompt is the topic-shift classifier get
+  // this text instead of the normal reply.
+  std::string classify_response;
 
   llm::ProviderKind kind() const override { return llm::ProviderKind::OpenAi; }
 
   llm::StreamResult stream(const llm::LlmRequest& request,
                            const llm::EventCallback& on_event,
                            const llm::AbortPredicate& is_cancelled) override {
-    (void)request;
     (void)is_cancelled;
     ++calls;
+    last_request = request;
+    requests.push_back(request);
     if (on_event) {
-      on_event(llm::LlmEvent::make_text("Hello from mock"));
+      const bool classifier =
+          !classify_response.empty() &&
+          request.system.find("topic-shift classifier") != std::string::npos;
+      on_event(llm::LlmEvent::make_text(
+          classifier ? classify_response : "Hello from mock"));
+      // Tool calls are only emitted on the first turn so the loop can finish.
+      if (calls == 1) {
+        for (const auto& call : tool_calls) {
+          on_event(llm::LlmEvent::make_tool_call(call));
+        }
+      }
       llm::Usage usage;
       usage.input_tokens = 3;
       usage.output_tokens = 2;
@@ -605,6 +624,393 @@ void test_agent_and_usage(rpc::RpcDispatcher& dispatcher, RpcClient& client,
   CHECK(dispatcher.default_session_id() == session_id);
 }
 
+void test_harness_rpc(rpc::RpcDispatcher& dispatcher, RpcClient& client) {
+  dispatcher.set_agent_service(nullptr);
+
+  const json listed = result_of(client.call("harness.list"));
+  CHECK(listed.at("harnesses").size() == 3);
+  bool saw_design = false;
+  for (const auto& item : listed.at("harnesses")) {
+    if (item.value("id", std::string()) != "design") {
+      continue;
+    }
+    saw_design = true;
+    CHECK(item.value("driver", std::string()) == "agent");
+    CHECK(item.at("permissions").value("write", std::string()) == "scoped");
+    CHECK(item.at("permissions").value("exec", std::string()) == "none");
+    CHECK(!item.at("tools").at("deny").empty());
+  }
+  CHECK(saw_design);
+  CHECK(listed.at("errors").is_array());
+
+  const json created = result_of(client.call(
+      "session.create",
+      {{"purpose", "harness session"}, {"harness", "design"}}));
+  const std::string session_id = created.value("sessionId", std::string());
+  CHECK(!session_id.empty());
+  CHECK(created.at("data").value("harness", std::string()) == "design");
+
+  const json initial = result_of(
+      client.call("session.harness.get", {{"sessionId", session_id}}));
+  CHECK(initial.value("harness", std::string()) == "design");
+  CHECK(initial.value("source", std::string()) == "header");
+
+  const json changed = result_of(client.call(
+      "session.harness.set",
+      {{"sessionId", session_id}, {"harness", "coding"}, {"reason", "user"}}));
+  CHECK(changed.value("harness", std::string()) == "coding");
+  CHECK(changed.value("previous", std::string()) == "design");
+  CHECK(!changed.value("pending", true));
+  CHECK(has_event(client.events(), "session.harness_changed"));
+
+  const json after = result_of(
+      client.call("session.harness.get", {{"sessionId", session_id}}));
+  CHECK(after.value("harness", std::string()) == "coding");
+  CHECK(after.value("source", std::string()) == "change");
+  CHECK(!after.value("entryId", std::string()).empty());
+
+  // An unknown harness is rejected and a missing session is not found.
+  CHECK(error_code(client.call(
+            "session.harness.set",
+            {{"sessionId", session_id}, {"harness", "nope"}})) == -32602);
+  CHECK(error_code(client.call(
+            "session.harness.get", {{"sessionId", "sess_missing"}})) == -32001);
+}
+
+void test_harness_agent_runs(rpc::RpcDispatcher& dispatcher, RpcClient& client,
+                            const Workspace& workspace) {
+  std::error_code code;
+  fs::create_directories(workspace.workspace / "src", code);
+  fs::create_directories(workspace.workspace / "doc", code);
+
+  std::vector<std::string> harness_errors;
+  const kantoku::harness::HarnessRegistry registry =
+      kantoku::harness::HarnessRegistry::load(
+          {workspace.data_dir, workspace.workspace, true}, &harness_errors);
+  CHECK(harness_errors.empty());
+
+  auto write_called = std::make_shared<bool>(false);
+  auto bash_called = std::make_shared<bool>(false);
+  kantoku::tools::ToolRegistry tools;
+  {
+    kantoku::tools::ToolDefinition definition;
+    definition.name = "read";
+    definition.description = "read";
+    tools.add(std::move(definition));
+  }
+  {
+    kantoku::tools::ToolDefinition definition;
+    definition.name = "write";
+    definition.description = "write";
+    definition.handler = [write_called](
+                             const nlohmann::json&,
+                             const kantoku::tools::ToolContext&) {
+      *write_called = true;
+      return kantoku::tools::ToolResult::success("written");
+    };
+    tools.add(std::move(definition));
+  }
+  {
+    kantoku::tools::ToolDefinition definition;
+    definition.name = "bash";
+    definition.description = "bash";
+    definition.handler = [bash_called](
+                             const nlohmann::json&,
+                             const kantoku::tools::ToolContext&) {
+      *bash_called = true;
+      return kantoku::tools::ToolResult::success("ran");
+    };
+    tools.add(std::move(definition));
+  }
+
+  MockProvider provider;
+  provider.tool_calls.push_back(
+      {"call-1", "write", R"({"path":"doc/secret.md","content":"x"})"});
+
+  rpc::SessionAgentServiceOptions options;
+  options.data_dir = workspace.data_dir;
+  options.workspace = workspace.workspace;
+  options.provider = std::shared_ptr<llm::ILlmProvider>(
+      &provider, [](llm::ILlmProvider*) {});
+  options.config = agent::default_agent_config(workspace.data_dir);
+  options.config.provider.model = "mock-model";
+  options.config.roles.default_model = "default-model";
+  options.config.roles.design = "design-model";
+  options.config.roles.supervisor = "supervisor-model";
+  options.config.harness_switch.follow_model_role = true;
+  options.tools = tools;
+  options.harness_registry = registry;
+  rpc::SessionAgentService service(std::move(options));
+  dispatcher.set_agent_service(&service);
+
+  const json created =
+      result_of(client.call("session.create", {{"purpose", "harness agent"}}));
+  const std::string session_id = created.value("sessionId", std::string());
+  CHECK(!session_id.empty());
+
+  bool approval_called = false;
+  rpc::AgentPromptRequest request;
+  request.session_id = session_id;
+  request.prompt = "design the feature";
+  request.harness = "design";
+  request.allowed_read_dirs = {
+      kantoku::platform::path_to_utf8(workspace.workspace)};
+  request.allowed_write_dirs = {
+      kantoku::platform::path_to_utf8(workspace.workspace / "src")};
+  request.approve_outside_path = [&approval_called](
+                                     const std::string&, const fs::path&,
+                                     const std::string&) {
+    approval_called = true;
+    return true;
+  };
+
+  std::string error;
+  const json response = service.prompt(request, {}, &error);
+  CHECK(error.empty());
+  CHECK(response.is_object());
+  CHECK(response.value("status", std::string()) == "completed");
+
+  const auto has_tool = [](const llm::LlmRequest& llm_request,
+                           const std::string& name) {
+    return std::any_of(llm_request.tools.begin(), llm_request.tools.end(),
+                       [&name](const llm::LlmTool& tool) {
+                         return tool.name == name;
+                       });
+  };
+  // design: no bash (exec none) and no write/edit (empty scoped write set).
+  CHECK(has_tool(provider.last_request, "read"));
+  CHECK(!has_tool(provider.last_request, "bash"));
+  CHECK(!has_tool(provider.last_request, "write"));
+  CHECK(!has_tool(provider.last_request, "edit"));
+  CHECK(!approval_called);
+  CHECK(!*write_called);
+  CHECK(!*bash_called);
+
+  // The design harness follows its model_role when no model is explicit.
+  CHECK(provider.last_request.model == "design-model");
+
+  const auto notice_injected = [](const llm::LlmRequest& llm_request) {
+    for (const auto& message : llm_request.messages) {
+      if (message.content.rfind("[[EPHEMERAL:BRIEF]]", 0) == 0 &&
+          message.content.find("[harness:") != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  };
+  CHECK(notice_injected(provider.last_request));
+
+  // The switch is recorded in the session.
+  const auto path = rpc::find_session_file(workspace.data_dir, session_id);
+  const auto saved = kantoku::session::Session::load(path);
+  CHECK(saved.has_value());
+  if (saved.has_value()) {
+    CHECK(kantoku::session::effective_harness(*saved) == "design");
+    bool saw_change = false;
+    for (const auto& entry : saved->entries()) {
+      if (entry.type == kantoku::session::EntryType::HarnessChange) {
+        saw_change = true;
+      }
+    }
+    CHECK(saw_change);
+  }
+
+  // Second run: no new switch, so no ephemeral notice.
+  request.prompt = "more design";
+  request.harness.clear();
+  const json second = service.prompt(request, {}, &error);
+  CHECK(error.empty());
+  CHECK(second.value("status", std::string()) == "completed");
+  CHECK(!notice_injected(provider.last_request));
+
+  // follow_model_role off keeps the current default model.
+  agent::AgentConfig off_config = service.config();
+  off_config.harness_switch.follow_model_role = false;
+  CHECK(service.update_config(off_config, &error));
+  request.prompt = "design without following";
+  request.harness = "design";
+  const json third = service.prompt(request, {}, &error);
+  CHECK(error.empty());
+  CHECK(third.value("status", std::string()) == "completed");
+  CHECK(provider.last_request.model == "supervisor-model");
+
+  // An explicit model always wins.
+  request.model = "explicit-model";
+  request.model_explicit = true;
+  request.prompt = "explicit model";
+  const json fourth = service.prompt(request, {}, &error);
+  CHECK(error.empty());
+  CHECK(fourth.value("status", std::string()) == "completed");
+  CHECK(provider.last_request.model == "explicit-model");
+
+  // The supervisor driver is not wired into the agent service yet.
+  request.model.clear();
+  request.model_explicit = false;
+  request.harness = "supervisor";
+  error.clear();
+  const json failed = service.prompt(request, {}, &error);
+  CHECK(failed.is_null());
+  CHECK(error.find("supervisor loop") != std::string::npos);
+  dispatcher.set_agent_service(nullptr);
+}
+
+void test_topic_shift_rpc() {
+  Workspace ws = make_workspace("topic");
+  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  RpcClient client(dispatcher);
+
+  std::vector<std::string> harness_errors;
+  const kantoku::harness::HarnessRegistry registry =
+      kantoku::harness::HarnessRegistry::load(
+          {ws.data_dir, ws.workspace, true}, &harness_errors);
+  CHECK(harness_errors.empty());
+
+  MockProvider provider;
+  provider.classify_response =
+      R"({"decision":"new_session","harness":"design","title":"Auth redesign","confidence":0.92})";
+
+  kantoku::tools::ToolRegistry tools;
+  {
+    kantoku::tools::ToolDefinition definition;
+    definition.name = "read";
+    definition.description = "read";
+    tools.add(std::move(definition));
+  }
+
+  rpc::SessionAgentServiceOptions options;
+  options.data_dir = ws.data_dir;
+  options.workspace = ws.workspace;
+  options.provider =
+      std::shared_ptr<llm::ILlmProvider>(&provider, [](llm::ILlmProvider*) {});
+  options.config = agent::default_agent_config(ws.data_dir);
+  options.config.provider.model = "mock-model";
+  options.config.roles.default_model = "default-model";
+  options.config.roles.router = "router-model";
+  options.config.topic_shift.min_input_chars = 5;
+  options.config.topic_shift.threshold = 0.7;
+  options.tools = tools;
+  options.harness_registry = registry;
+  rpc::SessionAgentService service(std::move(options));
+  dispatcher.set_agent_service(&service);
+
+  const json created =
+      result_of(client.call("session.create", {{"purpose", "parent work"}}));
+  const std::string parent_id = created.value("sessionId", std::string());
+  CHECK(!parent_id.empty());
+
+  // Two real user turns are required before the classifier is consulted.
+  {
+    const auto path = rpc::find_session_file(ws.data_dir, parent_id);
+    auto saved = kantoku::session::Session::load(path);
+    CHECK(saved.has_value());
+    if (saved.has_value()) {
+      saved->append_message("user", "first request");
+      saved->append_message("assistant", "done");
+      saved->append_message("user", "second request");
+      CHECK(saved->save());
+      // Keep the dispatcher's in-memory copy in sync with the file.
+      dispatcher.sessions().attach_root(*saved, "parent work");
+    }
+  }
+
+  const auto classifier_calls = [&provider]() {
+    int count = 0;
+    for (const auto& request : provider.requests) {
+      if (request.system.find("topic-shift classifier") != std::string::npos) {
+        ++count;
+      }
+    }
+    return count;
+  };
+
+  const std::string long_prompt =
+      "Please redesign the authentication module from scratch";
+  const json proposed = result_of(client.call(
+      "agent.prompt", {{"sessionId", parent_id}, {"prompt", long_prompt}}));
+  CHECK(proposed.value("status", std::string()) == "topic_shift_proposed");
+  CHECK(proposed.at("proposal").value("harness", std::string()) == "design");
+  CHECK(proposed.at("proposal").value("title", std::string()) ==
+        "Auth redesign");
+  const std::string proposal_id =
+      proposed.at("proposal").value("proposalId", std::string());
+  CHECK(!proposal_id.empty());
+  CHECK(has_event(client.events(), "session.topic_shift_proposed"));
+  CHECK(!has_event(client.events(), "agent.done"));
+  CHECK_EQ(classifier_calls(), 1);
+  CHECK_EQ(provider.last_request.model, std::string("router-model"));
+
+  // Accept: a child session is created with the proposal's harness/title and
+  // the original prompt runs there.
+  const json accepted = result_of(client.call(
+      "session.topic_shift.resolve",
+      {{"proposalId", proposal_id}, {"accept", true}}));
+  CHECK(accepted.value("status", std::string()) == "completed");
+  CHECK(accepted.value("accepted", false));
+  const std::string child_id = accepted.value("sessionId", std::string());
+  CHECK(!child_id.empty());
+  CHECK(child_id != parent_id);
+
+  const auto child = kantoku::session::Session::load(
+      rpc::find_session_file(ws.data_dir, child_id));
+  CHECK(child.has_value());
+  if (child.has_value()) {
+    CHECK_EQ(child->header().parentSessionId, parent_id);
+    CHECK_EQ(child->header().harness, std::string("design"));
+    CHECK_EQ(child->header().title, std::string("Auth redesign"));
+    bool saw_prompt = false;
+    for (const auto& entry : child->entries()) {
+      if (entry.type == kantoku::session::EntryType::Message &&
+          entry.value.value("role", std::string()) == "user" &&
+          entry.value.contains("content") &&
+          entry.value.at("content").is_string() &&
+          entry.value.at("content").get<std::string>() == long_prompt) {
+        saw_prompt = true;
+      }
+    }
+    CHECK(saw_prompt);
+  }
+
+  const auto parent = kantoku::session::Session::load(
+      rpc::find_session_file(ws.data_dir, parent_id));
+  CHECK(parent.has_value());
+  if (parent.has_value()) {
+    bool saw_label = false;
+    for (const auto& entry : parent->entries()) {
+      if (entry.type == kantoku::session::EntryType::Label &&
+          entry.value.value("targetId", std::string()) == child_id) {
+        saw_label = true;
+      }
+    }
+    CHECK(saw_label);
+  }
+
+  // Reject: the prompt runs in the current session and starts the cooldown.
+  const json proposed_again = result_of(client.call(
+      "agent.prompt",
+      {{"sessionId", parent_id}, {"prompt", long_prompt + " again"}}));
+  CHECK(proposed_again.value("status", std::string()) ==
+        "topic_shift_proposed");
+  const int classifier_before = classifier_calls();
+  const json rejected = result_of(client.call(
+      "session.topic_shift.resolve",
+      {{"proposalId",
+        proposed_again.at("proposal").value("proposalId", std::string())},
+       {"accept", false}}));
+  CHECK(rejected.value("status", std::string()) == "completed");
+  CHECK(!rejected.value("accepted", true));
+  CHECK_EQ(rejected.value("sessionId", std::string()), parent_id);
+
+  // Cooldown: the next prompt runs in place without calling the classifier.
+  const json after_reject = result_of(client.call(
+      "agent.prompt",
+      {{"sessionId", parent_id}, {"prompt", long_prompt + " next"}}));
+  CHECK(after_reject.value("status", std::string()) == "completed");
+  CHECK_EQ(after_reject.value("sessionId", std::string()), parent_id);
+  CHECK_EQ(classifier_calls(), classifier_before);
+
+  dispatcher.set_agent_service(nullptr);
+}
+
 void test_approvals_and_mcp(rpc::RpcDispatcher& dispatcher,
                             RpcClient& client) {
   const json empty = result_of(client.call("approval.list"));
@@ -838,12 +1244,15 @@ int main() {
         tasks.at("tasks").front().value("id", std::string());
     test_escalation_and_triage(client, task_id);
     test_agent_and_usage(dispatcher, client, ws);
+    test_harness_rpc(dispatcher, client);
+    test_harness_agent_runs(dispatcher, client, ws);
     test_approvals_and_mcp(dispatcher, client);
   }
 
   test_full_jsonl_run();
   test_event_pump();
   test_catalog_rpc();
+  test_topic_shift_rpc();
 
   const int failures = kantoku_test::failures();
   if (failures != 0) {

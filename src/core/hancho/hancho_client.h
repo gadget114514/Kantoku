@@ -33,6 +33,14 @@ HanchoCommandRunner make_cli_runner(exec::IProcessRunner& runner,
                                     std::filesystem::path cli_path,
                                     std::filesystem::path data_dir);
 
+// Variant for a CLI launched through an interpreter or wrapper: cli_argv is
+// the full command prefix (for example {"python", "fake_hancho_cli.py"}).
+// The global --json/--data-dir options and the per-call arguments are appended
+// exactly as in the executable-path overload.
+HanchoCommandRunner make_cli_runner(exec::IProcessRunner& runner,
+                                    std::vector<std::string> cli_argv,
+                                    std::filesystem::path data_dir);
+
 // Locates hancho-cli.exe via HANCHO_CLI or PATH (empty when not installed).
 std::filesystem::path find_hancho_cli();
 
