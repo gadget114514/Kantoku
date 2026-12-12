@@ -1,0 +1,310 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "name": "catalog.providers lists a fixture catalog and filters it",
+      "kind": "rpc",
+      "configFixture": {
+        "catalog/onboarding-fixture.json": {
+          "schema_version": 1,
+          "providers": [
+            {
+              "id": "reg-alpha",
+              "name": "Regression Alpha",
+              "endpoints": { "openai": "https://alpha.example/v1", "anthropic": null },
+              "auth": {
+                "type": "bearer",
+                "env": "KANTOKU_REGRESSION_ALPHA_KEY",
+                "key_url": "https://alpha.example/keys",
+                "anonymous": false
+              },
+              "limits": { "rpm": 30, "raw": "30 RPM" },
+              "models": [
+                { "id": "alpha-model", "ctx": 8192, "tools": true, "vision": false }
+              ],
+              "trust": { "source": "regression-fixture" }
+            },
+            {
+              "id": "reg-beta",
+              "name": "Regression Beta",
+              "endpoints": { "openai": null, "anthropic": "https://beta.example" },
+              "auth": { "type": "bearer", "anonymous": true },
+              "models": [
+                { "id": "beta-model", "ctx": 4096, "tools": false }
+              ]
+            }
+          ]
+        }
+      },
+      "steps": [
+        {
+          "request": { "method": "catalog.providers", "params": {} },
+          "expect": {
+            "result": {
+              "ok": true,
+              "count": 2,
+              "providers": {
+                "$contains": [
+                  {
+                    "id": "reg-alpha",
+                    "name": "Regression Alpha",
+                    "source": "onboarding-fixture",
+                    "hasKey": false,
+                    "envDetected": false,
+                    "endpoints": { "openai": "https://alpha.example/v1" },
+                    "auth": { "anonymous": false, "keyUrl": "https://alpha.example/keys" },
+                    "models": [
+                      { "id": "alpha-model", "context": 8192, "tools": true }
+                    ]
+                  },
+                  {
+                    "id": "reg-beta",
+                    "endpoints": { "anthropic": "https://beta.example" },
+                    "auth": { "anonymous": true }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "catalog.providers",
+            "params": { "filter": { "anonymous": true } }
+          },
+          "expect": {
+            "result": {
+              "ok": true,
+              "providers": [{ "id": "reg-beta" }]
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "catalog.providers",
+            "params": { "filter": { "tools": true, "openaiOnly": true } }
+          },
+          "expect": {
+            "result": {
+              "ok": true,
+              "providers": [{ "id": "reg-alpha" }]
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "catalog.open_key_page",
+            "params": { "providerId": "reg-beta" }
+          },
+          "expect": {
+            "result": {
+              "ok": false,
+              "error": "$regex:no key page"
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "catalog.probe",
+            "params": { "providerId": "reg-alpha" }
+          },
+          "expect": {
+            "result": {
+              "ok": false,
+              "error": "$regex:no API key"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "catalog key store round-trip via catalog.set_key / use / delete_key",
+      "kind": "rpc",
+      "env": {
+        "USERPROFILE": "${tmp}",
+        "HOME": "${tmp}"
+      },
+      "configFixture": {
+        "catalog/onboarding-fixture.json": {
+          "schema_version": 1,
+          "providers": [
+            {
+              "id": "reg-alpha",
+              "name": "Regression Alpha",
+              "endpoints": { "openai": "https://alpha.example/v1", "anthropic": null },
+              "auth": {
+                "type": "bearer",
+                "env": "KANTOKU_REGRESSION_ALPHA_KEY",
+                "key_url": "https://alpha.example/keys",
+                "anonymous": false
+              },
+              "models": [
+                { "id": "alpha-model", "ctx": 8192, "tools": true, "vision": false }
+              ]
+            }
+          ]
+        }
+      },
+      "steps": [
+        {
+          "request": {
+            "method": "catalog.set_key",
+            "params": { "providerId": "reg-alpha", "key": "regression-secret" }
+          },
+          "expect": {
+            "result": { "ok": true, "providerId": "reg-alpha", "hasKey": true }
+          }
+        },
+        {
+          "request": {
+            "method": "catalog.providers",
+            "params": { "filter": { "hasKey": true } }
+          },
+          "expect": {
+            "result": {
+              "ok": true,
+              "providers": [{ "id": "reg-alpha", "hasKey": true }]
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "catalog.use",
+            "params": { "providerId": "reg-alpha", "model": "alpha-model" }
+          },
+          "expect": {
+            "result": {
+              "ok": true,
+              "providerId": "reg-alpha",
+              "model": "alpha-model",
+              "apiKeySpec": "key:reg-alpha"
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "catalog.delete_key",
+            "params": { "providerId": "reg-alpha" }
+          },
+          "expect": {
+            "result": { "ok": true, "providerId": "reg-alpha", "hasKey": false }
+          }
+        },
+        {
+          "request": {
+            "method": "catalog.providers",
+            "params": { "filter": { "hasKey": true } }
+          },
+          "expect": {
+            "result": { "ok": true, "providers": [] }
+          }
+        }
+      ]
+    },
+    {
+      "name": "provider.list merges built-ins with the catalog",
+      "kind": "rpc",
+      "env": {
+        "USERPROFILE": "${tmp}",
+        "HOME": "${tmp}",
+        "OPENCODE_API_KEY": "",
+        "OPENAI_API_KEY": "",
+        "ANTHROPIC_API_KEY": ""
+      },
+      "configFixture": {
+        "catalog/provider-list-fixture.json": {
+          "schema_version": 1,
+          "providers": [
+            {
+              "id": "reg-free",
+              "name": "Regression Free",
+              "endpoints": { "openai": "https://free.example/v1", "anthropic": null },
+              "auth": { "type": "bearer", "anonymous": true },
+              "pricing": { "free_tier": true },
+              "models": [
+                { "id": "free-model", "ctx": 4096, "tools": true,
+                  "pricing": { "input": 0, "output": 0 } }
+              ]
+            },
+            {
+              "id": "reg-keyed",
+              "name": "Regression Keyed",
+              "endpoints": { "openai": null, "anthropic": "https://keyed.example" },
+              "auth": {
+                "type": "bearer",
+                "env": "KANTOKU_REGRESSION_KEYED_KEY",
+                "key_prefix": "rk-"
+              },
+              "models": [{ "id": "keyed-model", "ctx": 8192 }]
+            }
+          ]
+        }
+      },
+      "steps": [
+        {
+          "request": { "method": "provider.list", "params": {} },
+          "expect": {
+            "result": {
+              "ok": true,
+              "providers": {
+                "$contains": [
+                  { "id": "opencode", "origin": "builtin", "kind": "openai" },
+                  { "id": "opencode-go", "origin": "builtin" },
+                  { "id": "openai", "origin": "builtin", "kind": "openai" },
+                  { "id": "anthropic", "origin": "builtin", "kind": "anthropic" },
+                  {
+                    "id": "reg-free",
+                    "origin": "catalog:provider-list-fixture",
+                    "catalogId": "reg-free",
+                    "kind": "openai",
+                    "baseUrl": "https://free.example/v1",
+                    "usable": true,
+                    "free": "full",
+                    "auth": { "kind": "anonymous", "status": "anonymous" }
+                  },
+                  {
+                    "id": "reg-keyed",
+                    "origin": "catalog:provider-list-fixture",
+                    "kind": "anthropic",
+                    "baseUrl": "https://keyed.example",
+                    "usable": false,
+                    "unusableReason": "API key needed",
+                    "auth": { "kind": "key", "status": "missing" }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "provider.list",
+            "params": { "filter": { "usableOnly": true } }
+          },
+          "expect": {
+            "result": {
+              "ok": true,
+              "providers": { "$contains": [{ "id": "reg-free" }] }
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "provider.resolve",
+            "params": { "providerId": "reg-free" }
+          },
+          "expect": {
+            "result": {
+              "ok": true,
+              "providerId": "reg-free",
+              "kind": "openai",
+              "baseUrl": "https://free.example/v1",
+              "anonymous": true,
+              "apiKeySpec": ""
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -2,19 +2,40 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <cstdint>
 #include <ctime>
 #include <fstream>
+#include <map>
+#include <set>
 #include <sstream>
 #include <utility>
 
 #include "core/exec/process.h"
+#include "core/exec/text.h"
+#include "core/llm/provider.h"
+#include "core/secrets/key_store.h"
 #include "platform/platform.h"
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace kantoku::rpc {
 namespace {
 
 namespace catalog = kantoku::catalog;
+
+// Probe requests must not hang the settings dialog; each one gets this
+// timeout (spec §2: "each with short timeout").
+constexpr int kProbeTimeoutMs = 15000;
+constexpr std::size_t kMaxErrorLength = 400;
 
 std::string iso_time(std::chrono::system_clock::time_point point) {
   const std::time_t seconds = std::chrono::system_clock::to_time_t(point);
@@ -27,6 +48,10 @@ std::string iso_time(std::chrono::system_clock::time_point point) {
   char buffer[32]{};
   std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &utc);
   return buffer;
+}
+
+std::string iso_now() {
+  return iso_time(std::chrono::system_clock::now());
 }
 
 std::chrono::system_clock::time_point to_system_time(
@@ -51,6 +76,46 @@ std::string read_text_file(const std::filesystem::path& path,
   std::ostringstream buffer;
   buffer << stream.rdbuf();
   return buffer.str();
+}
+
+bool write_json_atomic(const std::filesystem::path& path,
+                       const nlohmann::json& document, std::string* error) {
+  std::error_code ec;
+  if (!path.parent_path().empty()) {
+    std::filesystem::create_directories(path.parent_path(), ec);
+  }
+  const std::filesystem::path temp = path.string() + ".tmp";
+  {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      if (error != nullptr) {
+        *error = "cannot write " + platform::path_to_utf8(path);
+      }
+      return false;
+    }
+    out << document.dump(2) << "\n";
+  }
+#ifdef _WIN32
+  if (MoveFileExW(temp.c_str(), path.c_str(),
+                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    return true;
+  }
+  if (error != nullptr) {
+    *error = "failed to replace " + platform::path_to_utf8(path) +
+             " (error " + std::to_string(GetLastError()) + ")";
+  }
+  return false;
+#else
+  std::filesystem::rename(temp, path, ec);
+  if (ec) {
+    if (error != nullptr) {
+      *error = "failed to replace " + platform::path_to_utf8(path) + ": " +
+               ec.message();
+    }
+    return false;
+  }
+  return true;
+#endif
 }
 
 int provider_count_of_document(const nlohmann::json& document) {
@@ -96,7 +161,7 @@ nlohmann::json last_result_summary(const catalog::LoadResult& result,
   return {{"ok", result.ok},
           {"error", result.error},
           {"stderrTail", result.stderr_tail},
-          {"at", iso_time(std::chrono::system_clock::now())},
+          {"at", iso_now()},
           {"diff", diff_to_json(result.diff)},
           {"providerCount", provider_count}};
 }
@@ -120,10 +185,639 @@ std::vector<std::string> string_list(const nlohmann::json& params,
   return values;
 }
 
+std::string param_string(const nlohmann::json& params, const char* key) {
+  if (!params.is_object() || !params.contains(key) ||
+      !params.at(key).is_string()) {
+    return {};
+  }
+  return params.at(key).get<std::string>();
+}
+
+std::string to_lower(std::string text) {
+  std::transform(text.begin(), text.end(), text.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return text;
+}
+
+bool is_https_url(std::string_view value) {
+  static constexpr std::string_view kPrefix = "https://";
+  if (value.size() < kPrefix.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < kPrefix.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(value[i])) != kPrefix[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Collapses whitespace and truncates so error text stays readable in the UI.
+std::string short_error(std::string text) {
+  std::string collapsed;
+  collapsed.reserve(text.size());
+  bool space = false;
+  for (const char c : text) {
+    const bool is_space = c == '\n' || c == '\r' || c == '\t' || c == ' ';
+    if (is_space) {
+      if (!space && !collapsed.empty()) {
+        collapsed.push_back(' ');
+      }
+      space = true;
+    } else {
+      collapsed.push_back(c);
+      space = false;
+    }
+  }
+  while (!collapsed.empty() && collapsed.back() == ' ') {
+    collapsed.pop_back();
+  }
+  if (collapsed.size() > kMaxErrorLength) {
+    collapsed = collapsed.substr(0, kMaxErrorLength) + "…";
+  }
+  return collapsed;
+}
+
+nlohmann::json check_json(bool ok, std::string error = {}) {
+  return {{"ok", ok}, {"error", ok ? std::string() : std::move(error)}};
+}
+
+std::string join_url(const std::string& base, const std::string& suffix) {
+  std::string url = base;
+  while (!url.empty() && url.back() == '/') {
+    url.pop_back();
+  }
+  if (suffix.empty()) {
+    return url;
+  }
+  if (suffix.front() != '/') {
+    url.push_back('/');
+  }
+  url += suffix;
+  return url;
+}
+
+std::string provider_kind(const catalog::CatalogProvider& provider) {
+  return provider.endpoints.openai.empty() ? "anthropic" : "openai";
+}
+
+std::string provider_endpoint(const catalog::CatalogProvider& provider) {
+  return provider.endpoints.openai.empty() ? provider.endpoints.anthropic
+                                           : provider.endpoints.openai;
+}
+
+nlohmann::json limits_to_json(const catalog::CatalogLimits& limits) {
+  nlohmann::json node = nlohmann::json::object();
+  if (limits.rpm.has_value()) {
+    node["rpm"] = *limits.rpm;
+  }
+  if (limits.rpd.has_value()) {
+    node["rpd"] = *limits.rpd;
+  }
+  if (limits.tpd.has_value()) {
+    node["tpd"] = *limits.tpd;
+  }
+  if (!limits.raw.empty()) {
+    node["raw"] = limits.raw;
+  }
+  return node;
+}
+
+nlohmann::json pricing_json(const catalog::CatalogPricing& pricing);
+
+nlohmann::json models_to_json(
+    const catalog::CatalogProvider& provider) {
+  nlohmann::json list = nlohmann::json::array();
+  for (const auto& model : provider.models) {
+    list.push_back({{"id", model.id},
+                    {"context", model.ctx},
+                    {"tools", model.tools},
+                    {"vision", model.vision},
+                    {"tier", model.tier},
+                    {"free", catalog::classify_free(provider, &model)},
+                    {"pricing", pricing_json(model.pricing)}});
+  }
+  return list;
+}
+
+nlohmann::json provider_to_onboarding_json(
+    const catalog::CatalogProvider& provider, bool has_key, bool env_detected) {
+  const nlohmann::json null = nullptr;
+  const bool usable = provider.auth.anonymous || has_key;
+  return {
+      {"id", provider.id},
+      {"name", provider.name},
+      {"tier", provider.tier},
+      {"enabled", provider.enabled},
+      {"source", provider.source_catalog.empty() ? provider.trust.source
+                                                 : provider.source_catalog},
+      {"endpoints",
+       {{"openai", provider.endpoints.openai.empty()
+                       ? null
+                       : nlohmann::json(provider.endpoints.openai)},
+        {"anthropic", provider.endpoints.anthropic.empty()
+                          ? null
+                          : nlohmann::json(provider.endpoints.anthropic)}}},
+      {"auth",
+       {{"type", provider.auth.type},
+        {"anonymous", provider.auth.anonymous},
+        {"keyUrl", provider.auth.key_url},
+        {"keyPrefix", provider.auth.key_prefix},
+        {"env", provider.auth.env},
+        {"signup", provider.auth.signup},
+        {"card", provider.auth.card},
+        {"phone", provider.auth.phone}}},
+      {"limits", limits_to_json(provider.limits)},
+      {"pricing", pricing_json(provider.pricing)},
+      {"free", catalog::classify_free(provider)},
+      {"usable", usable},
+      {"unusableReason", usable ? null : "API key needed"},
+      {"models", models_to_json(provider)},
+      // UI-only description text; clients must render it as text, never HTML.
+      {"notes", provider.display_notes},
+      {"hasKey", has_key},
+      {"envDetected", env_detected},
+      {"capability", null},
+  };
+}
+
+bool matches_text(const nlohmann::json& provider, const std::string& needle) {
+  if (needle.empty()) {
+    return true;
+  }
+  const std::string wanted = to_lower(needle);
+  const auto contains = [&wanted](const std::string& value) {
+    return to_lower(value).find(wanted) != std::string::npos;
+  };
+  if (contains(provider.value("id", std::string())) ||
+      contains(provider.value("name", std::string())) ||
+      contains(provider.value("source", std::string()))) {
+    return true;
+  }
+  if (provider.contains("models") && provider.at("models").is_array()) {
+    for (const auto& model : provider.at("models")) {
+      if (model.is_object() &&
+          contains(model.value("id", std::string()))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// filter is either a search string or an object with optional booleans:
+// text, openaiOnly, anthropicOnly, noKeyNeeded, hasKey, tools, anonymous.
+bool matches_filter(const nlohmann::json& provider,
+                    const nlohmann::json& filter) {
+  if (filter.is_null()) {
+    return true;
+  }
+  if (filter.is_string()) {
+    return matches_text(provider, filter.get<std::string>());
+  }
+  if (!filter.is_object()) {
+    return true;
+  }
+  if (filter.contains("text") && filter.at("text").is_string() &&
+      !matches_text(provider, filter.at("text").get<std::string>())) {
+    return false;
+  }
+  const auto flag = [&filter](const char* key, bool fallback = false) {
+    return filter.contains(key) && filter.at(key).is_boolean()
+               ? filter.at(key).get<bool>()
+               : fallback;
+  };
+  const nlohmann::json& endpoints = provider.at("endpoints");
+  if (flag("openaiOnly") && endpoints.at("openai").is_null()) {
+    return false;
+  }
+  if (flag("anthropicOnly") && endpoints.at("anthropic").is_null()) {
+    return false;
+  }
+  const nlohmann::json& auth = provider.at("auth");
+  const bool anonymous = auth.value("anonymous", false);
+  if (flag("anonymous") && !anonymous) {
+    return false;
+  }
+  if (flag("noKeyNeeded") && !anonymous) {
+    return false;
+  }
+  if (flag("hasKey") &&
+      !(provider.value("hasKey", false) ||
+        provider.value("envDetected", false))) {
+    return false;
+  }
+  if (flag("tools")) {
+    bool tools = false;
+    for (const auto& model : provider.at("models")) {
+      if (model.value("tools", false)) {
+        tools = true;
+        break;
+      }
+    }
+    if (!tools) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Merged provider list (built-in providers + imported catalog providers)
+// ---------------------------------------------------------------------------
+
+struct BuiltinProviderDef {
+  const char* id;
+  const char* label;
+  const char* kind;  // openai | anthropic
+  const char* base_url;
+  const char* api_key_spec;
+  std::vector<const char*> models;
+};
+
+const std::vector<BuiltinProviderDef>& builtin_provider_defs() {
+  static const std::vector<BuiltinProviderDef> defs = {
+      {"opencode", "opencode", "openai", "https://opencode.ai/zen/v1",
+       "opencode:opencode",
+       {"subq-savant-1.4-free", "deepseek-v4.1-flash",
+        "iceman-contributor-free", "big-pickle", "mimo-v2.6-flash-free",
+        "deepseek-v4.1-flash-free"}},
+      {"opencode-go", "opencode-go", "openai",
+       "https://opencode.ai/zen/go/v1", "opencode:opencode-go",
+       {"deepseek-v4.1-flash"}},
+      {"openai", "openai", "openai", "https://api.openai.com/v1",
+       "env:OPENAI_API_KEY", {"gpt-4o-mini", "gpt-4o"}},
+      {"anthropic", "anthropic", "anthropic", "https://api.anthropic.com",
+       "env:ANTHROPIC_API_KEY", {"claude-sonnet-4-5", "claude-opus-4-1"}},
+  };
+  return defs;
+}
+
+std::string auth_kind_for_spec(const std::string& spec) {
+  if (spec.empty()) {
+    return "anonymous";
+  }
+  if (spec.rfind("opencode", 0) == 0) {
+    return "opencode";
+  }
+  if (spec.rfind("key:", 0) == 0) {
+    return "key";
+  }
+  if (spec.rfind("cred:", 0) == 0) {
+    return "cred";
+  }
+  if (spec.rfind("env:", 0) == 0 || spec.rfind("${", 0) == 0) {
+    return "env";
+  }
+  return "key";
+}
+
+std::string env_name_of_spec(const std::string& spec) {
+  if (spec.rfind("env:", 0) == 0) {
+    return spec.substr(4);
+  }
+  if (spec.size() >= 4 && spec.rfind("${", 0) == 0 && spec.back() == '}') {
+    return spec.substr(2, spec.size() - 3);
+  }
+  return {};
+}
+
+std::string auth_setup_hint(const std::string& kind,
+                            const std::string& api_key_spec) {
+  if (kind == "opencode") {
+    return "Sign in with OpenCode (opencode auth login) or set "
+           "OPENCODE_API_KEY.";
+  }
+  if (kind == "anonymous") {
+    return "";
+  }
+  const std::string env = env_name_of_spec(api_key_spec);
+  if (!env.empty()) {
+    return "Set " + env + " or paste a key in Settings.";
+  }
+  return "Paste a key in Settings.";
+}
+
+nlohmann::json pricing_json(const catalog::CatalogPricing& pricing) {
+  nlohmann::json node = nlohmann::json::object();
+  if (pricing.has_pricing) {
+    node["input"] = pricing.input_per_mtok;
+    node["output"] = pricing.output_per_mtok;
+  }
+  node["freeTier"] = pricing.free_tier;
+  node["creditTrial"] = pricing.credit_trial;
+  node["expires"] = pricing.expires;
+  if (!pricing.raw.empty()) {
+    node["raw"] = pricing.raw;
+  }
+  return node;
+}
+
+nlohmann::json free_models_to_json(
+    const catalog::CatalogProvider& provider) {
+  nlohmann::json list = nlohmann::json::array();
+  for (const auto& model : provider.models) {
+    list.push_back(
+        {{"id", model.id},
+         {"context", model.ctx},
+         {"tools", model.tools},
+         {"vision", model.vision},
+         {"free", catalog::classify_free(provider, &model)},
+         {"pricing", pricing_json(model.pricing)}});
+  }
+  return list;
+}
+
+nlohmann::json builtin_entry_json(const BuiltinProviderDef& def,
+                                  const std::string& api_key_spec,
+                                  bool resolved,
+                                  const std::string& configured_model) {
+  const std::string auth_kind = auth_kind_for_spec(api_key_spec);
+  const std::string status = resolved ? "ready" : "missing";
+  nlohmann::json models = nlohmann::json::array();
+  const auto push_model = [&models](const std::string& id) {
+    if (id.empty()) {
+      return;
+    }
+    for (const auto& existing : models) {
+      if (existing.value("id", std::string()) == id) {
+        return;
+      }
+    }
+    models.push_back({{"id", id},
+                      {"context", 0},
+                      {"tools", nullptr},
+                      {"vision", nullptr},
+                      {"free", "unknown"},
+                      {"pricing", nullptr}});
+  };
+  push_model(configured_model);
+  for (const char* model : def.models) {
+    push_model(model);
+  }
+  return {
+      {"id", def.id},
+      {"label", def.label},
+      {"kind", def.kind},
+      {"baseUrl", def.base_url},
+      {"models", std::move(models)},
+      {"apiKeySpec", api_key_spec},
+      {"origin", "builtin"},
+      {"catalogId", nullptr},
+      {"auth",
+       {{"kind", auth_kind},
+        {"status", status},
+        {"setupHint", auth_setup_hint(auth_kind, api_key_spec)}}},
+      {"free", "unknown"},
+      {"usable", resolved},
+      {"unusableReason", resolved ? nlohmann::json(nullptr)
+                                  : nlohmann::json("API key needed")},
+      {"hasKey", auth_kind == "key" && resolved},
+      {"envDetected", auth_kind == "env" && resolved},
+      {"capability", nullptr},
+  };
+}
+
+nlohmann::json catalog_entry_json(
+    const catalog::CatalogProvider& provider, bool has_key,
+    bool env_detected, const nlohmann::json& capability,
+    const std::string& entry_id) {
+  const std::string kind = provider.endpoints.openai.empty()
+                               ? "anthropic"
+                               : "openai";
+  const std::string base_url = provider.endpoints.openai.empty()
+                                  ? provider.endpoints.anthropic
+                                  : provider.endpoints.openai;
+  const bool anonymous = provider.auth.anonymous;
+  const std::string source = provider.source_catalog.empty()
+                                 ? provider.trust.source
+                                 : provider.source_catalog;
+  std::string api_key_spec;
+  if (has_key) {
+    api_key_spec = "key:" + provider.id;
+  } else if (!anonymous && !provider.auth.env.empty()) {
+    api_key_spec = "env:" + provider.auth.env;
+  }
+  const std::string auth_kind =
+      anonymous ? "anonymous"
+                : has_key ? "key"
+                : env_detected ? "env"
+                               : "key";
+  const std::string status = anonymous ? "anonymous"
+                              : has_key ? "ready"
+                              : env_detected ? "env"
+                                             : "missing";
+  const bool usable = anonymous || has_key;
+  return {
+      {"id", entry_id},
+      {"label", provider.name.empty() ? provider.id : provider.name},
+      {"kind", kind},
+      {"baseUrl", base_url},
+      {"models", free_models_to_json(provider)},
+      {"apiKeySpec", api_key_spec},
+      {"origin", "catalog:" + source},
+      {"catalogId", provider.id},
+      {"auth",
+       {{"kind", auth_kind},
+        {"status", status},
+        {"setupHint", anonymous || has_key
+                          ? std::string()
+                          : "Open the Catalog tab, save a key, then test."}}},
+      {"free", catalog::classify_free(provider)},
+      {"pricing", pricing_json(provider.pricing)},
+      {"usable", usable},
+      {"unusableReason", usable ? nlohmann::json(nullptr)
+                                : nlohmann::json("API key needed")},
+      {"hasKey", has_key},
+      {"envDetected", env_detected},
+      {"capability", capability},
+  };
+}
+
+// filter is either a search string or {text, usableOnly, freeOnly}.
+bool matches_provider_filter(const nlohmann::json& entry,
+                             const nlohmann::json& filter) {
+  if (filter.is_null()) {
+    return true;
+  }
+  if (filter.is_string()) {
+    return matches_text(entry, filter.get<std::string>());
+  }
+  if (!filter.is_object()) {
+    return true;
+  }
+  if (filter.contains("text") && filter.at("text").is_string() &&
+      !matches_text(entry, filter.at("text").get<std::string>())) {
+    return false;
+  }
+  if (filter.contains("usableOnly") && filter.at("usableOnly").is_boolean() &&
+      filter.at("usableOnly").get<bool>() &&
+      !entry.value("usable", false)) {
+    return false;
+  }
+  if (filter.contains("freeOnly") && filter.at("freeOnly").is_boolean() &&
+      filter.at("freeOnly").get<bool>() &&
+      entry.value("free", std::string()) != "full") {
+    return false;
+  }
+  return true;
+}
+
+// Extracts a human-readable provider error message from a JSON body without
+// ever echoing a secret.
+std::string parse_error_text(const std::string& body,
+                             const std::string& secret) {
+  const nlohmann::json document = nlohmann::json::parse(body, nullptr, false);
+  if (document.is_discarded()) {
+    return short_error(llm::sanitize_error(body, secret));
+  }
+  if (document.is_object()) {
+    if (document.contains("error")) {
+      const nlohmann::json& error = document.at("error");
+      if (error.is_string()) {
+        return short_error(llm::sanitize_error(error.get<std::string>(), secret));
+      }
+      if (error.is_object() && error.contains("message") &&
+          error.at("message").is_string()) {
+        return short_error(
+            llm::sanitize_error(error.at("message").get<std::string>(), secret));
+      }
+    }
+    if (document.contains("message") && document.at("message").is_string()) {
+      return short_error(
+          llm::sanitize_error(document.at("message").get<std::string>(), secret));
+    }
+  }
+  return "";
+}
+
+std::string http_failure(const platform::HttpResponse& response,
+                         const std::string& secret) {
+  std::string text;
+  if (!response.error.empty()) {
+    text = response.error;
+  } else if (response.status_code != 0) {
+    text = "HTTP " + std::to_string(response.status_code);
+  } else {
+    text = "request failed";
+  }
+  if (!response.body.empty() && !response.ok()) {
+    const std::string detail = parse_error_text(response.body, secret);
+    text += ": " + (detail.empty() ? response.body.substr(0, 300) : detail);
+  }
+  return short_error(llm::sanitize_error(text, secret));
+}
+
+bool body_has_text(const nlohmann::json& document, const std::string& kind) {
+  if (kind == "anthropic") {
+    if (!document.contains("content") || !document.at("content").is_array()) {
+      return false;
+    }
+    for (const auto& block : document.at("content")) {
+      if (block.is_object() && block.value("type", std::string()) == "text" &&
+          block.contains("text") && block.at("text").is_string() &&
+          !block.at("text").get<std::string>().empty()) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (!document.contains("choices") || !document.at("choices").is_array() ||
+      document.at("choices").empty()) {
+    return false;
+  }
+  const nlohmann::json& choice = document.at("choices").front();
+  if (!choice.is_object() || !choice.contains("message") ||
+      !choice.at("message").is_object()) {
+    return false;
+  }
+  const nlohmann::json& message = choice.at("message");
+  return message.contains("content") && message.at("content").is_string() &&
+         !message.at("content").get<std::string>().empty();
+}
+
+bool body_has_tool_call(const nlohmann::json& document,
+                        const std::string& kind) {
+  if (kind == "anthropic") {
+    if (!document.contains("content") || !document.at("content").is_array()) {
+      return false;
+    }
+    for (const auto& block : document.at("content")) {
+      if (block.is_object() && block.value("type", std::string()) == "tool_use") {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (!document.contains("choices") || !document.at("choices").is_array() ||
+      document.at("choices").empty()) {
+    return false;
+  }
+  const nlohmann::json& choice = document.at("choices").front();
+  if (!choice.is_object() || !choice.contains("message") ||
+      !choice.at("message").is_object()) {
+    return false;
+  }
+  const nlohmann::json& message = choice.at("message");
+  return message.contains("tool_calls") &&
+         message.at("tool_calls").is_array() &&
+         !message.at("tool_calls").empty();
+}
+
+nlohmann::json tool_definition(const std::string& kind) {
+  nlohmann::json parameters = {
+      {"type", "object"},
+      {"properties", {{"value", {{"type", "string"},
+                                  {"description", "Value to echo back."}}}}},
+      {"required", {"value"}}};
+  if (kind == "anthropic") {
+    return {{"name", "probe_echo"},
+            {"description", "Echo a value back to the caller."},
+            {"input_schema", parameters}};
+  }
+  return {{"type", "function"},
+          {"function",
+           {{"name", "probe_echo"},
+            {"description", "Echo a value back to the caller."},
+            {"parameters", parameters}}}};
+}
+
+std::vector<std::pair<std::string, std::string>> request_headers(
+    const std::string& kind, const std::string& key) {
+  std::vector<std::pair<std::string, std::string>> headers;
+  headers.emplace_back("Content-Type", "application/json");
+  if (key.empty()) {
+    return headers;
+  }
+  if (kind == "anthropic") {
+    headers.emplace_back("x-api-key", key);
+    headers.emplace_back("anthropic-version", "2023-06-01");
+  } else {
+    headers.emplace_back("Authorization", "Bearer " + key);
+  }
+  return headers;
+}
+
 }  // namespace
 
-CatalogRpcService::CatalogRpcService(std::filesystem::path config_dir)
-    : config_dir_(std::move(config_dir)) {}
+bool is_builtin_provider_id(std::string_view id) {
+  for (const auto& def : builtin_provider_defs()) {
+    if (id == def.id) {
+      return true;
+    }
+  }
+  return false;
+}
+
+CatalogRpcService::CatalogRpcService(CatalogRpcOptions options)
+    : options_(std::move(options)) {
+  if (options_.http != nullptr) {
+    http_ = options_.http;
+  } else {
+    owned_http_ = platform::make_http_client();
+    http_ = owned_http_.get();
+  }
+}
 
 CatalogRpcService::~CatalogRpcService() {
   // Staged loads are uncommitted by definition; drop their temp files.
@@ -140,11 +834,19 @@ void CatalogRpcService::set_event_sink(EventSink sink) {
 }
 
 std::filesystem::path CatalogRpcService::loaders_path() const {
-  return catalog::loaders_file_for(config_dir_);
+  return catalog::loaders_file_for(options_.config_dir);
 }
 
 std::filesystem::path CatalogRpcService::catalog_dir() const {
-  return catalog::catalog_dir_for(config_dir_);
+  return catalog::catalog_dir_for(options_.config_dir);
+}
+
+std::filesystem::path CatalogRpcService::capability_cache_path() const {
+  return options_.config_dir / "capability_cache.json";
+}
+
+std::filesystem::path CatalogRpcService::config_path() const {
+  return options_.data_dir / "config.json";
 }
 
 void CatalogRpcService::emit(const std::string& type, nlohmann::json params) {
@@ -158,7 +860,7 @@ bool CatalogRpcService::reload_store(std::string* error,
                                      int* provider_count) {
   std::lock_guard<std::mutex> guard(store_mutex_);
   if (!store_) {
-    store_ = std::make_unique<catalog::CatalogStore>(config_dir_);
+    store_ = std::make_unique<catalog::CatalogStore>(options_.config_dir);
   }
   std::string reload_error;
   const bool ok = store_->reload(&reload_error);
@@ -173,6 +875,81 @@ bool CatalogRpcService::reload_store(std::string* error,
   }
   return ok;
 }
+
+void CatalogRpcService::ensure_capability_cache() {
+  if (capability_cache_loaded_) {
+    return;
+  }
+  bool found = false;
+  const std::string text = read_text_file(capability_cache_path(), &found);
+  if (found && !text.empty()) {
+    capability_cache_ = nlohmann::json::parse(text, nullptr, false);
+  }
+  if (!capability_cache_.is_object()) {
+    capability_cache_ = {{"schema_version", 1},
+                         {"providers", nlohmann::json::object()}};
+  }
+  if (!capability_cache_.contains("providers") ||
+      !capability_cache_.at("providers").is_object()) {
+    capability_cache_["providers"] = nlohmann::json::object();
+  }
+  capability_cache_loaded_ = true;
+}
+
+bool CatalogRpcService::ensure_store(std::string* error) {
+  {
+    std::lock_guard<std::mutex> guard(store_mutex_);
+    if (store_) {
+      return true;
+    }
+  }
+  return reload_store(error, nullptr, nullptr);
+}
+
+bool CatalogRpcService::key_write(std::string_view provider_id,
+                                  std::string_view secret) {
+  if (options_.keys.write) {
+    return options_.keys.write(provider_id, secret);
+  }
+  secrets::KeyStore store;
+  return store.set(provider_id, secret);
+}
+
+std::optional<std::string> CatalogRpcService::key_read(
+    std::string_view provider_id) {
+  if (options_.keys.read) {
+    return options_.keys.read(provider_id);
+  }
+  secrets::KeyStore store;
+  return store.get(provider_id);
+}
+
+bool CatalogRpcService::key_erase(std::string_view provider_id) {
+  if (options_.keys.erase) {
+    return options_.keys.erase(provider_id);
+  }
+  secrets::KeyStore store;
+  return store.erase(provider_id);
+}
+
+std::optional<std::string> CatalogRpcService::resolve_secret(
+    std::string_view spec) const {
+  if (options_.resolve_secret) {
+    return options_.resolve_secret(spec);
+  }
+  return secrets::resolve_secret_spec(spec);
+}
+
+bool CatalogRpcService::env_detected(
+    const catalog::CatalogProvider& provider) const {
+  if (provider.auth.env.empty()) {
+    return false;
+  }
+  const auto value = platform::get_env(provider.auth.env);
+  return value.has_value() && !value->empty();
+}
+
+platform::IHttpClient* CatalogRpcService::http_client() { return http_; }
 
 nlohmann::json CatalogRpcService::list_loaders() {
   const catalog::LoaderDefsResult defs =
@@ -436,6 +1213,710 @@ nlohmann::json CatalogRpcService::reload() {
           {"warnings", std::move(warnings)},
           {"errors", defs.errors},
           {"error", reload_error}};
+}
+
+// ---------------------------------------------------------------------------
+// Onboarding
+// ---------------------------------------------------------------------------
+
+nlohmann::json CatalogRpcService::providers(const nlohmann::json& params) {
+  std::string reload_error;
+  std::vector<std::string> warnings;
+  int merged_count = 0;
+  const bool store_ok = reload_store(&reload_error, &warnings, &merged_count);
+
+  const nlohmann::json filter =
+      params.is_object() && params.contains("filter") ? params.at("filter")
+                                                      : nlohmann::json();
+
+  nlohmann::json list = nlohmann::json::array();
+  {
+    std::lock_guard<std::mutex> guard(store_mutex_);
+    ensure_capability_cache();
+    if (store_) {
+      for (const auto& provider : store_->providers()) {
+        const auto stored = key_read(provider.id);
+        const bool has_key = stored.has_value() && !stored->empty();
+        const bool env = env_detected(provider);
+        nlohmann::json entry =
+            provider_to_onboarding_json(provider, has_key, env);
+        if (capability_cache_.at("providers").contains(provider.id)) {
+          entry["capability"] =
+              capability_cache_.at("providers").at(provider.id);
+        }
+        if (matches_filter(entry, filter)) {
+          list.push_back(std::move(entry));
+        }
+      }
+    }
+  }
+
+  nlohmann::json result = {
+      {"ok", store_ok},
+      {"providers", std::move(list)},
+      {"count", merged_count},
+      {"warnings", std::move(warnings)},
+      {"cachePath", platform::path_to_utf8(capability_cache_path())},
+  };
+  result["filtered"] = static_cast<int>(result.at("providers").size());
+  if (!store_ok) {
+    result["error"] = reload_error;
+  }
+  return result;
+}
+
+nlohmann::json CatalogRpcService::provider_list(
+    const nlohmann::json& params) {
+  std::string reload_error;
+  std::vector<std::string> warnings;
+  int merged_count = 0;
+  const bool store_ok = reload_store(&reload_error, &warnings, &merged_count);
+
+  const nlohmann::json filter =
+      params.is_object() && params.contains("filter") ? params.at("filter")
+                                                      : nlohmann::json();
+
+  // The currently configured provider settings (Provider Setting tab). Used
+  // to reflect the real API key reference/model of a built-in provider.
+  nlohmann::json config_provider = nlohmann::json::object();
+  {
+    bool found = false;
+    const std::string text = read_text_file(config_path(), &found);
+    if (found && !text.empty()) {
+      const nlohmann::json document =
+          nlohmann::json::parse(exec::strip_utf8_bom(text), nullptr, false);
+      if (document.is_object() && document.contains("provider") &&
+          document.at("provider").is_object()) {
+        config_provider = document.at("provider");
+      }
+    }
+  }
+
+  nlohmann::json list = nlohmann::json::array();
+  {
+    std::lock_guard<std::mutex> guard(store_mutex_);
+    ensure_capability_cache();
+    std::set<std::string> used_ids;
+
+    const auto trim_slash = [](std::string value) {
+      while (!value.empty() && value.back() == '/') {
+        value.pop_back();
+      }
+      return value;
+    };
+    const std::string configured_base =
+        trim_slash(config_provider.value("baseUrl", std::string()));
+    for (const auto& def : builtin_provider_defs()) {
+      std::string spec = def.api_key_spec;
+      std::string configured_model;
+      if (!configured_base.empty() &&
+          configured_base == trim_slash(def.base_url)) {
+        const std::string configured_spec =
+            config_provider.value("apiKeySpec", std::string());
+        if (!configured_spec.empty()) {
+          spec = configured_spec;
+        }
+        configured_model = config_provider.value("model", std::string());
+      }
+      const auto secret = resolve_secret(spec);
+      const bool resolved = secret.has_value() && !secret->empty();
+      nlohmann::json entry =
+          builtin_entry_json(def, spec, resolved, configured_model);
+      used_ids.insert(entry.value("id", std::string()));
+      if (matches_provider_filter(entry, filter)) {
+        list.push_back(std::move(entry));
+      }
+    }
+
+    if (store_) {
+      for (const auto& provider : store_->providers()) {
+        const auto stored = key_read(provider.id);
+        const bool has_key = stored.has_value() && !stored->empty();
+        const bool env = env_detected(provider);
+        const std::string source = provider.source_catalog.empty()
+                                       ? provider.trust.source
+                                       : provider.source_catalog;
+        // Collision rule: the built-in wins, the catalog provider becomes a
+        // separate imported entry with a suffixed id.
+        std::string entry_id = provider.id;
+        if (used_ids.count(entry_id) > 0) {
+          const std::string base =
+              provider.id + "~" + (source.empty() ? "catalog" : source);
+          entry_id = base;
+          int suffix = 2;
+          while (used_ids.count(entry_id) > 0) {
+            entry_id = base + "-" + std::to_string(suffix++);
+          }
+        }
+        used_ids.insert(entry_id);
+
+        nlohmann::json capability = nullptr;
+        if (capability_cache_.at("providers").contains(provider.id)) {
+          capability = capability_cache_.at("providers").at(provider.id);
+        }
+        nlohmann::json entry = catalog_entry_json(
+            provider, has_key, env, capability, entry_id);
+        if (matches_provider_filter(entry, filter)) {
+          list.push_back(std::move(entry));
+        }
+      }
+    }
+  }
+
+  int usable_count = 0;
+  for (const auto& entry : list) {
+    if (entry.value("usable", false)) {
+      ++usable_count;
+    }
+  }
+  const int entry_count = static_cast<int>(list.size());
+
+  nlohmann::json result = {{"ok", store_ok},
+                           {"providers", std::move(list)},
+                           {"count", entry_count},
+                           {"catalogCount", merged_count},
+                           {"usableCount", usable_count},
+                           {"warnings", std::move(warnings)}};
+  if (!store_ok) {
+    result["error"] = reload_error;
+  }
+  return result;
+}
+
+nlohmann::json CatalogRpcService::resolve_provider(
+    const nlohmann::json& params) {
+  const std::string entry_id = param_string(params, "providerId");
+  if (entry_id.empty()) {
+    return {{"ok", false}, {"error", "provider.resolve needs providerId"}};
+  }
+  if (is_builtin_provider_id(entry_id)) {
+    // The built-in wins on a collision; its settings are handled by
+    // apply_provider_override, not by the catalog.
+    return {{"ok", false},
+            {"providerId", entry_id},
+            {"error", "built-in provider id: " + entry_id}};
+  }
+  std::string store_error;
+  if (!ensure_store(&store_error)) {
+    return {{"ok", false}, {"providerId", entry_id}, {"error", store_error}};
+  }
+
+  std::lock_guard<std::mutex> guard(store_mutex_);
+  const catalog::CatalogProvider* provider =
+      store_ ? store_->find(entry_id) : nullptr;
+  if (provider == nullptr) {
+    // Suffixed collision id: <catalogId>~<source>.
+    const auto tilde = entry_id.rfind('~');
+    if (tilde != std::string::npos && tilde > 0) {
+      provider = store_->find(entry_id.substr(0, tilde));
+    }
+  }
+  if (provider == nullptr) {
+    return {{"ok", false},
+            {"providerId", entry_id},
+            {"error", "unknown provider: " + entry_id}};
+  }
+
+  const auto stored = key_read(provider->id);
+  const bool has_key = stored.has_value() && !stored->empty();
+  const bool anonymous = provider->auth.anonymous;
+  std::string api_key_spec;
+  if (has_key) {
+    api_key_spec = "key:" + provider->id;
+  } else if (!anonymous) {
+    if (!provider->auth.env.empty() && env_detected(*provider)) {
+      api_key_spec = "env:" + provider->auth.env;
+    } else {
+      return {{"ok", false},
+              {"providerId", entry_id},
+              {"error", "no API key: save one in the Catalog tab"}};
+    }
+  }
+
+  std::string model = param_string(params, "model");
+  if (model.empty() && !provider->models.empty()) {
+    model = provider->models.front().id;
+  }
+  nlohmann::json models = nlohmann::json::array();
+  for (const auto& item : provider->models) {
+    models.push_back(item.id);
+  }
+  const std::string kind = provider->endpoints.openai.empty()
+                               ? "anthropic"
+                               : "openai";
+  const std::string base_url = provider->endpoints.openai.empty()
+                                  ? provider->endpoints.anthropic
+                                  : provider->endpoints.openai;
+  return {{"ok", true},
+          {"providerId", provider->id},
+          {"entryId", entry_id},
+          {"kind", kind},
+          {"baseUrl", base_url},
+          {"apiKeySpec", api_key_spec},
+          {"anonymous", anonymous},
+          {"models", std::move(models)},
+          {"model", model}};
+}
+
+nlohmann::json CatalogRpcService::open_key_page(
+    const nlohmann::json& params) {
+  const std::string provider_id = param_string(params, "providerId");
+  if (provider_id.empty()) {
+    return {{"ok", false}, {"error", "catalog.open_key_page needs providerId"}};
+  }
+  std::string store_error;
+  if (!ensure_store(&store_error)) {
+    return {{"ok", false}, {"error", store_error}};
+  }
+
+  std::string key_url;
+  {
+    std::lock_guard<std::mutex> guard(store_mutex_);
+    const catalog::CatalogProvider* provider =
+        store_ ? store_->find(provider_id) : nullptr;
+    if (provider == nullptr) {
+      return {{"ok", false},
+              {"providerId", provider_id},
+              {"error", "unknown provider: " + provider_id}};
+    }
+    key_url = provider->auth.key_url;
+  }
+  if (key_url.empty()) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"error", "provider has no key page (auth.key_url is empty)"}};
+  }
+  if (!is_https_url(key_url)) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"error", "key page URL must use https"}};
+  }
+
+  std::string error;
+  bool opened = false;
+  if (options_.open_url) {
+    opened = options_.open_url(key_url, &error);
+  } else {
+    opened = platform::open_in_default_app(platform::path_from_utf8(key_url),
+                                           &error);
+  }
+  return {{"ok", opened},
+          {"providerId", provider_id},
+          {"url", key_url},
+          {"error", opened ? std::string() : short_error(error)}};
+}
+
+nlohmann::json CatalogRpcService::set_key(const nlohmann::json& params) {
+  const std::string provider_id = param_string(params, "providerId");
+  const std::string key = param_string(params, "key");
+  if (provider_id.empty()) {
+    return {{"ok", false}, {"error", "catalog.set_key needs providerId"}};
+  }
+  if (key.empty()) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"error", "catalog.set_key needs a non-empty key"}};
+  }
+  std::string store_error;
+  if (!ensure_store(&store_error)) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"error", store_error}};
+  }
+
+  std::lock_guard<std::mutex> guard(store_mutex_);
+  const catalog::CatalogProvider* provider =
+      store_ ? store_->find(provider_id) : nullptr;
+  if (provider == nullptr) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"error", "unknown provider: " + provider_id}};
+  }
+  if (!key_write(provider_id, key)) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"error", "failed to store the key in the key store"}};
+  }
+  return {{"ok", true},
+          {"providerId", provider_id},
+          {"hasKey", true},
+          {"envDetected", env_detected(*provider)}};
+}
+
+nlohmann::json CatalogRpcService::delete_key(const nlohmann::json& params) {
+  const std::string provider_id = param_string(params, "providerId");
+  if (provider_id.empty()) {
+    return {{"ok", false}, {"error", "catalog.delete_key needs providerId"}};
+  }
+  std::string store_error;
+  if (!ensure_store(&store_error)) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"error", store_error}};
+  }
+
+  std::lock_guard<std::mutex> guard(store_mutex_);
+  const catalog::CatalogProvider* provider =
+      store_ ? store_->find(provider_id) : nullptr;
+  if (provider == nullptr) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"error", "unknown provider: " + provider_id}};
+  }
+  const bool existed = key_read(provider_id).has_value();
+  const bool deleted = key_erase(provider_id);
+  return {{"ok", true},
+          {"providerId", provider_id},
+          {"deleted", existed || deleted},
+          {"hasKey", false},
+          {"envDetected", env_detected(*provider)}};
+}
+
+nlohmann::json CatalogRpcService::probe(const nlohmann::json& params) {
+  const std::string provider_id = param_string(params, "providerId");
+  std::string model = param_string(params, "model");
+  if (provider_id.empty()) {
+    return {{"ok", false}, {"error", "catalog.probe needs providerId"}};
+  }
+  std::string store_error;
+  if (!ensure_store(&store_error)) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"error", store_error}};
+  }
+
+  catalog::CatalogProvider provider;
+  {
+    std::lock_guard<std::mutex> guard(store_mutex_);
+    const catalog::CatalogProvider* found =
+        store_ ? store_->find(provider_id) : nullptr;
+    if (found == nullptr) {
+      return {{"ok", false},
+              {"providerId", provider_id},
+              {"error", "unknown provider: " + provider_id}};
+    }
+    provider = *found;
+  }
+
+  if (model.empty() && !provider.models.empty()) {
+    model = provider.models.front().id;
+  }
+  if (model.empty()) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"error", "provider has no models to probe"}};
+  }
+
+  const std::string kind = provider_kind(provider);
+  const std::string base_url = provider_endpoint(provider);
+  if (base_url.empty()) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"error", "provider has no endpoint"}};
+  }
+
+  const auto stored = key_read(provider_id);
+  std::string key = stored.has_value() ? *stored : std::string();
+  if (key.empty() && !provider.auth.env.empty()) {
+    const auto env = platform::get_env(provider.auth.env);
+    if (env.has_value()) {
+      key = *env;
+    }
+  }
+  if (key.empty() && !provider.auth.anonymous) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"model", model},
+            {"error", "no API key: save one or set " +
+                          (provider.auth.env.empty() ? "the provider's env var"
+                                                    : provider.auth.env)}};
+  }
+
+  platform::IHttpClient* http = http_client();
+  if (http == nullptr) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"error", "HTTP client is not available"}};
+  }
+
+  const auto headers = request_headers(kind, key);
+  nlohmann::json checks = nlohmann::json::object();
+
+  // 1. GET /models
+  {
+    platform::HttpRequest request;
+    request.method = "GET";
+    request.url = join_url(base_url, "models");
+    request.headers = headers;
+    request.timeout_ms = kProbeTimeoutMs;
+    const platform::HttpResponse response = http->send(request);
+    checks["models"] =
+        response.ok()
+            ? check_json(true)
+            : check_json(false, http_failure(response, key));
+  }
+
+  const auto post = [&](const std::string& suffix, const nlohmann::json& body,
+                        bool stream,
+                        platform::StreamCallback on_chunk = {}) {
+    platform::HttpRequest request;
+    request.method = "POST";
+    request.url = join_url(base_url, suffix);
+    request.headers = headers;
+    request.body = body.dump();
+    request.timeout_ms = kProbeTimeoutMs;
+    if (stream) {
+      return http->send_stream(request, on_chunk, {});
+    }
+    return http->send(request);
+  };
+
+  const std::string chat_suffix =
+      kind == "anthropic" ? "messages" : "chat/completions";
+
+  // 2. one-token reply
+  {
+    nlohmann::json body = {{"model", model},
+                           {"max_tokens", 1},
+                           {"messages",
+                            nlohmann::json::array(
+                                {{{"role", "user"},
+                                  {"content",
+                                   "Reply with the single word OK."}}})}};
+    const platform::HttpResponse response = post(chat_suffix, body, false);
+    if (!response.ok()) {
+      checks["chat"] = check_json(false, http_failure(response, key));
+    } else {
+      const nlohmann::json document =
+          nlohmann::json::parse(response.body, nullptr, false);
+      if (document.is_discarded()) {
+        checks["chat"] =
+            check_json(false, "response is not valid JSON");
+      } else if (!body_has_text(document, kind)) {
+        checks["chat"] = check_json(
+            false, "response contained no assistant text");
+      } else {
+        checks["chat"] = check_json(true);
+      }
+    }
+  }
+
+  // 3. one tool call
+  {
+    nlohmann::json body = {
+        {"model", model},
+        {"max_tokens", 64},
+        {"messages",
+         nlohmann::json::array(
+             {{{"role", "user"},
+               {"content",
+                "Call the probe_echo tool with value \"ok\". Do not answer "
+                "with plain text."}}})}};
+    if (kind == "anthropic") {
+      body["tools"] = nlohmann::json::array({tool_definition(kind)});
+    } else {
+      body["tools"] = nlohmann::json::array({tool_definition(kind)});
+      body["tool_choice"] = "auto";
+    }
+    const platform::HttpResponse response = post(chat_suffix, body, false);
+    if (!response.ok()) {
+      checks["tools"] = check_json(false, http_failure(response, key));
+    } else {
+      const nlohmann::json document =
+          nlohmann::json::parse(response.body, nullptr, false);
+      if (document.is_discarded()) {
+        checks["tools"] =
+            check_json(false, "response is not valid JSON");
+      } else if (!body_has_tool_call(document, kind)) {
+        checks["tools"] =
+            check_json(false, "model did not return a tool call");
+      } else {
+        checks["tools"] = check_json(true);
+      }
+    }
+  }
+
+  // 4. streaming
+  {
+    nlohmann::json body = {{"model", model},
+                           {"max_tokens", 8},
+                           {"stream", true},
+                           {"messages",
+                            nlohmann::json::array(
+                                {{{"role", "user"},
+                                  {"content", "Count from one to three."}}})}};
+    std::string received;
+    const platform::HttpResponse response =
+        post(chat_suffix, body, true,
+             [&received](std::string_view chunk) { received += chunk; });
+    if (!response.ok()) {
+      checks["streaming"] = check_json(false, http_failure(response, key));
+    } else {
+      const std::string& streamed =
+          received.empty() ? response.body : received;
+      const bool looks_streamed =
+          streamed.find("data:") != std::string::npos ||
+          streamed.find("event:") != std::string::npos;
+      checks["streaming"] =
+          looks_streamed
+              ? check_json(true)
+              : check_json(false, "response was not a streamed event body");
+    }
+  }
+
+  bool all_ok = true;
+  for (const auto& [name, check] : checks.items()) {
+    (void)name;
+    if (!check.value("ok", false)) {
+      all_ok = false;
+    }
+  }
+
+  const std::string checked_at = iso_now();
+  std::string cache_error;
+  {
+    std::lock_guard<std::mutex> guard(store_mutex_);
+    ensure_capability_cache();
+    nlohmann::json& node = capability_cache_["providers"][provider_id];
+    node["updatedAt"] = checked_at;
+    node["models"][model] = {{"checkedAt", checked_at},
+                             {"ok", all_ok},
+                             {"checks", checks}};
+    capability_cache_loaded_ = true;
+    if (!write_json_atomic(capability_cache_path(), capability_cache_,
+                           &cache_error)) {
+      cache_error = short_error(cache_error);
+    }
+  }
+
+  nlohmann::json result = {
+      {"ok", all_ok},
+      {"providerId", provider_id},
+      {"model", model},
+      {"endpointKind", kind},
+      {"checks", std::move(checks)},
+      {"checkedAt", checked_at},
+  };
+  if (!cache_error.empty()) {
+    result["cacheError"] = cache_error;
+  }
+  return result;
+}
+
+nlohmann::json CatalogRpcService::use(const nlohmann::json& params) {
+  const std::string provider_id = param_string(params, "providerId");
+  std::string model = param_string(params, "model");
+  if (provider_id.empty()) {
+    return {{"ok", false}, {"error", "catalog.use needs providerId"}};
+  }
+  std::string store_error;
+  if (!ensure_store(&store_error)) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"error", store_error}};
+  }
+
+  catalog::CatalogProvider provider;
+  {
+    std::lock_guard<std::mutex> guard(store_mutex_);
+    const catalog::CatalogProvider* found =
+        store_ ? store_->find(provider_id) : nullptr;
+    if (found == nullptr) {
+      return {{"ok", false},
+              {"providerId", provider_id},
+              {"error", "unknown provider: " + provider_id}};
+    }
+    provider = *found;
+  }
+
+  if (model.empty() && !provider.models.empty()) {
+    model = provider.models.front().id;
+  }
+  if (model.empty()) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"error", "provider has no model to use"}};
+  }
+
+  const std::string kind = provider_kind(provider);
+  const std::string base_url = provider_endpoint(provider);
+  if (base_url.empty()) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"error", "provider has no endpoint"}};
+  }
+
+  const auto stored = key_read(provider_id);
+  std::string api_key_spec;
+  if (stored.has_value() && !stored->empty()) {
+    api_key_spec = "key:" + provider_id;
+  } else if (!provider.auth.env.empty() && env_detected(provider)) {
+    api_key_spec = "env:" + provider.auth.env;
+  } else if (!provider.auth.anonymous) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"error", "no API key: save one or set " +
+                          (provider.auth.env.empty() ? "the provider's env var"
+                                                    : provider.auth.env)}};
+  }
+
+  nlohmann::json document = nlohmann::json::object();
+  {
+    bool found = false;
+    const std::string text = read_text_file(config_path(), &found);
+    if (found && !text.empty()) {
+      const nlohmann::json parsed =
+          nlohmann::json::parse(exec::strip_utf8_bom(text), nullptr, false);
+      if (parsed.is_object()) {
+        document = parsed;
+      }
+    }
+  }
+  nlohmann::json provider_node =
+      document.contains("provider") && document.at("provider").is_object()
+          ? document.at("provider")
+          : nlohmann::json::object();
+  provider_node["kind"] = kind;
+  provider_node["baseUrl"] = base_url;
+  provider_node["model"] = model;
+  if (api_key_spec.empty()) {
+    provider_node.erase("apiKeySpec");
+  } else {
+    provider_node["apiKeySpec"] = api_key_spec;
+  }
+  document["provider"] = std::move(provider_node);
+  document["model"] = model;
+
+  std::string write_error;
+  if (!write_json_atomic(config_path(), document, &write_error)) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"error", short_error(write_error)}};
+  }
+
+  bool applied = false;
+  std::string apply_error;
+  if (options_.apply_provider_config) {
+    applied = options_.apply_provider_config(&apply_error);
+  } else {
+    apply_error = "no agent service is attached; restart to apply";
+  }
+
+  nlohmann::json result = {
+      {"ok", true},
+      {"providerId", provider_id},
+      {"model", model},
+      {"providerKind", kind},
+      {"baseUrl", base_url},
+      {"apiKeySpec", api_key_spec},
+      {"applied", applied},
+      {"needsRestart", !applied},
+      {"configPath", platform::path_to_utf8(config_path())},
+  };
+  if (!applied && !apply_error.empty()) {
+    result["applyError"] = short_error(apply_error);
+  }
+  return result;
 }
 
 }  // namespace kantoku::rpc

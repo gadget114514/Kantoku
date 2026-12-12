@@ -33,6 +33,8 @@
 #include "core/recall/recall.h"
 #include "core/rpc/rpc_agent.h"
 #include "core/rpc/rpc_dispatcher.h"
+#include "core/secrets/key_store.h"
+#include "core/secrets/provider_keys.h"
 #include "core/tools/builtin_tools.h"
 #include "core/tools/recall_tool.h"
 #include "core/tools/tool_registry.h"
@@ -53,7 +55,7 @@ constexpr UINT_PTR kSmokeTimerId = 1;
 //   gui.workspace.open  - folder picker + relaunch with --dir
 //   gui.folder.pick     - folder picker returning the chosen path
 //   gui.config.get      - read provider settings (without returning secrets)
-//   gui.config.save     - persist provider settings + store raw keys in CredMan
+//   gui.config.save     - persist provider settings + store raw keys in the key store
 //   gui.context.prune   - append a context_edit entry (non-destructive prune)
 //   gui.session.label   - append a label entry to a session
 std::mutex g_gui_log_mutex;
@@ -106,24 +108,19 @@ std::string provider_kind_label(const kantoku::agent::AgentConfig& cfg) {
   if (cfg.provider.provider.kind == kantoku::llm::ProviderKind::Anthropic) {
     return "anthropic";
   }
+  const std::string& spec = cfg.provider.provider.api_key_spec;
   if (cfg.provider.provider.base_url.find("zen/go") != std::string::npos ||
-      cfg.provider.provider.api_key_spec == "opencode:opencode-go") {
+      spec == "opencode:opencode-go" || spec == "key:opencode-go") {
     return "opencode-go";
   }
   if (cfg.provider.provider.base_url.find("opencode.ai") !=
           std::string::npos ||
-      cfg.provider.provider.api_key_spec.rfind("opencode", 0) == 0) {
+      spec.rfind("opencode", 0) == 0 || spec == "key:opencode") {
     return "opencode";
   }
   return "openai";
 }
 
-bool is_secret_reference(std::string_view value) {
-  return value.rfind("env:", 0) == 0 || value.rfind("cred:", 0) == 0 ||
-         value == "opencode" || value.rfind("opencode:", 0) == 0 ||
-         (value.size() >= 4 && value.substr(0, 2) == "${" &&
-          value.back() == '}');
-}
 void configure_open_dialog(IFileOpenDialog* dialog, DWORD extra_flags,
                            const wchar_t* title,
                            const std::filesystem::path& initial_dir) {
@@ -292,8 +289,8 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
     const auto loaded =
         kantoku::agent::load_agent_config(dispatcher.data_dir());
     const auto& cfg = loaded.config;
-    const auto resolved =
-        kantoku::platform::resolve_secret(cfg.provider.provider.api_key_spec);
+    const auto resolved = kantoku::secrets::resolve_secret_spec(
+        cfg.provider.provider.api_key_spec);
     nlohmann::json response = {
         {"jsonrpc", "2.0"},
         {"id", id},
@@ -348,16 +345,18 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
       doc["model"] = model;
     }
     if (!raw_key.empty()) {
-      if (is_secret_reference(raw_key)) {
-        provider_node["apiKeySpec"] = raw_key;
-      } else {
-        const std::string cred_name = "kantoku-" + kind;
-        if (!kantoku::platform::credential_store_write(cred_name, raw_key)) {
-          reply_error(-32000,
-                      "failed to store API key in Windows Credential Manager");
-          return true;
-        }
-        provider_node["apiKeySpec"] = "cred:" + cred_name;
+      kantoku::secrets::KeyStore key_store;
+      kantoku::secrets::ProviderSecrets provider_secrets(key_store);
+      const kantoku::secrets::ProviderKeySave saved =
+          provider_secrets.save_key(kind, raw_key);
+      if (!saved.ok) {
+        reply_error(-32000,
+                    saved.error.empty() ? "failed to store API key"
+                                        : saved.error);
+        return true;
+      }
+      if (!saved.api_key_spec.empty()) {
+        provider_node["apiKeySpec"] = saved.api_key_spec;
       }
     }
     doc["provider"] = std::move(provider_node);
@@ -386,7 +385,7 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
       }
     }
     dispatcher.set_default_model(reloaded.config.provider.model);
-    const auto resolved = kantoku::platform::resolve_secret(
+    const auto resolved = kantoku::secrets::resolve_secret_spec(
         reloaded.config.provider.provider.api_key_spec);
     response["result"] = {
         {"ok", true},
@@ -534,6 +533,17 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
             : dispatcher.data_dir().parent_path();
     std::error_code ec;
     target = std::filesystem::absolute(target, ec).lexically_normal();
+    if (kantoku::platform::path_is_in_private_dir(target)) {
+      nlohmann::json denied = {
+          {"jsonrpc", "2.0"},
+          {"id", id},
+          {"result",
+           {{"ok", false},
+            {"error", "path is in the private secrets folder"},
+            {"dirs", nlohmann::json::array()}}}};
+      host.post_message(denied.dump());
+      return true;
+    }
     nlohmann::json dirs = nlohmann::json::array();
     if (std::filesystem::is_directory(target, ec)) {
       std::vector<std::pair<std::string, std::filesystem::path>> found;
@@ -834,6 +844,32 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   gui_log(data_dir, "startup",
           "workspace=" + kantoku::platform::path_to_utf8(workspace) +
               " data_dir=" + kantoku::platform::path_to_utf8(data_dir));
+
+  // One-time migration of legacy cred:kantoku-<id> specs to api_keys.json.
+  // Runs before the config is loaded so the rest of startup already sees the
+  // key:<id> specs. Errors never block startup.
+  {
+    kantoku::secrets::KeyStore key_store;
+    kantoku::secrets::ProviderSecrets provider_secrets(key_store);
+    const kantoku::secrets::CredentialMigration migration =
+        provider_secrets.migrate_credentials(data_dir / "config.json");
+    if (migration.migrated > 0) {
+      std::string ids;
+      for (const std::string& id : migration.provider_ids) {
+        if (!ids.empty()) {
+          ids += ", ";
+        }
+        ids += id;
+      }
+      gui_log(data_dir, "secrets",
+              "migrated " + std::to_string(migration.migrated) +
+                  " credential(s) to api_keys.json: " + ids);
+    }
+    if (!migration.ok && !migration.error.empty()) {
+      gui_log(data_dir, "secrets",
+              "credential migration failed: " + migration.error);
+    }
+  }
 
   const HRESULT com_result =
       CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);

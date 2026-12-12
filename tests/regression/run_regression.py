@@ -169,11 +169,12 @@ def expand_references(value, results):
 
 
 class RpcProcess:
-    def __init__(self, argv, cwd):
+    def __init__(self, argv, cwd, env=None):
         self.argv = argv
         self.proc = subprocess.Popen(
             argv,
             cwd=cwd,
+            env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -277,24 +278,28 @@ def find_binary(build_dir, config, name):
     raise RegressionError(f"{name} not found under {build_dir}")
 
 
-def apply_fixture(fixture, workspace):
+def apply_fixture_entries(fixture, base):
     if not fixture:
         return
     if isinstance(fixture, str):
         source = fixture if os.path.isabs(fixture) else os.path.join(SCRIPT_DIR, fixture)
-        shutil.copytree(source, workspace, dirs_exist_ok=True)
+        shutil.copytree(source, base, dirs_exist_ok=True)
         return
     if not isinstance(fixture, dict):
         raise RegressionError("fixture must be an object of relative path -> content")
     for relative, content in fixture.items():
-        target = os.path.join(workspace, relative)
-        os.makedirs(os.path.dirname(target) or workspace, exist_ok=True)
+        target = os.path.join(base, relative)
+        os.makedirs(os.path.dirname(target) or base, exist_ok=True)
         if isinstance(content, str):
             text = content
         else:
             text = json.dumps(content, indent=2)
         with open(target, "w", encoding="utf-8") as handle:
             handle.write(text)
+
+
+def apply_fixture(fixture, workspace):
+    apply_fixture_entries(fixture, workspace)
 
 
 def run_rpc_case(case, cli_exe, work_root, verbose):
@@ -304,6 +309,24 @@ def run_rpc_case(case, cli_exe, work_root, verbose):
     os.makedirs(data_dir, exist_ok=True)
     os.makedirs(workspace, exist_ok=True)
     apply_fixture(case.get("fixture"), workspace)
+
+    # Isolate the per-user config dir (catalog, MCP definitions, ...) so a case
+    # never reads or writes the real one.
+    env = dict(os.environ)
+    if os.name == "nt":
+        env["LOCALAPPDATA"] = directory
+    else:
+        env["XDG_CONFIG_HOME"] = directory
+    config_dir = os.path.join(directory, "Kantoku")
+    os.makedirs(config_dir, exist_ok=True)
+    apply_fixture_entries(case.get("configFixture"), config_dir)
+    for key, value in (case.get("env") or {}).items():
+        text = str(value)
+        text = text.replace("${tmp}", directory)
+        text = text.replace("${workspace}", workspace)
+        text = text.replace("${dataDir}", data_dir)
+        text = text.replace("${configDir}", config_dir)
+        env[str(key)] = text
 
     argv = [
         cli_exe,
@@ -316,7 +339,7 @@ def run_rpc_case(case, cli_exe, work_root, verbose):
     ]
     if verbose:
         print("    $ " + " ".join(argv))
-    process = RpcProcess(argv, cwd=workspace)
+    process = RpcProcess(argv, cwd=workspace, env=env)
     results = []
     errors = []
     timeout = case.get("timeout", DEFAULT_TIMEOUT)
@@ -419,6 +442,54 @@ def run_hancho_case(case, probe_exe, work_root, verbose):
     return errors, directory
 
 
+def run_probe_case(case, probe_exe, work_root, verbose):
+    directory = tempfile.mkdtemp(prefix="case-", dir=work_root)
+    request_path = os.path.join(directory, "request.json")
+    with open(request_path, "w", encoding="utf-8") as handle:
+        json.dump(case.get("request", {}), handle)
+
+    subcommand = case.get("subcommand", "")
+    if not subcommand:
+        return ["probe case requires 'subcommand'"], directory
+
+    env = os.environ.copy()
+    env["USERPROFILE"] = directory
+    env["HOME"] = directory
+    argv = [probe_exe, subcommand, "--request", request_path]
+    if verbose:
+        print("    $ " + " ".join(argv))
+    completed = subprocess.run(
+        argv,
+        cwd=SCRIPT_DIR,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=case.get("timeout", DEFAULT_TIMEOUT),
+    )
+    if verbose:
+        print("    probe stdout: " + completed.stdout.strip())
+        if completed.stderr.strip():
+            print("    probe stderr: " + completed.stderr.strip())
+    if completed.returncode != 0:
+        return [
+            f"probe exited with {completed.returncode}: "
+            f"{completed.stderr.strip() or completed.stdout.strip()}"
+        ], directory
+
+    try:
+        result = json.loads(completed.stdout.strip().splitlines()[-1])
+    except (IndexError, json.JSONDecodeError):
+        return [
+            f"probe output is not JSON: stdout={completed.stdout!r} "
+            f"stderr={completed.stderr!r}"
+        ], directory
+
+    expect = case.get("expect", {})
+    return match_value(expect, result, "result"), directory
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -471,7 +542,9 @@ def main(argv=None):
 
     cli_exe = probe_exe = None
     needs_cli = any(case.get("kind") == "rpc" for case in cases)
-    needs_probe = any(case.get("kind") == "hancho_cli" for case in cases)
+    needs_probe = any(
+        case.get("kind") in ("hancho_cli", "probe") for case in cases
+    )
     try:
         if needs_cli:
             cli_exe = find_binary(build_dir, args.config, "kantoku-cli.exe")
@@ -499,6 +572,10 @@ def main(argv=None):
                 errors, directory = run_rpc_case(case, cli_exe, work_root, args.verbose)
             elif kind == "hancho_cli":
                 errors, directory = run_hancho_case(
+                    case, probe_exe, work_root, args.verbose
+                )
+            elif kind == "probe":
+                errors, directory = run_probe_case(
                     case, probe_exe, work_root, args.verbose
                 )
             else:

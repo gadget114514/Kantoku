@@ -11,6 +11,8 @@
 #include "core/recall/recall.h"
 #include "core/rpc/rpc_catalog.h"
 #include "core/rpc/rpc_util.h"
+#include "core/secrets/key_store.h"
+#include "core/secrets/provider_keys.h"
 #include "core/supervisor/runtime.h"
 #include "core/tools/builtin_tools.h"
 
@@ -626,7 +628,35 @@ RpcDispatcher::RpcDispatcher(RpcDispatcherOptions options)
       options_.catalog_config_dir.empty()
           ? kantoku::catalog::default_config_dir()
           : options_.catalog_config_dir;
-  catalog_ = std::make_unique<CatalogRpcService>(catalog_config_dir);
+  CatalogRpcOptions catalog_options;
+  catalog_options.config_dir = catalog_config_dir;
+  catalog_options.data_dir = options_.data_dir;
+  catalog_options.keys.write = options_.catalog_key_write;
+  catalog_options.keys.read = options_.catalog_key_read;
+  catalog_options.keys.erase = options_.catalog_key_erase;
+  catalog_options.resolve_secret = options_.catalog_resolve_secret;
+  catalog_options.apply_provider_config = [this](std::string* error) {
+    auto* service = dynamic_cast<SessionAgentService*>(agent_);
+    if (service == nullptr) {
+      if (error != nullptr) {
+        *error = "agent runtime is not available; restart to apply";
+      }
+      return false;
+    }
+    const auto loaded = agent::load_agent_config(options_.data_dir);
+    if (!loaded.ok) {
+      if (error != nullptr) {
+        *error = loaded.error;
+      }
+      return false;
+    }
+    if (!service->update_config(loaded.config, error)) {
+      return false;
+    }
+    set_default_model(loaded.config.provider.model);
+    return true;
+  };
+  catalog_ = std::make_unique<CatalogRpcService>(std::move(catalog_options));
   catalog_->set_event_sink(
       [this](const std::string& type, nlohmann::json params) {
         emit_event(type, std::move(params));
@@ -876,6 +906,29 @@ void RpcDispatcher::register_methods() {
   });
   register_method("catalog.reload",
                   [this](const auto& p) { return catalog_reload(p); });
+  register_method("catalog.providers", [this](const auto& p) {
+    return catalog_providers(p);
+  });
+  register_method("catalog.open_key_page", [this](const auto& p) {
+    return catalog_open_key_page(p);
+  });
+  register_method("catalog.set_key",
+                  [this](const auto& p) { return catalog_set_key(p); });
+  register_method("catalog.delete_key",
+                  [this](const auto& p) { return catalog_delete_key(p); });
+  register_method("catalog.probe",
+                  [this](const auto& p) { return catalog_probe(p); });
+  register_method("catalog.use",
+                  [this](const auto& p) { return catalog_use(p); });
+
+  // secrets.*
+  register_method("secrets.migrate_credentials", [this](const auto& p) {
+    return secrets_migrate_credentials(p);
+  });
+  register_method("provider.list",
+                  [this](const auto& p) { return provider_list(p); });
+  register_method("provider.resolve",
+                  [this](const auto& p) { return provider_resolve(p); });
 
   // approval.*
   register_method("approval.list",
@@ -1046,6 +1099,9 @@ nlohmann::json RpcDispatcher::workspace_status(const nlohmann::json& params) {
   nlohmann::json result = {
       {"workspace", kantoku::platform::path_to_utf8(options_.workspace)},
       {"dataDir", kantoku::platform::path_to_utf8(options_.data_dir)},
+      {"privateDir",
+       kantoku::platform::path_to_utf8(
+           kantoku::platform::resolve_private_dir())},
       {"protocolVersion", std::string(kProtocolVersion)},
       {"model", options_.model},
       {"sessionId", default_session_id_},
@@ -1928,6 +1984,29 @@ nlohmann::json RpcDispatcher::agent_prompt(const nlohmann::json& params) {
   request.harness = param_string(params, "harness");
   request.provider = param_string(params, "provider");
   request.api_key_spec = param_string(params, "apiKeySpec");
+  // A provider.list entry id from the New Session dialog: built-ins are
+  // handled by apply_provider_override; catalog ids resolve to their
+  // kind/baseUrl/key here.
+  if (!request.provider.empty() && !is_builtin_provider_id(request.provider)) {
+    const nlohmann::json resolved =
+        catalog_->resolve_provider({{"providerId", request.provider},
+                                    {"model", request.model}});
+    if (resolved.value("ok", false)) {
+      request.provider_kind = resolved.value("kind", std::string());
+      request.provider_base_url = resolved.value("baseUrl", std::string());
+      if (request.api_key_spec.empty()) {
+        request.api_key_spec = resolved.value("apiKeySpec", std::string());
+      }
+      request.clear_api_key = resolved.value("anonymous", false);
+      if (request.model.empty() || !param_has(params, "model")) {
+        const std::string catalog_model = resolved.value("model", std::string());
+        if (!catalog_model.empty()) {
+          request.model = catalog_model;
+          request.model_explicit = true;
+        }
+      }
+    }
+  }
   request.max_turns = param_int(params, "maxTurns", 0);
   request.run_id = param_string(params, "runId");
   request.skip_topic_check = param_bool(params, "skipTopicCheck", false);
@@ -1965,6 +2044,10 @@ nlohmann::json RpcDispatcher::agent_prompt(const nlohmann::json& params) {
       [this, id](const std::string& tool_name,
                  const std::filesystem::path& target_path,
                  const std::string& reason) -> bool {
+    // The private secrets folder can never be approved.
+    if (platform::path_is_in_private_dir(target_path)) {
+      return false;
+    }
     const std::filesystem::path folder = target_path.has_parent_path()
                                              ? target_path.parent_path()
                                              : target_path;
@@ -2676,6 +2759,67 @@ nlohmann::json RpcDispatcher::catalog_open_definition(
 nlohmann::json RpcDispatcher::catalog_reload(const nlohmann::json& params) {
   (void)params;
   return catalog_->reload();
+}
+
+nlohmann::json RpcDispatcher::catalog_providers(
+    const nlohmann::json& params) {
+  return catalog_->providers(params);
+}
+
+nlohmann::json RpcDispatcher::catalog_open_key_page(
+    const nlohmann::json& params) {
+  return catalog_->open_key_page(params);
+}
+
+nlohmann::json RpcDispatcher::catalog_set_key(const nlohmann::json& params) {
+  return catalog_->set_key(params);
+}
+
+nlohmann::json RpcDispatcher::catalog_delete_key(
+    const nlohmann::json& params) {
+  return catalog_->delete_key(params);
+}
+
+nlohmann::json RpcDispatcher::catalog_probe(const nlohmann::json& params) {
+  return catalog_->probe(params);
+}
+
+nlohmann::json RpcDispatcher::catalog_use(const nlohmann::json& params) {
+  return catalog_->use(params);
+}
+
+nlohmann::json RpcDispatcher::provider_list(const nlohmann::json& params) {
+  return catalog_->provider_list(params);
+}
+
+nlohmann::json RpcDispatcher::provider_resolve(
+    const nlohmann::json& params) {
+  return catalog_->resolve_provider(params);
+}
+
+// ---------------------------------------------------------------------------
+// secrets.*
+// ---------------------------------------------------------------------------
+
+nlohmann::json RpcDispatcher::secrets_migrate_credentials(
+    const nlohmann::json& params) {
+  (void)params;
+  secrets::KeyStore store(options_.secrets_dir);
+  secrets::CredentialBackend credentials;
+  credentials.read = options_.credential_read;
+  credentials.erase = options_.credential_erase;
+  secrets::ProviderSecrets provider_secrets(store, std::move(credentials));
+  const secrets::CredentialMigration migration =
+      provider_secrets.migrate_credentials(options_.data_dir / "config.json");
+  nlohmann::json result = {
+      {"ok", migration.ok},
+      {"migrated", migration.migrated},
+      {"providerIds", migration.provider_ids},
+  };
+  if (!migration.error.empty()) {
+    result["error"] = migration.error;
+  }
+  return result;
 }
 
 // ---------------------------------------------------------------------------

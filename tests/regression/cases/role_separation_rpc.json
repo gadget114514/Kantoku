@@ -1,0 +1,167 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "name": "role separation: built-in harnesses expose distinct permissions and drivers",
+      "kind": "rpc",
+      "steps": [
+        {
+          "request": { "method": "harness.list", "params": {} },
+          "expect": {
+            "result": {
+              "harnesses": {
+                "$contains": [
+                  {
+                    "id": "supervisor",
+                    "driver": "supervisor",
+                    "modelRole": "supervisor",
+                    "permissions": {
+                      "write": "scoped",
+                      "exec": "none"
+                    },
+                    "context": {
+                      "brief": true,
+                      "topicShift": "off"
+                    }
+                  },
+                  {
+                    "id": "design",
+                    "driver": "agent",
+                    "modelRole": "design",
+                    "tools": {
+                      "deny": ["bash"]
+                    },
+                    "permissions": {
+                      "write": "scoped",
+                      "exec": "none"
+                    }
+                  },
+                  {
+                    "id": "coding",
+                    "driver": "agent",
+                    "modelRole": "default",
+                    "permissions": {
+                      "write": "session",
+                      "exec": "full"
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "role separation: session switches across supervisor, design, and coding",
+      "kind": "rpc",
+      "steps": [
+        {
+          "request": {
+            "method": "session.create",
+            "params": {
+              "purpose": "role switch test",
+              "harness": "supervisor"
+            }
+          },
+          "expect": {
+            "result": { "ok": true, "sessionId": "$regex:^ses" }
+          }
+        },
+        {
+          "request": {
+            "method": "session.harness.get",
+            "params": { "sessionId": "${steps.0.result.sessionId}" }
+          },
+          "expect": {
+            "result": { "harness": "supervisor", "source": "header" }
+          }
+        },
+        {
+          "request": {
+            "method": "session.harness.set",
+            "params": {
+              "sessionId": "${steps.0.result.sessionId}",
+              "harness": "design",
+              "reason": "architecture"
+            }
+          },
+          "expect": {
+            "result": {
+              "harness": "design",
+              "previous": "supervisor"
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "session.harness.set",
+            "params": {
+              "sessionId": "${steps.0.result.sessionId}",
+              "harness": "coding",
+              "reason": "implementation"
+            }
+          },
+          "expect": {
+            "result": {
+              "harness": "coding",
+              "previous": "design"
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "session.harness.get",
+            "params": { "sessionId": "${steps.0.result.sessionId}" }
+          },
+          "expect": {
+            "result": { "harness": "coding", "source": "change" }
+          }
+        }
+      ]
+    },
+    {
+      "name": "role separation: custom harness extends design with read-only permissions",
+      "kind": "rpc",
+      "fixture": {
+        ".kantoku/harnesses/reviewer.json": {
+          "schema_version": 1,
+          "id": "reviewer",
+          "label": "Reviewer",
+          "extends": "design",
+          "tools": {
+            "allow": ["read", "memory_query"],
+            "deny": ["write", "edit", "bash"]
+          },
+          "permissions": {
+            "write": "none",
+            "write_scope": [],
+            "exec": "none"
+          }
+        }
+      },
+      "steps": [
+        {
+          "request": { "method": "harness.list", "params": {} },
+          "expect": {
+            "result": {
+              "harnesses": {
+                "$contains": [
+                  {
+                    "id": "reviewer",
+                    "driver": "agent",
+                    "modelRole": "design",
+                    "permissions": {
+                      "write": "none",
+                      "exec": "none"
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

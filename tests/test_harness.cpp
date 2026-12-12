@@ -379,7 +379,9 @@ void test_permission_narrowing() {
   CHECK(has_tool(resolved.tools, "bash"));
   CHECK(has_tool(resolved.tools, "write"));
   CHECK(resolved.permissions.allow_outside_path);
-  CHECK_EQ(resolved.permissions.denied_dirs.size(), std::size_t(1));
+  CHECK(contains_path(resolved.permissions.denied_dirs, workspace / "secret"));
+  CHECK(contains_path(resolved.permissions.denied_dirs,
+                      kantoku::platform::resolve_private_dir()));
   CHECK_EQ(resolved.permissions.exec, ExecPermission::Full);
 
   // write scoped: doc/ and ${plan_dir} intersect, src/sub falls inside src.

@@ -24,6 +24,20 @@ import {
   migrateSessionPref,
   migrateSessionPrefs,
 } from "../web/js/harness.js";
+import {
+  capabilityBadges,
+  filterProviders,
+  freeLimitsSummary,
+  probeChecks,
+  providerEndpointType,
+  providerFreeLevel,
+  providerIsFullyFree,
+  providerKeyStatus,
+  providerModelIds,
+  providerUnusableReason,
+  groupProviderEntries,
+  visibleProviderEntries,
+} from "../web/js/catalog.js";
 
 const NODES = [
   {
@@ -183,6 +197,163 @@ test("formatHarnessChange renders the separator line", () => {
     "— Design → Coding —",
   );
   assert.equal(formatHarnessChange("supervisor", "design"), "— Supervisor → Design —");
+});
+
+const CATALOG_PROVIDERS = [
+  {
+    id: "alpha",
+    name: "Alpha",
+    source: "list-a",
+    hasKey: true,
+    envDetected: false,
+    endpoints: { openai: "https://a.example", anthropic: null },
+    auth: { anonymous: false },
+    limits: { rpm: 30, rpd: 1000, raw: "30 RPM" },
+    models: [{ id: "a-1", tools: true }],
+  },
+  {
+    id: "beta",
+    name: "Beta",
+    source: "list-b",
+    hasKey: false,
+    envDetected: true,
+    endpoints: { openai: null, anthropic: "https://b.example" },
+    auth: { anonymous: false },
+    limits: { raw: "unlimited-ish" },
+    models: [{ id: "b-1", tools: false }],
+  },
+  {
+    id: "gamma",
+    name: "Gamma",
+    hasKey: false,
+    envDetected: false,
+    endpoints: { openai: "https://g.example", anthropic: "https://g.example" },
+    auth: { anonymous: true },
+    limits: {},
+    models: [],
+  },
+];
+
+test("catalog key status follows credential, env and anonymity", () => {
+  assert.equal(providerKeyStatus(CATALOG_PROVIDERS[0]), "saved");
+  assert.equal(providerKeyStatus(CATALOG_PROVIDERS[1]), "env");
+  assert.equal(providerKeyStatus(CATALOG_PROVIDERS[2]), "not-needed");
+  assert.equal(providerKeyStatus({ auth: {} }), "missing");
+  assert.equal(providerKeyStatus(null), "missing");
+});
+
+test("catalog endpoint type and limits summary", () => {
+  assert.equal(providerEndpointType(CATALOG_PROVIDERS[0]), "openai");
+  assert.equal(providerEndpointType(CATALOG_PROVIDERS[1]), "anthropic");
+  assert.equal(providerEndpointType(CATALOG_PROVIDERS[2]), "openai+anthropic");
+  assert.equal(providerEndpointType({}), "none");
+  assert.equal(freeLimitsSummary({ rpm: 30, rpd: 1000 }), "30 RPM · 1000 RPD");
+  assert.equal(freeLimitsSummary({ raw: "unlimited-ish" }), "unlimited-ish");
+  assert.equal(freeLimitsSummary(null), "");
+});
+
+test("catalog filters mirror the RPC filter object", () => {
+  assert.equal(filterProviders(CATALOG_PROVIDERS, {}).length, 3);
+  assert.deepEqual(
+    filterProviders(CATALOG_PROVIDERS, { openaiOnly: true }).map((p) => p.id),
+    ["alpha", "gamma"],
+  );
+  assert.deepEqual(
+    filterProviders(CATALOG_PROVIDERS, { noKeyNeeded: true }).map((p) => p.id),
+    ["gamma"],
+  );
+  assert.deepEqual(
+    filterProviders(CATALOG_PROVIDERS, { hasKey: true }).map((p) => p.id),
+    ["alpha", "beta"],
+  );
+  assert.deepEqual(
+    filterProviders(CATALOG_PROVIDERS, { tools: true }).map((p) => p.id),
+    ["alpha"],
+  );
+  assert.deepEqual(
+    filterProviders(CATALOG_PROVIDERS, { text: "a-1" }).map((p) => p.id),
+    ["alpha"],
+  );
+  assert.deepEqual(
+    filterProviders(
+      [{ id: "full", free: "full" }, { id: "trial", free: "trial" }],
+      { freeOnly: true },
+    ).map((p) => p.id),
+    ["full"],
+  );
+});
+
+test("catalog capability badges and probe checks aggregate cache results", () => {
+  const provider = {
+    capability: {
+      models: {
+        "m-1": {
+          checks: {
+            models: { ok: true },
+            chat: { ok: true },
+            tools: { ok: false, error: "no tool call" },
+          },
+        },
+        "m-2": { checks: { tools: { ok: true } } },
+      },
+    },
+  };
+  assert.deepEqual(capabilityBadges(provider), [
+    { name: "models", ok: true },
+    { name: "chat", ok: true },
+    { name: "tools", ok: true },
+  ]);
+  assert.deepEqual(capabilityBadges({}), []);
+  assert.deepEqual(
+    probeChecks({
+      checks: {
+        models: { ok: true, error: "" },
+        chat: { ok: false, error: "HTTP 401" },
+      },
+    }),
+    [
+      { name: "models", ok: true, error: "" },
+      { name: "chat", ok: false, error: "HTTP 401" },
+    ],
+  );
+  assert.deepEqual(probeChecks({ error: "nope" }), []);
+});
+
+test("provider.list helpers filter, group and badge entries", () => {
+  const entries = [
+    { id: "opencode", origin: "builtin", usable: true, free: "unknown",
+      models: [{ id: "m-2" }, { id: "m-1" }],
+      capability: { models: { "m-1": { ok: true } } } },
+    { id: "openai", origin: "builtin", usable: false,
+      unusableReason: "API key needed", models: [] },
+    { id: "free-one", origin: "catalog:list-a", usable: true, free: "full",
+      models: [{ id: "f-1" }] },
+    { id: "keyed-one", origin: "catalog:list-a", usable: false,
+      unusableReason: "API key needed", models: [{ id: "k-1" }] },
+  ];
+
+  assert.deepEqual(
+    visibleProviderEntries(entries).map((entry) => entry.id),
+    ["opencode", "free-one"],
+  );
+  assert.equal(visibleProviderEntries(entries, { showAll: true }).length, 4);
+
+  const groups = groupProviderEntries(entries);
+  assert.deepEqual(groups.map((group) => group.key), ["builtin", "catalog"]);
+  assert.deepEqual(
+    groups[1].entries.map((entry) => entry.id),
+    ["free-one", "keyed-one"],
+  );
+
+  assert.equal(providerFreeLevel(entries[2]), "full");
+  assert.equal(providerIsFullyFree(entries[2]), true);
+  assert.equal(providerFreeLevel({ free: "weird" }), "");
+  assert.equal(providerUnusableReason(entries[3]), "API key needed");
+  assert.equal(providerUnusableReason(entries[2]), "");
+
+  // Probe-verified models sort first.
+  assert.deepEqual(providerModelIds(entries[0]), ["m-1", "m-2"]);
+  assert.deepEqual(providerModelIds({}), []);
 });
 
 test("harness_change entries become separators in the chat timeline", () => {

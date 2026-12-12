@@ -98,6 +98,7 @@ Name: "addpathsystem"; Description: "{cm:AddPathSystem}"; GroupDescription: "{cm
 [Files]
 Source: "kantoku.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "kantoku-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "ktk.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "kantoku-replay.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 

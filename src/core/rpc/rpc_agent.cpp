@@ -103,7 +103,9 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
     effective_provider = options_.provider;
     effective_config = options_.config;
   }
-  if (!request.provider.empty() || !request.api_key_spec.empty()) {
+  if (!request.provider.empty() || !request.api_key_spec.empty() ||
+      !request.provider_kind.empty() || !request.provider_base_url.empty() ||
+      request.clear_api_key) {
     if (options_.http == nullptr) {
       *target_error = "HTTP client is not configured for provider override";
       return nullptr;
@@ -113,8 +115,20 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
                                      !request.api_key_spec.empty(),
                                      !request.model.empty());
     }
+    // Catalog provider overrides (provider.list entry id) are applied after
+    // the built-in preset so their kind/base URL always win.
+    if (!request.provider_kind.empty()) {
+      effective_config.provider.provider.kind =
+          request.provider_kind == "anthropic" ? llm::ProviderKind::Anthropic
+                                               : llm::ProviderKind::OpenAi;
+    }
+    if (!request.provider_base_url.empty()) {
+      effective_config.provider.provider.base_url = request.provider_base_url;
+    }
     if (!request.api_key_spec.empty()) {
       effective_config.provider.provider.api_key_spec = request.api_key_spec;
+    } else if (request.clear_api_key) {
+      effective_config.provider.provider.api_key_spec.clear();
     }
     auto created =
         llm::make_provider(effective_config.provider.provider, *options_.http);
@@ -251,6 +265,8 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
     }
   }
   run_options.approve_outside_path = request.approve_outside_path;
+  // The private secrets folder is always denied, harness or not.
+  platform::append_private_dir_deny(&run_options.denied_dirs);
   if (resolved.has_value() &&
       (!resolved->permissions.allow_outside_path ||
        resolved->permissions.write_scope_empty)) {

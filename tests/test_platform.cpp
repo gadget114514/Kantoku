@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <string>
 
@@ -61,6 +63,32 @@ int run_platform_tests() {
   CHECK_EQ(resolve_secret("${KANTOKU_TEST_SECRET}").value_or(""),
            "s3cr3t-value-123");
   CHECK(!resolve_secret("env:KANTOKU_TEST_SECRET_MISSING").has_value());
+
+  // Private secrets folder: canonical form, text matching and deny-list
+  // insertion (no file access needed).
+  const Path private_dir = resolve_private_dir();
+  CHECK(!private_dir.empty());
+  CHECK(path_is_in_private_dir(private_dir));
+  CHECK(path_is_in_private_dir(private_dir / "api_keys.json"));
+  CHECK(!path_is_in_private_dir(root));
+  CHECK(text_mentions_private_dir(path_to_utf8(private_dir)));
+  CHECK(text_mentions_private_dir("cat ~/.kantoku/private/api_keys.json"));
+  CHECK(text_mentions_private_dir("cat $HOME/.kantoku/private/api_keys.json"));
+  CHECK(text_mentions_private_dir("cat ${HOME}/.kantoku/private/api_keys.json"));
+  CHECK(text_mentions_private_dir(
+      "type %USERPROFILE%\\.kantoku\\private\\api_keys.json"));
+  CHECK(!text_mentions_private_dir("echo hello"));
+#ifdef _WIN32
+  std::string upper = path_to_utf8(private_dir);
+  std::transform(upper.begin(), upper.end(), upper.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+  CHECK(path_is_in_private_dir(path_from_utf8(upper)));
+  CHECK(text_mentions_private_dir("type " + upper + "\\api_keys.json"));
+#endif
+  std::vector<Path> denied;
+  append_private_dir_deny(&denied);
+  append_private_dir_deny(&denied);
+  CHECK_EQ(denied.size(), std::size_t(1));
 
   bool missing = false;
   CHECK_EQ(expand_env_references("value=${KANTOKU_TEST_SECRET}", &missing),

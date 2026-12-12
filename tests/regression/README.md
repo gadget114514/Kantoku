@@ -84,6 +84,13 @@ with a fresh data directory and workspace, then sends each step as one JSON-RPC
 - `fixture` is an object of workspace-relative path to file content (a string
   is written verbatim, anything else as pretty JSON). A string value is treated
   as a directory under `tests/regression` to copy.
+- `configFixture` is the same shape but is written under the case's isolated
+  per-user config directory (`<tmp>/Kantoku`), for catalog / MCP definitions.
+  The RPC child runs with `LOCALAPPDATA` (Windows) or `XDG_CONFIG_HOME`
+  (POSIX) pointed at the case temp directory, so cases never touch the real
+  user config.
+- `env` adds environment variables to the RPC child. Values may reference
+  `${tmp}`, `${workspace}`, `${dataDir}` and `${configDir}`.
 - `expect` is matched against the whole response envelope, so
   `{"result": {...}}` and `{"error": {...}}` both work.
 - Step references: `${steps.N.result.path.to.value}` resolves against the

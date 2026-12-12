@@ -895,12 +895,12 @@ Hancho の教訓（呼び出しごとに `data-dir` がズレると状態が迷�
 └── skills/                  # ワークスペース固有のオンデマンドスキル（信頼済みのみ読込）
 ```
 
-ユーザー共通設定（プロバイダ定義、API キーの環境変数名／OS 資格情報ストアキー名の参照、共通 MCP 設定の `mcp.json`、テーマ CSS、最近開いた Workspace とピン止めの `workspaces.json`）は OS 標準ディレクトリ（Windows: `%LOCALAPPDATA%\Kantoku\`、Linux: `$XDG_CONFIG_HOME/kantoku/` または `~/.config/kantoku/`、macOS: `~/Library/Application Support/Kantoku/`）に配置する。
+ユーザー共通設定（プロバイダ定義、API キーの環境変数名／`api_keys.json` の `key:<provider>` 参照／旧資格情報ストアキー名の参照、共通 MCP 設定の `mcp.json`、テーマ CSS、最近開いた Workspace とピン止めの `workspaces.json`）は OS 標準ディレクトリ（Windows: `%LOCALAPPDATA%\Kantoku\`、Linux: `$XDG_CONFIG_HOME/kantoku/` または `~/.config/kantoku/`、macOS: `~/Library/Application Support/Kantoku/`）に配置する。API キー本体は `%USERPROFILE%\.kantoku\private\api_keys.json`（POSIX: `$HOME/.kantoku/private/api_keys.json`）に置く。
 
 #### 9.1.1 セキュリティと機密情報の扱い（Kantoku フォルダ配下への保存禁止）
 
-- **Kantoku フォルダ配下に機密情報を置かない**: `<workspace>/.kantoku/` および OS 標準ディレクトリの `Kantoku/`（`%LOCALAPPDATA%\Kantoku\`、`~/.config/kantoku/`、`~/Library/Application Support/Kantoku/`）のいずれの配下にも、**API キー・アクセストークン・認証情報・その他プライベートな機密データを平文で保存しない**。
-- **参照のみを記述する**: API キー等の認証情報は **環境変数** または **OS 標準の資格情報ストア**（Windows Credential Manager / macOS Keychain / Linux Secret Service）から実行時に取得する。`config.json` や `mcp.json` には環境変数参照（例: `${OPENAI_API_KEY}`）または資格情報キー名のみを記載し、平文のキーらしき値を検出した場合は警告または読み込み拒否とする。
+- **Kantoku フォルダ配下に機密情報を置かない**: `<workspace>/.kantoku/` および OS 標準ディレクトリの `Kantoku/`（`%LOCALAPPDATA%\Kantoku\`、`~/.config/kantoku/`、`~/Library/Application Support/Kantoku/`）のいずれの配下にも、**API キー・アクセストークン・認証情報・その他プライベートな機密データを平文で保存しない**。唯一の例外はユーザー決定による `%USERPROFILE%\.kantoku\private\api_keys.json`（POSIX: `$HOME/.kantoku/private/api_keys.json`）で、エージェントツールからは常に拒否される。
+- **参照のみを記述する**: API キー等の認証情報は **環境変数**、`api_keys.json` の `key:<provider>` 参照、または旧設定の **OS 標準の資格情報ストア**（Windows Credential Manager / macOS Keychain / Linux Secret Service）から実行時に取得する。`config.json` や `mcp.json` には環境変数参照（例: `${OPENAI_API_KEY}`）、`key:<provider>`、資格情報キー名のみを記載し、平文のキーらしき値を検出した場合は警告または読み込み拒否とする。
 - **ログ・履歴からの自動マスク**: `logs/`・`sessions/`・`memory/` およびエラー出力へ書き出す前に、読み込み済みの環境変数／資格情報値や既知のトークン形式（`Authorization: Bearer ...` 等）を自動マスク（レダクション）し、機密情報の漏洩・混入を防ぐ。
 - **信頼済み Workspace 境界**: Workspace 配下の `.kantoku/mcp.json` や `.kantoku/skills/` は、ユーザーが明示的に信頼済みとした Workspace でのみ読み込む。
 

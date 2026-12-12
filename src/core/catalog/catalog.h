@@ -70,6 +70,8 @@ struct CatalogAuth {
   std::string type = "bearer";
   std::string env;
   std::string key_url;
+  // Optional prefix a provider's keys start with (for the paste hint).
+  std::string key_prefix;
   std::string signup;
   bool card = false;
   bool phone = false;
@@ -83,12 +85,32 @@ struct CatalogLimits {
   std::string raw;
 };
 
+// Pricing information used to classify how "free" a provider/model is.
+// Prices are USD per 1M tokens. Most fields are optional; an adapter may only
+// know the raw text.
+struct CatalogPricing {
+  bool has_pricing = false;
+  double input_per_mtok = 0.0;
+  double output_per_mtok = 0.0;
+  // A free tier exists alongside (or instead of) the paid prices.
+  bool free_tier = false;
+  // Free credits that expire / are one-time.
+  bool credit_trial = false;
+  bool expires = false;
+  // Explicit classification from the catalog: full|trial|limited|unknown.
+  std::string free;
+  std::string raw;
+};
+
 struct CatalogModel {
   std::string id;
   std::int64_t ctx = 0;
   bool tools = false;
   bool vision = false;
   std::string tier;
+  CatalogPricing pricing;
+  // Explicit classification from the catalog: full|trial|limited|unknown.
+  std::string free;
 };
 
 struct CatalogTrust {
@@ -107,6 +129,9 @@ struct CatalogProvider {
   CatalogAuth auth;
   std::vector<std::string> url_params;
   CatalogLimits limits;
+  CatalogPricing pricing;
+  // Explicit classification from the catalog: full|trial|limited|unknown.
+  std::string free;
   std::vector<CatalogModel> models;
   CatalogTrust trust;
   // UI-only description text. Never send this to an LLM.
@@ -116,6 +141,10 @@ struct CatalogProvider {
   bool enabled = true;
   int priority = 0;
   std::string api_key_spec;
+
+  // Name of the catalog/<source>.json file this provider came from. Filled by
+  // CatalogStore::reload(); not part of the on-disk catalog schema.
+  std::string source_catalog;
 };
 
 struct CatalogDocument {
@@ -133,6 +162,25 @@ CatalogDocument parse_catalog(const nlohmann::json& document);
 CatalogProvider parse_provider(const nlohmann::json& node);
 nlohmann::json provider_to_json(const CatalogProvider& provider);
 nlohmann::json catalog_to_json(const CatalogDocument& document);
+
+// ---------------------------------------------------------------------------
+// "Fully free" classification
+// ---------------------------------------------------------------------------
+//
+// Returns one of "full", "trial", "limited" or "unknown" for a provider (or
+// one of its models when `model` is given). The rule is documented in
+// doc/free-provider-routing-spec.md §1.3:
+//   1. An explicit catalog `free` value (provider/model, or pricing.free) wins.
+//   2. Free credits that expire / are one-time      -> "trial".
+//   3. Signup needs a card or phone                  -> "limited".
+//   4. No paid price for the listed models (all zero/absent) and at least one
+//      model, no expiry/credit trial                 -> "full".
+//   5. Otherwise                                    -> "unknown".
+// Raw pricing/limit text is only used as a hint when no structured field says
+// anything ("trial"/"credit"/"expire" -> trial, "card"/"phone" -> limited).
+std::string classify_free(const CatalogProvider& provider,
+                          const CatalogModel* model = nullptr);
+bool is_free_classification(std::string_view value);
 
 // ---------------------------------------------------------------------------
 // Loader execution

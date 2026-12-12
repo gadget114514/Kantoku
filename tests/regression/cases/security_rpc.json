@@ -1,0 +1,205 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "name": "security: catalog.open_key_page rejects non-https URLs",
+      "kind": "rpc",
+      "configFixture": {
+        "catalog/security-fixture.json": {
+          "schema_version": 1,
+          "providers": [
+            {
+              "id": "sec-http",
+              "name": "Insecure HTTP Provider",
+              "endpoints": { "openai": "https://api.example/v1" },
+              "auth": {
+                "type": "bearer",
+                "key_url": "http://insecure.example/keys"
+              },
+              "models": [{ "id": "m1", "ctx": 4096 }]
+            },
+            {
+              "id": "sec-file",
+              "name": "File Scheme Provider",
+              "endpoints": { "openai": "https://api.example/v1" },
+              "auth": {
+                "type": "bearer",
+                "key_url": "file:///C:/Windows/System32/calc.exe"
+              },
+              "models": [{ "id": "m1", "ctx": 4096 }]
+            }
+          ]
+        }
+      },
+      "steps": [
+        {
+          "request": {
+            "method": "catalog.open_key_page",
+            "params": { "providerId": "sec-http" }
+          },
+          "expect": {
+            "result": {
+              "ok": false,
+              "error": "$regex:https"
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "catalog.open_key_page",
+            "params": { "providerId": "sec-file" }
+          },
+          "expect": {
+            "result": {
+              "ok": false,
+              "error": "$regex:https"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "security: catalog.set_key never exposes raw secret in catalog.providers",
+      "kind": "rpc",
+      "env": {
+        "USERPROFILE": "${tmp}",
+        "HOME": "${tmp}"
+      },
+      "configFixture": {
+        "catalog/security-key-fixture.json": {
+          "schema_version": 1,
+          "providers": [
+            {
+              "id": "sec-key-test",
+              "name": "Secret Redaction Test",
+              "endpoints": { "openai": "https://api.example/v1" },
+              "auth": { "type": "bearer", "anonymous": false },
+              "models": [{ "id": "m1", "ctx": 4096 }]
+            }
+          ]
+        }
+      },
+      "steps": [
+        {
+          "request": {
+            "method": "catalog.set_key",
+            "params": {
+              "providerId": "sec-key-test",
+              "key": "sk-super-secret-regression-value-999"
+            }
+          },
+          "expect": {
+            "result": {
+              "ok": true,
+              "providerId": "sec-key-test",
+              "hasKey": true
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "catalog.providers",
+            "params": {}
+          },
+          "expect": {
+            "result": {
+              "ok": true,
+              "providers": [
+                {
+                  "id": "sec-key-test",
+                  "hasKey": true
+                }
+              ]
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "catalog.delete_key",
+            "params": { "providerId": "sec-key-test" }
+          },
+          "expect": {
+            "result": {
+              "ok": true
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "security: approval.decide rejects unknown id and invalid decision",
+      "kind": "rpc",
+      "steps": [
+        {
+          "request": {
+            "method": "approval.decide",
+            "params": {
+              "approvalId": "appr_does_not_exist",
+              "decision": "approved"
+            }
+          },
+          "expect": {
+            "error": {
+              "message": "$regex:approval not found"
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "approval.decide",
+            "params": {
+              "approvalId": "appr_does_not_exist",
+              "decision": "bypass"
+            }
+          },
+          "expect": {
+            "error": {
+              "message": "$regex:must be approved or denied"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "security: session harness rejects traversal-like and unknown harness ids",
+      "kind": "rpc",
+      "steps": [
+        {
+          "request": {
+            "method": "session.create",
+            "params": {
+              "purpose": "valid session",
+              "harness": "design"
+            }
+          },
+          "expect": {
+            "result": { "ok": true, "sessionId": "$regex:^ses" }
+          }
+        },
+        {
+          "request": {
+            "method": "session.harness.set",
+            "params": {
+              "sessionId": "${steps.0.result.sessionId}",
+              "harness": "../../etc/passwd"
+            }
+          },
+          "expect": {
+            "error": { "message": "$regex:unknown harness" }
+          }
+        },
+        {
+          "request": {
+            "method": "session.harness.get",
+            "params": {
+              "sessionId": "${steps.0.result.sessionId}"
+            }
+          },
+          "expect": {
+            "result": { "harness": "design" }
+          }
+        }
+      ]
+    }
+  ]
+}

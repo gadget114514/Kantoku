@@ -263,6 +263,7 @@ bool CatalogStore::reload(std::string* error) {
         continue;
       }
       CatalogProvider provider = parse_provider(item);
+      provider.source_catalog = source_name;
       const auto existing = provider_source.find(provider.id);
       if (existing != provider_source.end()) {
         warnings.push_back("provider '" + provider.id + "' from catalog '" +

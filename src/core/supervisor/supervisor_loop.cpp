@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "core/supervisor/tool_set.h"
+#include "platform/platform.h"
 
 namespace kantoku::supervisor {
 namespace {
@@ -772,6 +773,7 @@ std::string SupervisorLoop::execute_tool(const std::string& name,
              const std::string&) { return false; };
     }
   }
+  platform::append_private_dir_deny(&tool_context.denied_dirs);
   const tools::ToolResult result =
       deps_.tools->invoke(name, arguments, tool_context);
   std::string observation =

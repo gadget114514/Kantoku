@@ -7,6 +7,7 @@
 
 #include "core/exec/projection.h"
 #include "core/supervisor/types.h"
+#include "platform/platform.h"
 
 namespace kantoku::tools {
 namespace {
@@ -59,6 +60,12 @@ ToolResult exec_tool(const nlohmann::json& arguments,
     return normalized_failure({"invalid_arguments",
                                "exec requires a non-empty 'command'",
                                {"provide a read-only command"}});
+  }
+  // Best-effort: refuse commands that spell out the private secrets folder.
+  if (platform::text_mentions_private_dir(command)) {
+    return normalized_failure(
+        {"permission_denied", "command mentions the private secrets folder",
+         {"use the catalog/settings UI to manage API keys"}});
   }
   int timeout = json_int(arguments, "timeout_ms").value_or(
       deps.exec_default_timeout_ms);

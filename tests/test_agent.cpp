@@ -1,6 +1,9 @@
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -13,9 +16,12 @@
 #include "core/agent/compactor.h"
 #include "core/agent/context_assembler.h"
 #include "core/llm/provider.h"
+#include "core/secrets/key_store.h"
+#include "core/secrets/provider_keys.h"
 #include "core/session/session.h"
 #include "core/tools/builtin_tools.h"
 #include "core/tools/tool_registry.h"
+#include "platform/platform.h"
 #include "test_support.h"
 
 namespace {
@@ -383,6 +389,235 @@ void test_read_and_skill_tools() {
   const ToolResult traversal = registry.invoke(
       "read", {{"path", "../outside.txt"}}, context);
   CHECK(!traversal.ok);
+}
+
+void test_key_store_and_private_dir() {
+  using kantoku::secrets::KeyStore;
+
+  const auto root = unique_dir("secrets");
+  const auto home_dir = root / "home";
+  const auto store_dir = home_dir / ".kantoku" / "private";
+  std::filesystem::create_directories(store_dir);
+
+  KeyStore store(store_dir);
+  std::string error;
+  CHECK(!store.has("alpha"));
+  CHECK(store.set("alpha", "secret-alpha", &error));
+  CHECK(error.empty());
+  CHECK(store.has("alpha"));
+  CHECK_EQ(store.get("alpha").value_or(""), std::string("secret-alpha"));
+  CHECK(store.set("beta", "secret-beta", &error));
+
+  nlohmann::json document;
+  {
+    std::ifstream in(store.path(), std::ios::binary);
+    CHECK(static_cast<bool>(in));
+    in >> document;
+  }
+  CHECK_EQ(document.value("schema_version", 0), 1);
+  CHECK_EQ(document.at("keys").value("alpha", std::string()),
+           std::string("secret-alpha"));
+  // The atomic temp file must not survive a successful write.
+  CHECK(!std::filesystem::exists(store.path().string() + ".tmp"));
+
+  // key:<id> resolves through the key store.
+#ifdef _WIN32
+  const char* home_var = "USERPROFILE";
+#else
+  const char* home_var = "HOME";
+#endif
+  const auto previous = kantoku::platform::get_env(home_var);
+  kantoku_test::set_env(home_var,
+                        kantoku::platform::path_to_utf8(home_dir).c_str());
+  CHECK_EQ(kantoku::secrets::resolve_secret_spec("key:alpha").value_or(""),
+           std::string("secret-alpha"));
+  CHECK(!kantoku::secrets::resolve_secret_spec("key:missing").has_value());
+  kantoku_test::set_env(home_var, previous.value_or("").c_str());
+
+  CHECK(store.erase("alpha", &error));
+  CHECK(!store.has("alpha"));
+  CHECK(store.has("beta"));
+
+  // The tool layer always denies the private folder, even when it is an
+  // allowed read/write dir and approve_outside_path would say yes.
+  const std::filesystem::path private_dir =
+      kantoku::platform::resolve_private_dir();
+  const std::filesystem::path workspace = root / "workspace";
+  std::filesystem::create_directories(workspace);
+
+  ToolRegistry registry;
+  kantoku::tools::register_builtin_tools(registry, BuiltinToolOptions{});
+  ToolContext context;
+  context.workspace = workspace;
+  context.allowed_read_dirs = {private_dir};
+  context.allowed_write_dirs = {private_dir};
+  context.approve_outside_path =
+      [](const std::string&, const std::filesystem::path&,
+         const std::string&) { return true; };
+  const std::filesystem::path secret_file = private_dir / "api_keys.json";
+  const std::string secret_path =
+      kantoku::platform::path_to_utf8(secret_file);
+  for (const char* name : {"read", "write", "edit"}) {
+    nlohmann::json arguments = {{"path", secret_path}};
+    if (std::string(name) == "write") {
+      arguments["content"] = "x";
+    } else if (std::string(name) == "edit") {
+      arguments["oldText"] = "a";
+      arguments["newText"] = "b";
+    }
+    const ToolResult result = registry.invoke(name, arguments, context);
+    CHECK(!result.ok);
+    CHECK_EQ(result.error_class, std::string("permission_denied"));
+  }
+
+  // .. traversal resolves back to the same folder.
+  const std::filesystem::path traversal_path =
+      private_dir / "nested" / ".." / private_dir.filename() / "api_keys.json";
+  const ToolResult traversal = registry.invoke(
+      "read", {{"path", kantoku::platform::path_to_utf8(traversal_path)}},
+      context);
+  CHECK(!traversal.ok);
+  CHECK_EQ(traversal.error_class, std::string("permission_denied"));
+
+#ifdef _WIN32
+  // Case variants are denied too.
+  std::string upper = secret_path;
+  std::transform(upper.begin(), upper.end(), upper.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+  const ToolResult case_variant =
+      registry.invoke("read", {{"path", upper}}, context);
+  CHECK(!case_variant.ok);
+  CHECK_EQ(case_variant.error_class, std::string("permission_denied"));
+#endif
+
+  // bash commands that mention the folder are rejected.
+  const ToolResult bash =
+      registry.invoke("bash", {{"command", "type " + secret_path}}, context);
+  CHECK(!bash.ok);
+  CHECK_EQ(bash.error_class, std::string("permission_denied"));
+  const ToolResult bash_home = registry.invoke(
+      "bash", {{"command", "cat ~/.kantoku/private/api_keys.json"}}, context);
+  CHECK(!bash_home.ok);
+  CHECK_EQ(bash_home.error_class, std::string("permission_denied"));
+}
+
+void test_provider_key_save_and_credential_migration() {
+  using kantoku::secrets::CredentialBackend;
+  using kantoku::secrets::KeyStore;
+  using kantoku::secrets::ProviderSecrets;
+
+  const auto root = unique_dir("provider_keys");
+  const auto store_dir = root / "private";
+  std::filesystem::create_directories(store_dir);
+
+  // Fake legacy credential store: records every operation so the save path
+  // can prove it never touches Credential Manager.
+  struct FakeCredentials {
+    std::map<std::string, std::string> values;
+    int reads = 0;
+    int writes = 0;
+    int erases = 0;
+
+    CredentialBackend backend() {
+      CredentialBackend result;
+      result.read = [this](std::string_view target)
+          -> std::optional<std::string> {
+        ++reads;
+        const auto found = values.find(std::string(target));
+        if (found == values.end()) {
+          return std::nullopt;
+        }
+        return found->second;
+      };
+      result.write = [this](std::string_view target, std::string_view secret) {
+        ++writes;
+        values[std::string(target)] = std::string(secret);
+        return true;
+      };
+      result.erase = [this](std::string_view target) {
+        ++erases;
+        return values.erase(std::string(target)) > 0;
+      };
+      return result;
+    }
+  };
+
+  const auto config_path = root / "config.json";
+  const auto write_config = [&](const nlohmann::json& document) {
+    std::ofstream out(config_path, std::ios::binary | std::ios::trunc);
+    out << document.dump(2) << "\n";
+  };
+  const auto read_config = [&]() {
+    std::ifstream in(config_path, std::ios::binary);
+    return nlohmann::json::parse(in);
+  };
+
+  KeyStore store(store_dir);
+  FakeCredentials fake;
+  ProviderSecrets provider_secrets(store, fake.backend());
+
+  // Provider Setting save: a raw key lands in api_keys.json as key:<id>, and
+  // the credential backend is not called at all.
+  const auto saved = provider_secrets.save_key("openai", "sk-raw-123");
+  CHECK(saved.ok);
+  CHECK_EQ(saved.api_key_spec, std::string("key:openai"));
+  CHECK_EQ(store.get("openai").value_or(""), std::string("sk-raw-123"));
+  CHECK_EQ(fake.reads, 0);
+  CHECK_EQ(fake.writes, 0);
+  CHECK_EQ(fake.erases, 0);
+
+  // References are kept verbatim; an empty input keeps the existing spec.
+  const auto reference =
+      provider_secrets.save_key("openai", "env:OPENAI_API_KEY");
+  CHECK(reference.ok);
+  CHECK_EQ(reference.api_key_spec, std::string("env:OPENAI_API_KEY"));
+  const auto empty = provider_secrets.save_key("openai", "");
+  CHECK(empty.ok);
+  CHECK(empty.api_key_spec.empty());
+  CHECK_EQ(store.get("openai").value_or(""), std::string("sk-raw-123"));
+
+  // Migration: credential -> api_keys.json -> key: spec -> credential deleted.
+  fake.values["kantoku-anthropic"] = "legacy-anthropic";
+  write_config({{"provider", {{"apiKeySpec", "cred:kantoku-anthropic"}}}});
+  const auto migration = provider_secrets.migrate_credentials(config_path);
+  CHECK(migration.ok);
+  CHECK_EQ(migration.migrated, 1);
+  CHECK_EQ(store.get("anthropic").value_or(""),
+           std::string("legacy-anthropic"));
+  CHECK_EQ(read_config().at("provider").at("apiKeySpec").get<std::string>(),
+           std::string("key:anthropic"));
+  CHECK(fake.values.find("kantoku-anthropic") == fake.values.end());
+  CHECK_EQ(fake.erases, 1);
+
+  // The default OpenCode auth is not a cred: spec, so migration leaves it (and
+  // any stale credential) alone.
+  fake.values["kantoku-opencode"] = "stale";
+  write_config({{"provider", {{"apiKeySpec", "opencode:opencode"}}}});
+  const auto untouched = provider_secrets.migrate_credentials(config_path);
+  CHECK(untouched.ok);
+  CHECK_EQ(untouched.migrated, 0);
+  CHECK_EQ(read_config().at("provider").at("apiKeySpec").get<std::string>(),
+           std::string("opencode:opencode"));
+  CHECK(fake.values.count("kantoku-opencode") == 1);
+
+  // A failed api_keys.json write keeps both the credential and the cred: spec.
+  const auto blocked = root / "blocked";
+  {
+    std::ofstream out(blocked, std::ios::binary);
+    out << "not a directory";
+  }
+  KeyStore failing_store(blocked);
+  FakeCredentials failing_fake;
+  failing_fake.values["kantoku-openai"] = "keep-me";
+  ProviderSecrets failing_secrets(failing_store, failing_fake.backend());
+  write_config({{"provider", {{"apiKeySpec", "cred:kantoku-openai"}}}});
+  const auto failed = failing_secrets.migrate_credentials(config_path);
+  CHECK(!failed.ok);
+  CHECK_EQ(failed.migrated, 0);
+  CHECK_EQ(read_config().at("provider").at("apiKeySpec").get<std::string>(),
+           std::string("cred:kantoku-openai"));
+  CHECK_EQ(failing_fake.values.at("kantoku-openai"), std::string("keep-me"));
+  CHECK_EQ(failing_fake.erases, 0);
 }
 
 void test_compactor_mechanical_only_skips_llm() {
@@ -785,6 +1020,8 @@ int run_agent_tests() {
   test_role_models_and_config_parse();
   test_context_assembler_excludes_old_ephemeral_brief();
   test_read_and_skill_tools();
+  test_key_store_and_private_dir();
+  test_provider_key_save_and_credential_migration();
   test_compactor_mechanical_only_skips_llm();
   test_compactor_uses_llm_when_mechanical_insufficient();
   test_agent_tool_loop_and_persistence();

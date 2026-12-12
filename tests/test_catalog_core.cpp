@@ -221,6 +221,127 @@ void test_validation() {
   CHECK(!validate_catalog(duplicate_id).empty());
 }
 
+void test_free_classification() {
+  using kantoku::catalog::CatalogModel;
+  using kantoku::catalog::CatalogProvider;
+  using kantoku::catalog::classify_free;
+  using kantoku::catalog::is_free_classification;
+
+  CHECK(is_free_classification("full"));
+  CHECK(is_free_classification("trial"));
+  CHECK(is_free_classification("limited"));
+  CHECK(is_free_classification("unknown"));
+  CHECK(!is_free_classification("free"));
+
+  const auto provider_with_model = []() {
+    CatalogProvider provider;
+    CatalogModel model;
+    model.id = "m1";
+    provider.models.push_back(model);
+    return provider;
+  };
+
+  struct Case {
+    const char* name;
+    CatalogProvider provider;
+    const CatalogModel* model;
+    const char* expected;
+  };
+
+  CatalogProvider explicit_full;
+  explicit_full.free = "full";
+  CatalogProvider explicit_trial;
+  explicit_trial.free = "trial";
+  CatalogProvider credit;
+  credit.pricing.credit_trial = true;
+  CatalogProvider expiring;
+  expiring.pricing.expires = true;
+  CatalogProvider card;
+  card.auth.card = true;
+  CatalogProvider phone;
+  phone.auth.phone = true;
+  CatalogProvider paid = provider_with_model();
+  paid.pricing.has_pricing = true;
+  paid.pricing.input_per_mtok = 1.0;
+  CatalogProvider paid_with_free = provider_with_model();
+  paid_with_free.pricing.has_pricing = true;
+  paid_with_free.pricing.input_per_mtok = 1.0;
+  paid_with_free.pricing.free_tier = true;
+  CatalogProvider raw_trial;
+  raw_trial.limits.raw = "100 requests/day, free trial credits expire";
+  CatalogProvider raw_card;
+  raw_card.limits.raw = "free tier requires a card";
+  CatalogProvider no_models;
+  CatalogProvider classified_by_model;
+  classified_by_model.models.push_back(CatalogModel{.id = "m1"});
+  CatalogModel model_paid;
+  model_paid.id = "m2";
+  model_paid.pricing.has_pricing = true;
+  model_paid.pricing.output_per_mtok = 2.0;
+  classified_by_model.models.push_back(model_paid);
+  CatalogModel model_explicit;
+  model_explicit.id = "m3";
+  model_explicit.free = "limited";
+
+  const std::vector<Case> cases = {
+      {"explicit full", explicit_full, nullptr, "full"},
+      {"explicit trial", explicit_trial, nullptr, "trial"},
+      {"credit trial", credit, nullptr, "trial"},
+      {"expiring", expiring, nullptr, "trial"},
+      {"card required", card, nullptr, "limited"},
+      {"phone required", phone, nullptr, "limited"},
+      {"anonymous free", provider_with_model(), nullptr, "full"},
+      {"paid without free tier", paid, nullptr, "unknown"},
+      {"paid with free tier", paid_with_free, nullptr, "full"},
+      {"raw trial text", raw_trial, nullptr, "trial"},
+      {"raw card text", raw_card, nullptr, "limited"},
+      {"no models", no_models, nullptr, "unknown"},
+      {"model paid", classified_by_model, &model_paid, "unknown"},
+      {"model explicit", classified_by_model, &model_explicit, "limited"},
+  };
+  for (const auto& item : cases) {
+    const std::string actual = item.model == nullptr
+                                   ? classify_free(item.provider)
+                                   : classify_free(item.provider, item.model);
+    if (actual != item.expected) {
+      std::cerr << "free classification case '" << item.name
+                << "': expected " << item.expected << ", got " << actual
+                << "\n";
+    }
+    CHECK_EQ(actual, std::string(item.expected));
+  }
+
+  // Pricing / free / key_prefix round-trip through parse and serialization.
+  const nlohmann::json document = {
+      {"id", "priced"},
+      {"name", "Priced"},
+      {"endpoints", {{"openai", "https://priced.example/v1"}}},
+      {"auth", {{"key_prefix", "pk-"}}},
+      {"pricing", {{"input", 0.5}, {"output", 1.5}, {"free_tier", true},
+                   {"raw", "$0.5 / $1.5 per 1M"}}},
+      {"free", "full"},
+      {"models", {{{"id", "m1"}, {"free", "trial"},
+                   {"pricing", {{"credit_trial", true}}}}}},
+  };
+  const CatalogProvider parsed = kantoku::catalog::parse_provider(document);
+  CHECK_EQ(parsed.auth.key_prefix, std::string("pk-"));
+  CHECK(parsed.pricing.has_pricing);
+  CHECK_EQ(parsed.pricing.input_per_mtok, 0.5);
+  CHECK_EQ(parsed.free, std::string("full"));
+  CHECK_EQ(parsed.models.at(0).free, std::string("trial"));
+  CHECK(parsed.models.at(0).pricing.credit_trial);
+  const nlohmann::json round_trip =
+      kantoku::catalog::provider_to_json(parsed);
+  CHECK_EQ(round_trip["auth"]["key_prefix"].get<std::string>(),
+           std::string("pk-"));
+  CHECK_EQ(round_trip["free"].get<std::string>(), std::string("full"));
+  CHECK_EQ(round_trip["models"][0]["free"].get<std::string>(),
+           std::string("trial"));
+  CHECK_EQ(kantoku::catalog::classify_free(parsed), std::string("full"));
+  CHECK_EQ(kantoku::catalog::classify_free(parsed, &parsed.models.at(0)),
+           std::string("trial"));
+}
+
 void test_run_loader_success() {
   const fs::path dir = fresh_dir("run_success");
   const auto runner = make_runner();
@@ -574,6 +695,7 @@ void test_awesome_loader_end_to_end() {
 int main() {
   test_loader_defs();
   test_validation();
+  test_free_classification();
   test_run_loader_success();
   test_run_loader_env();
   test_run_loader_failure_keeps_file();

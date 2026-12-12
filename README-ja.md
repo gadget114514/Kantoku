@@ -7,7 +7,7 @@
 ## 主な機能
 
 - **ネイティブ GUI（Win32 + WebView2）**：Web アセットをバイナリに埋め込んだ単体実行ファイル（`kantoku.exe`）で、Sessions/Tasks・Chat・Resources/Graph/PTY の 3 ペイン構成を提供します。
-- **マルチプロバイダ対応**：`opencode`・`opencode-go`・`openai`・`anthropic` に対応し、API キーは Windows 資格情報マネージャー（`cred:kantoku-<provider>`）へ暗号化保存できます。
+- **マルチプロバイダ対応**：`opencode`・`opencode-go`・`openai`・`anthropic` に対応。API キーはユーザーのプライベートフォルダ（`%USERPROFILE%\.kantoku\private\api_keys.json`）に平文 JSON で保存し、`key:<provider>` で参照します（`env:` / `cred:` 参照も引き続き利用可能）。このフォルダへは全エージェントツールが常に拒否されます。
 - **シンプルなコアツール構成**：`read`・`write`・`edit`・`bash`（UTF-8 変換・生ログ保存・末尾優先投影対応）・`mcp`（`list` / `enable` / `disable` / `register`）・`memory_query` を搭載。
 - **ハーネス切替**：セッションごとにハーネス（`supervisor` / `design` / `coding`）を選び、システムプロンプト・ツール集合・権限・圧縮方針・ループ上限を JSON の定義データで切り替えます（組み込み定義＋`<data_dir>/harnesses/` で上書き）。ハーネスはセッション権限を狭めるだけで、セッション内で切り替えても同じ会話履歴で続きます。RPC（`harness.list`、`session.harness.get` / `set`）で利用でき、GUI の切替ボタンは実装中です。
 - **階層的なファイルアクセス制御**：

@@ -129,7 +129,7 @@ if (-not $SkipBuild) {
     }
 
     Write-Host "==> Building Kantoku ($Configuration)"
-    & cmake --build $BuildDir --config $Configuration --target kantoku-cli kantoku kantoku-replay
+    & cmake --build $BuildDir --config $Configuration --target kantoku-cli ktk kantoku kantoku-replay
     if ($LASTEXITCODE -ne 0) {
         throw "CMake build failed with exit code $LASTEXITCODE."
     }
@@ -143,6 +143,7 @@ New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
 
 Copy-Item -LiteralPath (Find-Artifact 'kantoku.exe') -Destination $StageDir
 Copy-Item -LiteralPath (Find-Artifact 'kantoku-cli.exe') -Destination $StageDir
+Copy-Item -LiteralPath (Find-Artifact 'ktk.exe') -Destination $StageDir
 $replay = @(
     (Join-Path $BuildDir "$Configuration\kantoku-replay.exe"),
     (Join-Path $BuildDir 'kantoku-replay.exe')

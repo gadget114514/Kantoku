@@ -26,16 +26,19 @@
 ## 2. API Key 保存と解決仕様
 
 1. **設定画面（左上 `⚙` ボタン）からの保存（`gui.config.save`）**
-   - 生の API Key が入力された場合（`cred:` / `env:` / `opencode` 等で始まらない文字列）：
-     - **Windows 資格情報マネージャー** にターゲット名 `kantoku-<providerKind>` として暗号化保存する。
-     - `<data-dir>/config.json` の `provider.apiKeySpec` には生キーではなく **`cred:kantoku-<providerKind>`** のみを書き込む。
-   - 参照指定（`cred:...`, `env:...`, `file:...`, `opencode`, `opencode:opencode-go`）が入力された場合：
-     - そのまま `provider.apiKeySpec` に保存する。
+   - 生の API Key が入力された場合（`cred:` / `env:` / `key:` / `opencode` 等で始まらない文字列）：
+     - `%USERPROFILE%\.kantoku\private\api_keys.json`（POSIX: `$HOME/.kantoku/private/api_keys.json`）に `<providerKind>` をキーとして平文 JSON で保存する。このフォルダは全エージェントツールから常に拒否される。
+     - `<data-dir>/config.json` の `provider.apiKeySpec` には生キーではなく **`key:<providerKind>`** のみを書き込む。
+     - Windows 資格情報マネージャーへは書き込まない。
+   - 参照指定（`key:...`, `env:...`, `cred:...`, `file:...`, `opencode`, `opencode:opencode-go`）が入力された場合：
+     - そのまま `provider.apiKeySpec` に保存する。`opencode` / `opencode-go` の既定認証（`opencode:` 仕様）は変更しない。
    - 空欄のまま保存した場合：
      - 既存の `apiKeySpec` を維持する（キーは上書きしない）。
+   - 旧設定の `cred:NAME` は引き続き読み取り専用で解決する。`cred:kantoku-<id>` が残っている場合は、GUI 起動時に `api_keys.json` へコピーし、`key:<id>` に切り替えた後で資格情報を削除するワンタイム移行を行う（`secrets.migrate_credentials`）。
 
-2. **シークレット解決順序（`platform::resolve_secret`）**
-   - `cred:<name>`：Windows 資格情報マネージャーから取得。
+2. **シークレット解決順序**
+   - `key:<providerId>`：`api_keys.json` から取得（`%USERPROFILE%\.kantoku\private`）。
+   - `cred:<name>`：Windows 資格情報マネージャーから取得（旧設定の互換のみ）。
    - `env:<VAR>`：環境変数から取得。
    - `opencode` / `opencode:opencode`：`OPENCODE_API_KEY` 環境変数 → OpenCode の `auth.json` の `"opencode"` エントリ。
    - `opencode:opencode-go`：`OPENCODE_GO_API_KEY` / `OPENCODE_API_KEY` 環境変数 → OpenCode の `auth.json` の `"opencode-go"` / `"opencode"` エントリ。
@@ -50,7 +53,7 @@
   1. `Provider` (`opencode` / `opencode-go` / `openai` / `anthropic`)
   2. `Base URL`（空欄時は Provider の既定 URL）
   3. `Default model`
-  4. `API Key`（パスワード入力または `cred:...` / `env:...` / `opencode` 参照。現在の解決状態 `apiKeyResolved` を表示）
+  4. `API Key`（パスワード入力または `key:...` / `env:...` / `cred:...` / `opencode` 参照。現在の解決状態 `apiKeyResolved` を表示）
   - 保存時は `config.json` 更新に加え、稼働中の `SessionAgentService` および `RpcDispatcher` の既定モデルへ即時反映する（再起動不要）。
 - **タブ 2：Session Auto-Send**
   - チャット送信時にセッションへ自動付与するコンテキストを、種別ごとのチェックボックス＋カスタム固定テキストで設定し、`gui-state.json`（`autoContext`）へ保存する：

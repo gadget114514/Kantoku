@@ -36,6 +36,20 @@ import {
   harnessOptions,
   migrateSessionPrefs,
 } from "./js/harness.js";
+import {
+  capabilityBadges,
+  filterProviders,
+  freeLimitsSummary,
+  groupProviderEntries,
+  probeChecks,
+  providerEndpointType,
+  providerFreeLevel,
+  providerIsFullyFree,
+  providerKeyStatus,
+  providerModelIds,
+  providerUnusableReason,
+  visibleProviderEntries,
+} from "./js/catalog.js";
 
 const CONTEXT_WINDOW_TOKENS = 200000;
 const WORKSPACE_STORAGE_KEY = "kantoku.workspaces.v1";
@@ -72,6 +86,7 @@ const state = {
   harnesses: [],
   harnessErrors: [],
   activeHarness: null,
+  providerEntries: [],
   collapsedProjects: new Set(),
   collapsedSessions: new Set(),
   leftTree: null,
@@ -1776,15 +1791,35 @@ function openSessionFoldersDialog() {
   });
 }
 
-function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
+async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
   const defaultProvider = state.providerConfig?.providerKind || "opencode";
   const defaultModel =
     state.providerConfig?.model ||
     (state.workspace?.model && state.workspace.model !== "default"
       ? state.workspace.model
       : "subq-savant-1.4-free");
+  await loadProviderEntries();
+  // The demo bridge and older hosts may not answer provider.list; keep the
+  // classic four built-ins as a fallback.
+  const entries =
+    (state.providerEntries || []).length > 0
+      ? state.providerEntries
+      : [
+          { id: "opencode", label: "opencode", origin: "builtin", usable: true, models: [] },
+          { id: "opencode-go", label: "opencode-go", origin: "builtin", usable: true, models: [] },
+          { id: "openai", label: "openai", origin: "builtin", usable: true, models: [] },
+          { id: "anthropic", label: "anthropic", origin: "builtin", usable: true, models: [] },
+        ];
+  const usableEntries = visibleProviderEntries(entries);
+  const initialId =
+    usableEntries.find((entry) => entry.id === defaultProvider)?.id ||
+    usableEntries[0]?.id ||
+    defaultProvider;
+  const initialEntry = entries.find((entry) => entry.id === initialId) || null;
+  const initialModels = initialEntry ? providerModelIds(initialEntry) : [];
   const modelSuggestions = [
     ...new Set([
+      ...initialModels,
       defaultModel,
       "subq-savant-1.4-free",
       "deepseek-v4.1-flash",
@@ -1796,7 +1831,19 @@ function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
       "claude-sonnet-4-5",
     ]),
   ];
-  formModal({
+
+  const providerOptions = [];
+  for (const group of groupProviderEntries(usableEntries)) {
+    for (const entry of group.entries) {
+      providerOptions.push({
+        value: entry.id,
+        label: providerEntryLabel(entry),
+        group: providerGroupLabel(group.key),
+      });
+    }
+  }
+
+  const modal = formModal({
     title: "New Session",
     subtitle: t(
       "harness.newSession.subtitle",
@@ -1870,18 +1917,22 @@ function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
         name: "provider",
         label: "Provider",
         type: "select",
-        value: defaultProvider,
-        options: [
-          { value: "opencode", label: "opencode" },
-          { value: "opencode-go", label: "opencode-go" },
-          { value: "openai", label: "openai" },
-          { value: "anthropic", label: "anthropic" },
-        ],
+        value: initialId,
+        options: providerOptions,
+      },
+      {
+        name: "showAll",
+        label: t(
+          "provider.showAll",
+          "Show unusable providers (key needed)",
+        ),
+        type: "checkbox",
+        value: false,
       },
       {
         name: "model",
         label: "Model",
-        value: defaultModel,
+        value: initialModels[0] || defaultModel,
         suggestions: modelSuggestions,
         placeholder: "subq-savant-1.4-free",
         required: true,
@@ -1898,11 +1949,129 @@ function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
         folders,
         harness: harnessId,
         writableDir: harnessId === "design" ? values.writableDir.trim() : "",
-        provider: values.provider || defaultProvider,
+        provider: values.provider || initialId,
         model: values.model.trim(),
       });
     },
   });
+
+  const providerControl = modal.controls?.get("provider");
+  const showAllControl = modal.controls?.get("showAll");
+  const modelControl = modal.controls?.get("model");
+  if (!providerControl) return;
+
+  const syncModelSuggestions = () => {
+    const entry = entries.find(
+      (item) => String(item.id) === String(providerControl.input.value),
+    );
+    const ids = entry ? providerModelIds(entry) : [];
+    const datalist = modelControl?.input?.list || null;
+    if (datalist) {
+      datalist.replaceChildren(...ids.map((id) => h("option", { value: id })));
+    }
+    if (modelControl) {
+      if (ids.length > 0 && !ids.includes(modelControl.input.value)) {
+        modelControl.input.value = ids[0];
+      }
+      modelControl.input.placeholder = ids[0] || "subq-savant-1.4-free";
+    }
+  };
+
+  const fillProviderOptions = (showAll) => {
+    const select = providerControl.input;
+    const current = select.value;
+    const visible = visibleProviderEntries(entries, { showAll });
+    select.replaceChildren();
+    for (const group of groupProviderEntries(visible)) {
+      const optgroup = document.createElement("optgroup");
+      optgroup.label = providerGroupLabel(group.key);
+      for (const entry of group.entries) {
+        const option = document.createElement("option");
+        option.value = entry.id;
+        option.textContent = providerEntryLabel(entry, { withReason: true });
+        option.disabled = !entry.usable;
+        option.title = entry.usable ? "" : providerUnusableReason(entry);
+        optgroup.append(option);
+      }
+      select.append(optgroup);
+    }
+    const options = [...select.options];
+    if (options.some((option) => option.value === current && !option.disabled)) {
+      select.value = current;
+    } else {
+      const firstUsable = options.find((option) => !option.disabled);
+      if (firstUsable) select.value = firstUsable.value;
+    }
+    syncModelSuggestions();
+  };
+
+  providerControl.input.addEventListener("change", syncModelSuggestions);
+  showAllControl?.input.addEventListener("change", () =>
+    fillProviderOptions(Boolean(showAllControl.input.checked)),
+  );
+  fillProviderOptions(false);
+
+  const openCatalogForKey = () => {
+    const entry = entries.find(
+      (item) => String(item.id) === String(providerControl.input.value),
+    );
+    modal.close("catalog");
+    openSettingsDialog({
+      tab: "catalog",
+      search: entry?.catalogId || entry?.id || "",
+    });
+  };
+  const testButton = h("button", {
+    type: "button",
+    class: "ghost small",
+    text: t("settings.catalog.test", "Test"),
+    onClick: async () => {
+      const entry = entries.find(
+        (item) => String(item.id) === String(providerControl.input.value),
+      );
+      if (!entry || !entry.catalogId) {
+        showToast(
+          t(
+            "provider.test.builtin",
+            "Capability tests are available for imported catalog providers.",
+          ),
+        );
+        return;
+      }
+      testButton.disabled = true;
+      try {
+        const result = await call("catalog.probe", {
+          providerId: entry.catalogId,
+          model: modelControl?.input?.value || "",
+        });
+        if (result?.ok) {
+          showToast(t("provider.test.ok", "Capability test passed."));
+        } else {
+          showToast(
+            result?.error || t("provider.test.failed", "Capability test failed."),
+            { kind: "error" },
+          );
+        }
+        await loadProviderEntries();
+      } catch (error) {
+        showToast(describeError(error), { kind: "error" });
+      } finally {
+        testButton.disabled = false;
+      }
+    },
+  });
+  const manageButton = h("button", {
+    type: "button",
+    class: "ghost small",
+    text: t("provider.manageKeys", "Manage keys in Catalog"),
+    onClick: openCatalogForKey,
+  });
+  const providerField = providerControl.input.closest(".field");
+  if (providerField) {
+    providerField.append(
+      h("div", { class: "field-row provider-quick-actions" }, testButton, manageButton),
+    );
+  }
 }
 
 async function loadProviderConfig() {
@@ -1913,21 +2082,75 @@ async function loadProviderConfig() {
   }
 }
 
+// Merged provider entries (built-in + imported catalog) for the New Session
+// dialog, provider slash commands and the Catalog tab.
+async function loadProviderEntries() {
+  try {
+    const data = await call("provider.list");
+    state.providerEntries = Array.isArray(data?.providers) ? data.providers : [];
+  } catch {
+    state.providerEntries = [];
+  }
+  return state.providerEntries;
+}
+
+function providerEntryById(id) {
+  return (
+    (state.providerEntries || []).find(
+      (entry) => String(entry.id) === String(id),
+    ) || null
+  );
+}
+
+function providerGroupLabel(groupKey) {
+  return groupKey === "builtin"
+    ? t("provider.group.builtin", "Built-in")
+    : t("provider.group.catalog", "Free (catalog)");
+}
+
+// One option label: name, catalog marker, fully-free badge and the reason an
+// unusable provider is disabled.
+function providerEntryLabel(entry, { withReason = false } = {}) {
+  const parts = [entry.label || entry.id];
+  if (String(entry.origin || "").startsWith("catalog:")) {
+    parts.push(`[${entry.id}]`);
+  }
+  if (providerIsFullyFree(entry)) {
+    parts.push(`★ ${t("provider.badge.fullyFree", "Fully free")}`);
+  }
+  if (withReason && !entry.usable) {
+    parts.push(`— ${providerUnusableReason(entry)}`);
+  }
+  return parts.join(" ");
+}
+
 function createPermissionTreeEditor({
   initialRoots = [],
   readDirs = [],
   writeDirs = [],
   denyDirs = [],
+  lockedDirs = [],
 } = {}) {
   const readSet = new Set(readDirs);
   const writeSet = new Set(writeDirs);
   const denySet = new Set(denyDirs);
+  const normalizedLocked = [
+    ...new Set(lockedDirs.filter(Boolean).map((p) => String(p).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase())),
+  ];
+  const isLockedPath = (dirPath) => {
+    const key = String(dirPath || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    return normalizedLocked.some((locked) => key === locked || key.startsWith(locked + "/"));
+  };
+  for (const locked of lockedDirs.filter(Boolean)) {
+    denySet.add(locked);
+  }
   const roots = [
     ...new Set([
       ...initialRoots,
       ...readSet,
       ...writeSet,
       ...denySet,
+      ...lockedDirs,
     ].filter(Boolean)),
   ];
   const expanded = new Set();
@@ -1935,6 +2158,7 @@ function createPermissionTreeEditor({
   const treeBox = h("div", { class: "perm-tree" });
 
   const cycleRead = (dirPath) => {
+    if (isLockedPath(dirPath)) return;
     if (denySet.has(dirPath)) {
       denySet.delete(dirPath);
       readSet.add(dirPath);
@@ -1947,6 +2171,7 @@ function createPermissionTreeEditor({
     }
   };
   const cycleWrite = (dirPath) => {
+    if (isLockedPath(dirPath)) return;
     if (writeSet.has(dirPath)) {
       writeSet.delete(dirPath);
     } else {
@@ -1960,15 +2185,16 @@ function createPermissionTreeEditor({
     const rows = [];
     const appendNode = (dirPath, name, depth, hasChildren) => {
       const isExpanded = expanded.has(dirPath);
-      const isDenied = denySet.has(dirPath);
+      const isLocked = isLockedPath(dirPath);
+      const isDenied = isLocked || denySet.has(dirPath);
       const isRead = !isDenied && readSet.has(dirPath);
       const isWrite = !isDenied && writeSet.has(dirPath);
       const caret = h("button", {
         type: "button",
         class: "perm-caret",
-        text: hasChildren ? (isExpanded ? "▾" : "▸") : "·",
+        text: isLocked ? "🔒" : hasChildren ? (isExpanded ? "▾" : "▸") : "·",
         onClick: async () => {
-          if (!hasChildren) return;
+          if (isLocked || !hasChildren) return;
           if (expanded.has(dirPath)) {
             expanded.delete(dirPath);
             renderTree();
@@ -1984,20 +2210,22 @@ function createPermissionTreeEditor({
       });
       const readBtn = h("button", {
         type: "button",
-        class: `perm-badge${isDenied ? " deny" : isRead ? " allow" : ""}`,
-        text: isDenied ? "R:✕" : isRead ? "R:✓" : "R:—",
-        title: "Cycle Read: Allow / Deny / Inherit",
+        class: `perm-badge${isDenied ? " deny" : isRead ? " allow" : ""}${isLocked ? " locked" : ""}`,
+        text: isLocked ? "R:🔒" : isDenied ? "R:✕" : isRead ? "R:✓" : "R:—",
+        title: isLocked ? "Always denied (locked)" : "Cycle Read: Allow / Deny / Inherit",
         onClick: () => {
+          if (isLocked) return;
           cycleRead(dirPath);
           renderTree();
         },
       });
       const writeBtn = h("button", {
         type: "button",
-        class: `perm-badge${isDenied ? " deny" : isWrite ? " allow" : ""}`,
-        text: isDenied ? "W:✕" : isWrite ? "W:✓" : "W:—",
-        title: "Toggle Write: Allow / Inherit",
+        class: `perm-badge${isDenied ? " deny" : isWrite ? " allow" : ""}${isLocked ? " locked" : ""}`,
+        text: isLocked ? "W:🔒" : isDenied ? "W:✕" : isWrite ? "W:✓" : "W:—",
+        title: isLocked ? "Always denied (locked)" : "Toggle Write: Allow / Inherit",
         onClick: () => {
+          if (isLocked) return;
           cycleWrite(dirPath);
           renderTree();
         },
@@ -2044,7 +2272,7 @@ function createPermissionTreeEditor({
   const node = h(
     "div",
     { class: "modal-form" },
-    h("div", { class: "field-hint", text: "R:✓ = Read allowed · W:✓ = Write allowed · ✕ = Explicitly blocked · — = Inherit" }),
+    h("div", { class: "field-hint", text: "R:✓ = Read allowed · W:✓ = Write allowed · ✕ = Explicitly blocked · 🔒 = Always denied (locked) · — = Inherit" }),
     treeBox,
     h("div", { class: "field-row" }, addRootBtn),
   );
@@ -2075,6 +2303,7 @@ async function openPermissionsDialog() {
           ? [pref.writableDir]
           : defaultRoots,
     denyDirs: Array.isArray(pref.denyDirs) ? pref.denyDirs : [],
+    lockedDirs: state.workspace?.privateDir ? [state.workspace.privateDir] : [],
   });
 
   const harnessId = sessionHarnessId();
@@ -2140,6 +2369,7 @@ function openProjectSettingsDialog(project) {
     readDirs: current.readDirs,
     writeDirs: current.writeDirs,
     denyDirs: current.denyDirs,
+    lockedDirs: state.workspace?.privateDir ? [state.workspace.privateDir] : [],
   });
   const body = h(
     "div",
@@ -2177,7 +2407,7 @@ function openProjectSettingsDialog(project) {
   });
 }
 
-async function openSettingsDialog() {
+async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
   await loadProviderConfig();
   const current = state.providerConfig || {
     providerKind: "opencode",
@@ -2206,6 +2436,10 @@ async function openSettingsDialog() {
     "env:OPENCODE_GO_API_KEY",
     "env:OPENAI_API_KEY",
     "env:ANTHROPIC_API_KEY",
+    "key:opencode",
+    "key:opencode-go",
+    "key:openai",
+    "key:anthropic",
     "cred:kantoku-opencode",
     "cred:kantoku-opencode-go",
   ];
@@ -2283,7 +2517,7 @@ async function openSettingsDialog() {
     class: "text-input",
     value: current.apiKeySpec || "opencode:opencode",
     list: keyListId,
-    placeholder: "opencode:opencode / env:VAR / cred:NAME / or paste key",
+    placeholder: "opencode:opencode / env:VAR / key:PROVIDER / or paste key",
   });
   const keyDatalist = h(
     "datalist",
@@ -2323,7 +2557,7 @@ async function openSettingsDialog() {
       keyDatalist,
       h("div", {
         class: "field-hint",
-        text: "Paste a raw key to save it securely in Windows Credential Manager, or use env:VAR / cred:NAME / opencode:opencode.",
+        text: "Paste a raw key to save it in api_keys.json (the private folder, always denied to agent tools), or use env:VAR / key:PROVIDER / opencode:opencode.",
       }),
     ),
   );
@@ -2380,6 +2614,7 @@ async function openSettingsDialog() {
     readDirs: globalPerm.readDirs,
     writeDirs: globalPerm.writeDirs,
     denyDirs: globalPerm.denyDirs,
+    lockedDirs: state.workspace?.privateDir ? [state.workspace.privateDir] : [],
   });
   const permPanel = h("div", { class: "modal-form", hidden: true }, globalPermEditor.node);
 
@@ -2488,6 +2723,500 @@ async function openSettingsDialog() {
     }
   };
 
+  // --- Catalog providers (onboarding) -----------------------------------
+  const providerSearch = h("input", {
+    type: "search",
+    class: "text-input catalog-provider-search",
+    placeholder: t("settings.catalog.search", "Search providers…"),
+    value: search,
+  });
+  const providerFilterBox = (labelText, key) => {
+    const input = h("input", { type: "checkbox", dataset: { filter: key } });
+    input.addEventListener("change", () => renderProviders());
+    return { input, node: h("label", { class: "catalog-filter" }, input, h("span", { text: labelText })) };
+  };
+  const filterOpenai = providerFilterBox(t("settings.catalog.filter.openai", "OpenAI-compatible"), "openaiOnly");
+  const filterNoKey = providerFilterBox(t("settings.catalog.filter.noKey", "No key needed"), "noKeyNeeded");
+  const filterHasKey = providerFilterBox(t("settings.catalog.filter.hasKey", "Has key"), "hasKey");
+  const filterTools = providerFilterBox(t("settings.catalog.filter.tools", "Tools supported"), "tools");
+  const filterFree = providerFilterBox(t("settings.catalog.filter.free", "Fully free"), "freeOnly");
+  const providerList = h("div", { class: "catalog-provider-list" });
+  const providerStatus = h("div", { class: "field-hint", text: "" });
+  let catalogProviders = [];
+  providerSearch.addEventListener("input", () => renderProviders());
+
+  const currentProviderFilter = () => ({
+    text: providerSearch.value,
+    openaiOnly: filterOpenai.input.checked,
+    noKeyNeeded: filterNoKey.input.checked,
+    hasKey: filterHasKey.input.checked,
+    tools: filterTools.input.checked,
+    freeOnly: filterFree.input.checked,
+  });
+
+  const providerActionButton = (label, onClick, primary = false) =>
+    h("button", {
+      type: "button",
+      class: primary ? "primary small" : "ghost small",
+      text: label,
+      onClick,
+    });
+
+  const keyStatusBadge = (provider) => {
+    const status = providerKeyStatus(provider);
+    const labels = {
+      "not-needed": t("settings.catalog.key.notNeeded", "No key needed"),
+      saved: t("settings.catalog.key.saved", "Key saved"),
+      env: t("settings.catalog.key.env", "Env detected"),
+      missing: t("settings.catalog.key.missing", "Key missing"),
+    };
+    return h("span", {
+      class: `badge catalog-key-badge ${status}`,
+      text: labels[status] || status,
+    });
+  };
+
+  // The "Fully free" classification (catalog `free` field: full/trial/limited).
+  const freeBadge = (level) => {
+    const labels = {
+      full: t("settings.catalog.free.full", "Fully free"),
+      trial: t("settings.catalog.free.trial", "Trial credits"),
+      limited: t("settings.catalog.free.limited", "Limited free tier"),
+    };
+    const text = labels[level] || "";
+    if (!text) return null;
+    return h("span", {
+      class: `badge catalog-free ${level}`,
+      text,
+      title: t(
+        "settings.catalog.free.title",
+        "Classification from the catalog limits/pricing fields",
+      ),
+    });
+  };
+
+  const pricingSummary = (pricing) => {
+    if (!pricing || typeof pricing !== "object") return "";
+    const parts = [];
+    if (pricing.input != null || pricing.output != null) {
+      parts.push(
+        `$${pricing.input ?? 0} / $${pricing.output ?? 0} ${t("settings.catalog.pricing.perMtok", "per 1M tokens")}`,
+      );
+    }
+    if (pricing.freeTier) parts.push(t("settings.catalog.pricing.freeTier", "free tier"));
+    if (pricing.creditTrial) parts.push(t("settings.catalog.pricing.creditTrial", "trial credits"));
+    if (pricing.expires) parts.push(t("settings.catalog.pricing.expires", "expires"));
+    if (pricing.raw) parts.push(String(pricing.raw));
+    return parts.join(" · ");
+  };
+
+  // Last probe result per provider id; survives the list re-render so a
+  // successful test keeps its "Use in new session" shortcut visible.
+  const probeResults = new Map();
+
+  const renderProbeResult = (node, result, provider, model) => {
+    node.replaceChildren();
+    if (!result) return;
+    const checks = probeChecks(result);
+    if (checks.length === 0) {
+      if (result.error) {
+        node.append(h("div", { class: "catalog-probe-error", text: result.error }));
+      }
+      return;
+    }
+    for (const check of checks) {
+      node.append(
+        h(
+          "div",
+          { class: `catalog-probe-check ${check.ok ? "ok" : "failed"}` },
+          h("span", { class: "catalog-probe-name", text: check.name }),
+          h("span", {
+            class: "catalog-probe-detail",
+            text: check.ok
+              ? t("settings.catalog.checkOk", "ok")
+              : check.error || t("settings.catalog.checkFailed", "failed"),
+          }),
+        ),
+      );
+    }
+    if (result.ok && provider) {
+      node.append(
+        h("button", {
+          type: "button",
+          class: "primary small",
+          text: t("settings.catalog.useInNewSession", "Use in new session"),
+          onClick: async () => {
+            await useProvider(provider, model);
+            modal.close("use");
+            openNewSessionDialog({ projectId: activeProjectId() });
+          },
+        }),
+      );
+    }
+  };
+
+  const probeProvider = async (provider, model) => {
+    const box = provider._probeBox;
+    if (box) box.textContent = t("settings.catalog.probing", "Probing…");
+    try {
+      const result = await call("catalog.probe", { providerId: provider.id, model });
+      probeResults.set(provider.id, { result, model });
+      if (box) renderProbeResult(box, result, provider, model);
+      await refreshProviders();
+      return result;
+    } catch (error) {
+      if (box) box.textContent = describeError(error);
+      return { ok: false, error: describeError(error) };
+    }
+  };
+
+  const useProvider = async (provider, model) => {
+    try {
+      const response = await call("catalog.use", { providerId: provider.id, model });
+      if (!response?.ok) {
+        showToast(response?.error || "Failed to activate provider", { kind: "error" });
+        return;
+      }
+      showToast(
+        response.needsRestart
+          ? t("settings.catalog.useRestart", "Provider saved. Restart Kantoku to apply it.")
+          : t("settings.catalog.used", "Active provider updated."),
+        { kind: "info" },
+      );
+      // Keep the "Provider Setting" tab in sync with the saved config.
+      if (response.providerKind) providerSelect.value = response.providerKind;
+      if (response.baseUrl) baseUrlInput.value = response.baseUrl;
+      if (response.model) modelInput.value = response.model;
+      if (typeof response.apiKeySpec === "string") keyInput.value = response.apiKeySpec;
+      await loadProviderConfig();
+    } catch (error) {
+      showToast(describeError(error), { kind: "error" });
+    }
+  };
+
+  const probeThenUse = async (provider, model) => {
+    const result = await probeProvider(provider, model);
+    if (result?.ok) {
+      await useProvider(provider, model);
+    } else if (result && !result.error) {
+      showToast(
+        t("settings.catalog.probeFailed", "Probe failed; the provider was not activated."),
+        { kind: "error" },
+      );
+    }
+  };
+
+  const providerRow = (provider) => {
+    const models = Array.isArray(provider.models) ? provider.models : [];
+    const modelSelect = h(
+      "select",
+      { class: "select catalog-model-select" },
+      models.length === 0
+        ? [h("option", { value: "", text: t("settings.catalog.noModels", "no models") })]
+        : models.map((model) =>
+            h("option", {
+              value: model.id,
+              text: `${model.id}${model.context ? ` (${model.context})` : ""}`,
+            }),
+          ),
+    );
+    modelSelect.disabled = models.length === 0;
+    const selectedModel = () => modelSelect.value || "";
+    const probeBox = h("div", { class: "catalog-probe" });
+    provider._probeBox = probeBox;
+    const lastProbe = probeResults.get(provider.id);
+    if (lastProbe) {
+      renderProbeResult(probeBox, lastProbe.result, provider, lastProbe.model);
+    }
+    const keyArea = h("div", { class: "catalog-key-area", hidden: true });
+    const keyInput = h("input", {
+      type: "password",
+      class: "text-input",
+      placeholder: t("settings.catalog.key.placeholder", "Paste the API key"),
+      autocomplete: "off",
+    });
+    const keyHints = [];
+    if (provider.auth?.keyPrefix) {
+      keyHints.push(
+        h("div", {
+          class: "field-hint",
+          text: `${t("settings.catalog.key.prefix", "Key starts with")}: ${provider.auth.keyPrefix}`,
+        }),
+      );
+    }
+    if (provider.auth?.env) {
+      keyHints.push(
+        h("div", {
+          class: "field-hint",
+          text: `${t("settings.catalog.key.envHint", "Environment variable")}: ${provider.auth.env}${
+            provider.envDetected
+              ? ` (${t("settings.catalog.key.env", "Env detected")})`
+              : ""
+          }`,
+        }),
+      );
+    }
+    keyArea.append(
+      h(
+        "ol",
+        { class: "catalog-key-guide" },
+        h("li", { text: t("settings.catalog.key.step1", "Open the key page") }),
+        h("li", { text: t("settings.catalog.key.step2", "Create a key") }),
+        h("li", { text: t("settings.catalog.key.step3", "Paste it below") }),
+        h("li", { text: t("settings.catalog.key.step4", "Test it") }),
+      ),
+      keyHints.length > 0
+        ? h("div", { class: "catalog-key-hints" }, keyHints)
+        : null,
+    );
+    const actions = h("span", { class: "catalog-provider-actions" });
+    const status = providerKeyStatus(provider);
+
+    if (status === "not-needed") {
+      actions.append(
+        providerActionButton(
+          t("settings.catalog.useNow", "Use now"),
+          () => probeThenUse(provider, selectedModel()),
+          true,
+        ),
+      );
+    } else if (status === "missing") {
+      actions.append(
+        providerActionButton(t("settings.catalog.getKey", "Get key"), async () => {
+          try {
+            const response = await call("catalog.open_key_page", { providerId: provider.id });
+            if (!response?.ok) {
+              showToast(response?.error || "No key page for this provider", { kind: "error" });
+              return;
+            }
+            keyArea.hidden = false;
+            keyInput.focus();
+          } catch (error) {
+            showToast(describeError(error), { kind: "error" });
+          }
+        }),
+      );
+      keyArea.append(
+        keyInput,
+        providerActionButton(t("settings.catalog.saveKey", "Save key"), async () => {
+          const key = keyInput.value;
+          if (!key) {
+            showToast(t("settings.catalog.key.required", "Enter a key first"), { kind: "error" });
+            return;
+          }
+          try {
+            const response = await call("catalog.set_key", { providerId: provider.id, key });
+            keyInput.value = "";
+            if (!response?.ok) {
+              showToast(response?.error || "Failed to save the key", { kind: "error" });
+              return;
+            }
+            showToast(t("settings.catalog.key.savedToast", "Key saved."));
+            await refreshProviders();
+            await probeProvider(provider, selectedModel());
+          } catch (error) {
+            showToast(describeError(error), { kind: "error" });
+          }
+        }),
+      );
+    } else {
+      actions.append(
+        providerActionButton(
+          t("settings.catalog.use", "Use"),
+          () => useProvider(provider, selectedModel()),
+          true,
+        ),
+        providerActionButton(t("settings.catalog.test", "Test"), () =>
+          probeProvider(provider, selectedModel()),
+        ),
+      );
+      if (provider.hasKey) {
+        actions.append(
+          providerActionButton(t("settings.catalog.removeKey", "Remove key"), async () => {
+            try {
+              await call("catalog.delete_key", { providerId: provider.id });
+              await refreshProviders();
+            } catch (error) {
+              showToast(describeError(error), { kind: "error" });
+            }
+          }),
+        );
+      }
+    }
+
+    return h(
+      "div",
+      { class: "catalog-provider-row" },
+      h(
+        "div",
+        { class: "catalog-provider-head" },
+        h("span", { class: "catalog-loader-name", text: provider.name || provider.id }),
+        h("span", { class: "badge muted", text: providerEndpointType(provider) }),
+        freeBadge(provider.free),
+        keyStatusBadge(provider),
+        capabilityBadges(provider).map((badge) =>
+          h("span", {
+            class: `badge catalog-cap ${badge.ok ? "ok" : "failed"}`,
+            text: `${badge.name} ${badge.ok ? "✓" : "✗"}`,
+          }),
+        ),
+        h("span", { class: "catalog-provider-id", text: provider.id }),
+      ),
+      h(
+        "div",
+        { class: "catalog-provider-meta" },
+        h("span", {
+          class: "field-hint",
+          text: freeLimitsSummary(provider.limits),
+        }),
+        pricingSummary(provider.pricing)
+          ? h("span", {
+              class: "field-hint catalog-pricing",
+              text: pricingSummary(provider.pricing),
+            })
+          : null,
+        provider.source
+          ? h("span", { class: "badge muted", text: provider.source })
+          : null,
+        // Catalog descriptions are untrusted: `text` assigns textContent.
+        provider.notes
+          ? h("span", { class: "field-hint catalog-provider-notes", text: provider.notes })
+          : null,
+      ),
+      h("div", { class: "catalog-provider-controls" }, modelSelect, actions),
+      keyArea,
+      probeBox,
+    );
+  };
+
+  const renderProviders = () => {
+    providerList.replaceChildren();
+    const visible = filterProviders(catalogProviders, currentProviderFilter());
+    if (visible.length === 0) {
+      providerList.append(
+        h("div", {
+          class: "field-hint",
+          text: t(
+            "settings.catalog.noProviders",
+            "No providers in the merged catalog. Load a catalog above first.",
+          ),
+        }),
+      );
+      return;
+    }
+    for (const provider of visible) {
+      providerList.append(providerRow(provider));
+    }
+  };
+
+  const refreshProviders = async () => {
+    try {
+      const data = await call("catalog.providers");
+      catalogProviders = Array.isArray(data?.providers) ? data.providers : [];
+      providerStatus.textContent = `${catalogProviders.length} ${t(
+        "settings.catalog.providerCount",
+        "catalog providers",
+      )}`;
+      renderProviders();
+    } catch (error) {
+      providerStatus.textContent = describeError(error);
+    }
+  };
+
+  const providerToolbar = h(
+    "div",
+    { class: "catalog-provider-toolbar" },
+    providerSearch,
+    filterOpenai.node,
+    filterNoKey.node,
+    filterHasKey.node,
+    filterTools.node,
+    filterFree.node,
+  );
+
+  // Sequential capability test over every usable provider, with progress and
+  // a cancel button.
+  const testAllStatus = h("span", { class: "field-hint", text: "" });
+  let testAllCancelled = false;
+  const testAllButton = h("button", {
+    type: "button",
+    class: "ghost small",
+    text: t("settings.catalog.testAll", "Test all usable"),
+    onClick: async () => {
+      const targets = catalogProviders.filter((provider) => provider.usable);
+      if (targets.length === 0) {
+        showToast(
+          t("settings.catalog.testAll.none", "No usable providers to test."),
+        );
+        return;
+      }
+      testAllCancelled = false;
+      testAllButton.disabled = true;
+      testAllCancel.hidden = false;
+      try {
+        for (let index = 0; index < targets.length; ++index) {
+          if (testAllCancelled) break;
+          const provider = targets[index];
+          const model = provider.models?.[0]?.id || "";
+          testAllStatus.textContent = `${index + 1}/${targets.length}: ${
+            provider.name || provider.id
+          }…`;
+          try {
+            const result = await call("catalog.probe", {
+              providerId: provider.id,
+              model,
+            });
+            probeResults.set(provider.id, { result, model });
+          } catch (error) {
+            probeResults.set(provider.id, {
+              result: { ok: false, error: describeError(error) },
+              model,
+            });
+          }
+        }
+        testAllStatus.textContent = testAllCancelled
+          ? t("settings.catalog.testAll.cancelled", "Cancelled.")
+          : t("settings.catalog.testAll.done", "Done.");
+        await refreshProviders();
+      } finally {
+        testAllButton.disabled = false;
+        testAllCancel.hidden = true;
+      }
+    },
+  });
+  const testAllCancel = h("button", {
+    type: "button",
+    class: "ghost small",
+    text: t("settings.catalog.cancel", "Cancel"),
+    hidden: true,
+    onClick: () => {
+      testAllCancelled = true;
+    },
+  });
+  const testAllRow = h(
+    "div",
+    { class: "field-row catalog-test-all" },
+    testAllButton,
+    testAllCancel,
+    testAllStatus,
+  );
+
+  const providerSection = h(
+    "div",
+    { class: "catalog-provider-section" },
+    h("div", {
+      class: "field-hint",
+      text: t(
+        "settings.catalog.providerHint",
+        "Providers from the merged catalog. Save a key to the credential store, probe its capabilities, then activate it as the current provider.",
+      ),
+    }),
+    providerToolbar,
+    testAllRow,
+    providerList,
+    providerStatus,
+  );
+
   const diffBlock = (title, items, kind) => {
     if (!Array.isArray(items) || items.length === 0) return null;
     return h(
@@ -2518,6 +3247,7 @@ async function openSettingsDialog() {
         );
       }
       await refreshCatalog();
+      await refreshProviders();
     } catch (error) {
       showToast(describeError(error), { kind: "error" });
     }
@@ -2711,6 +3441,7 @@ async function openSettingsDialog() {
     catalogProgress,
     catalogResults,
     catalogStatus,
+    providerSection,
   );
 
 
@@ -2734,6 +3465,7 @@ async function openSettingsDialog() {
   catalogTabBtn.addEventListener("click", () => {
     setActiveTab("catalog");
     refreshCatalog();
+    refreshProviders();
   });
 
   const body = h("div", {}, tabBar, providerPanel, autoPanel, permPanel, catalogPanel);
@@ -2825,6 +3557,12 @@ async function openSettingsDialog() {
         }
       }
     });
+  }
+
+  setActiveTab(tab);
+  if (tab === "catalog") {
+    refreshCatalog();
+    refreshProviders();
   }
 }
 
@@ -3370,8 +4108,8 @@ const SLASH_COMMANDS = [
   { cmd: "/mode", desc: "Alias for /harness: /mode plan|build|design|coding", takesArgs: true },
   { cmd: "/harness", desc: "Switch harness: /harness <id> (no id = current)", takesArgs: true },
   { cmd: "/model", desc: "Set active session model: /model <name>", takesArgs: true },
-  { cmd: "/models", desc: "List available models from the active provider", takesArgs: false },
-  { cmd: "/provider", desc: "Set provider: /provider <opencode|opencode-go|openai|anthropic>", takesArgs: true },
+  { cmd: "/models", desc: "List the active provider's models", takesArgs: false },
+  { cmd: "/provider", desc: "Set provider: /provider <id> (usable providers)", takesArgs: true },
   { cmd: "/mcp", desc: "MCP subcommands: /mcp <list|enable|disable|register> ...", takesArgs: true },
   { cmd: "/skill", desc: "Skill subcommands: /skill <list|load <name>>", takesArgs: true },
   { cmd: "/settings", desc: "Open provider settings dialog", takesArgs: false },
@@ -3557,6 +4295,18 @@ async function runSlashCommand(rawText) {
   }
   if (cmd === "/models") {
     const provider = sessionProviderLabel();
+    await loadProviderEntries();
+    const entry = providerEntryById(provider);
+    if (entry) {
+      const models = providerModelIds(entry);
+      const currentModel = sessionModelLabel();
+      const text =
+        models.length === 0
+          ? `(no models listed for ${entry.label || entry.id})\nCurrent model: ${currentModel}`
+          : `Current: ${currentModel}\n\n${models.map((m) => `- ${m}`).join("\n")}`;
+      chat.appendNoticeEvent({ name: `models (${entry.label || provider})`, text });
+      return true;
+    }
     const res = await attempt("gui.models.list", { provider });
     if (!res.ok) {
       showToast(describeError(res.error), { kind: "error" });
@@ -3583,16 +4333,29 @@ async function runSlashCommand(rawText) {
       showToast("Select a session first", { kind: "info" });
       return true;
     }
-    const valid = ["opencode", "opencode-go", "openai", "anthropic"];
-    const nextProvider = arg.toLowerCase();
-    if (!valid.includes(nextProvider)) {
-      showToast(`Providers: ${valid.join(", ")}`, { kind: "info" });
+    await loadProviderEntries();
+    const usable = visibleProviderEntries(state.providerEntries);
+    const valid = usable.map((entry) => entry.id);
+    const requested = arg.trim().toLowerCase();
+    if (!requested) {
+      showToast(`Usable providers: ${valid.join(", ") || "(none)"}`, { kind: "info" });
+      return true;
+    }
+    const match =
+      usable.find((entry) => entry.id.toLowerCase() === requested) ||
+      usable.find((entry) =>
+        String(entry.label || "").toLowerCase().startsWith(requested),
+      );
+    if (!match) {
+      showToast(`Unknown or unusable provider: ${arg}. Usable: ${valid.join(", ")}`, {
+        kind: "info",
+      });
       return true;
     }
     const pref = currentSessionPref() || {};
-    saveSessionPref(state.activeSessionId, { ...pref, provider: nextProvider });
+    saveSessionPref(state.activeSessionId, { ...pref, provider: match.id });
     renderHeader();
-    showToast(`Provider set to ${nextProvider}`);
+    showToast(`Provider set to ${match.id}`);
     return true;
   }
   if (cmd === "/mcp") {

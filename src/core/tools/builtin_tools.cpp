@@ -280,6 +280,16 @@ bool resolve_workspace_path(const ToolContext& context,
   }
   candidate = std::filesystem::absolute(candidate, code).lexically_normal();
 
+  // The private secrets folder is always denied. Checked before the regular
+  // permission tree and before approve_outside_path so nothing can grant it.
+  if (platform::path_is_in_private_dir(candidate)) {
+    *out_error = ToolResult::failure(
+        std::string(tool_name) + " path is in the private secrets folder: " +
+            path_text,
+        "permission_denied");
+    return false;
+  }
+
   if (path_in_any(candidate, context.denied_dirs)) {
     *out_error = ToolResult::failure(
         std::string(tool_name) + " path is blocked by folder permissions: " +
@@ -517,6 +527,12 @@ ToolResult bash_tool(const nlohmann::json& arguments,
   if (command.empty()) {
     return ToolResult::failure("bash requires a non-empty 'command'",
                                "invalid_arguments");
+  }
+  // Best-effort: refuse commands that spell out the private secrets folder.
+  if (platform::text_mentions_private_dir(command)) {
+    return ToolResult::failure(
+        "bash command mentions the private secrets folder",
+        "permission_denied");
   }
 
   std::filesystem::path workspace = context.workspace;

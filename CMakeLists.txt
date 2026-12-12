@@ -59,6 +59,7 @@ endif()
 if(WIN32)
   set(KANTOKU_PLATFORM_SOURCES
     src/platform/platform_windows.cpp
+    src/platform/private_paths.cpp
     src/platform/process_windows.cpp
     src/platform/child_process_windows.cpp
     src/platform/named_pipe_windows.cpp
@@ -66,6 +67,7 @@ if(WIN32)
 else()
   set(KANTOKU_PLATFORM_SOURCES
     src/platform/platform_posix.cpp
+    src/platform/private_paths.cpp
   )
 endif()
 
@@ -90,6 +92,8 @@ add_library(kantoku_core STATIC
   src/core/mcp/mcp_tools.cpp
   src/core/mcp/mcp_server.cpp
   src/core/session/session.cpp
+  src/core/secrets/key_store.cpp
+  src/core/secrets/provider_keys.cpp
   src/core/project/ports.cpp
   src/core/project/project.cpp
   src/core/project/graph.cpp
@@ -232,6 +236,15 @@ add_executable(kantoku-cli
   src/cli/mcp_mode.cpp
 )
 target_link_libraries(kantoku-cli PRIVATE kantoku_tui)
+
+# `ktk`: short launcher that always starts the TUI (`ktk` == `kantoku-cli tui`).
+add_executable(ktk
+  src/cli/main.cpp
+  src/cli/rpc_mode.cpp
+  src/cli/mcp_mode.cpp
+)
+target_compile_definitions(ktk PRIVATE KANTOKU_CLI_DEFAULT_TUI=1)
+target_link_libraries(ktk PRIVATE kantoku_tui)
 
 if(KANTOKU_ENABLE_GUI)
   add_subdirectory(src/gui)

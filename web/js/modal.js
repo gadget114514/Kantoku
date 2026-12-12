@@ -241,17 +241,30 @@ function fieldNode(field, register) {
       text: field.value || "",
     });
   } else if (field.type === "select") {
-    input = h(
-      "select",
-      { id, class: "select" },
-      (field.options || []).map((option) =>
-        h("option", {
-          value: option.value,
-          text: option.label ?? option.value,
-          selected: String(option.value) === String(field.value ?? ""),
-        }),
-      ),
-    );
+    // Options may name a group; consecutive options with the same group are
+    // collected under one <optgroup>.
+    const nodes = [];
+    const groups = new Map();
+    for (const option of field.options || []) {
+      const node = h("option", {
+        value: option.value,
+        text: option.label ?? option.value,
+        selected: String(option.value) === String(field.value ?? ""),
+        disabled: option.disabled ? true : null,
+        title: option.title || null,
+      });
+      if (!option.group) {
+        nodes.push(node);
+        continue;
+      }
+      if (!groups.has(option.group)) {
+        const group = h("optgroup", { label: option.group });
+        groups.set(option.group, group);
+        nodes.push(group);
+      }
+      groups.get(option.group).append(node);
+    }
+    input = h("select", { id, class: "select" }, nodes);
   } else if (field.type === "checkbox") {
     input = h("input", { id, type: "checkbox", checked: Boolean(field.value) });
   } else if (field.type === "folders") {
@@ -518,5 +531,8 @@ export function formModal({
     event.preventDefault();
     submit(modal);
   });
+  // Lets callers wire dynamic fields (for example a provider select that
+  // updates the model suggestions) after the form is built.
+  modal.controls = controls;
   return modal;
 }

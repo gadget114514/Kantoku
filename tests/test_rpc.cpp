@@ -1,8 +1,10 @@
 #include <algorithm>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -16,6 +18,7 @@
 #include "core/harness/harness_registry.h"
 #include "core/llm/provider.h"
 #include "core/rpc/rpc_agent.h"
+#include "core/rpc/rpc_catalog.h"
 #include "core/rpc/rpc_dispatcher.h"
 #include "core/rpc/rpc_protocol.h"
 #include "core/rpc/rpc_server.h"
@@ -68,6 +71,38 @@ Workspace make_workspace(const std::string& name) {
   fs::create_directories(result.data_dir, code);
   return result;
 }
+
+void set_env_value(const std::string& name, const std::string& value) {
+#ifdef _WIN32
+  _putenv_s(name.c_str(), value.c_str());
+#else
+  setenv(name.c_str(), value.c_str(), 1);
+#endif
+}
+
+void clear_env_value(const std::string& name) {
+#ifdef _WIN32
+  _putenv_s(name.c_str(), "");
+#else
+  unsetenv(name.c_str());
+#endif
+}
+
+// Restores an environment variable when it goes out of scope.
+struct EnvRestore {
+  explicit EnvRestore(std::string variable)
+      : name(std::move(variable)),
+        old(kantoku::platform::get_env(name)) {}
+  ~EnvRestore() {
+    if (old.has_value()) {
+      set_env_value(name, *old);
+    } else {
+      clear_env_value(name);
+    }
+  }
+  std::string name;
+  std::optional<std::string> old;
+};
 
 rpc::RpcDispatcherOptions dispatcher_options(const Workspace& ws) {
   rpc::RpcDispatcherOptions options;
@@ -1121,7 +1156,659 @@ void test_catalog_rpc() {
   const json reloaded = result_of(client.call("catalog.reload"));
   CHECK(reloaded.value("ok", false));
   CHECK(reloaded.value("providerCount", -1) == 1);
+
+  // The onboarding methods are registered on the dispatcher too.
+  const std::vector<std::string> names = dispatcher.method_names();
+  for (const char* method :
+       {"catalog.providers", "catalog.open_key_page", "catalog.set_key",
+        "catalog.delete_key", "catalog.probe", "catalog.use",
+        "provider.list", "provider.resolve"}) {
+    CHECK(std::find(names.begin(), names.end(), method) != names.end());
+  }
 #endif
+}
+
+// secrets.migrate_credentials moves a legacy cred:kantoku-<id> spec into the
+// plain-JSON key store, rewrites config.json and only then deletes the
+// credential. The response never carries the key.
+void test_secrets_migration_rpc() {
+  Workspace ws = make_workspace("secrets-migration");
+  rpc::RpcDispatcherOptions options = dispatcher_options(ws);
+  options.secrets_dir = ws.root / "private";
+
+  std::map<std::string, std::string> credentials = {
+      {"kantoku-openai", "legacy-secret"}};
+  int erase_calls = 0;
+  options.credential_read =
+      [&credentials](std::string_view target) -> std::optional<std::string> {
+    const auto found = credentials.find(std::string(target));
+    if (found == credentials.end()) {
+      return std::nullopt;
+    }
+    return found->second;
+  };
+  options.credential_erase = [&credentials, &erase_calls](
+                                 std::string_view target) {
+    ++erase_calls;
+    return credentials.erase(std::string(target)) > 0;
+  };
+
+  rpc::RpcDispatcher dispatcher(options);
+  RpcClient client(dispatcher);
+
+  std::error_code code;
+  fs::create_directories(ws.data_dir, code);
+  {
+    std::ofstream out(ws.data_dir / "config.json", std::ios::binary);
+    out << json({{"provider", {{"apiKeySpec", "cred:kantoku-openai"}}}}).dump(2)
+        << "\n";
+  }
+
+  const std::vector<std::string> names = dispatcher.method_names();
+  CHECK(std::find(names.begin(), names.end(), "secrets.migrate_credentials") !=
+        names.end());
+
+  const json migrated = result_of(client.call("secrets.migrate_credentials"));
+  CHECK(migrated.value("ok", false));
+  CHECK_EQ(migrated.value("migrated", 0), 1);
+  CHECK(migrated.dump().find("legacy-secret") == std::string::npos);
+  CHECK_EQ(erase_calls, 1);
+  CHECK(credentials.empty());
+
+  {
+    std::ifstream in(options.secrets_dir / "api_keys.json");
+    const json keys = json::parse(in);
+    CHECK_EQ(keys.at("keys").value("openai", std::string()),
+             std::string("legacy-secret"));
+  }
+  {
+    std::ifstream in(ws.data_dir / "config.json");
+    const json config = json::parse(in);
+    CHECK_EQ(config.at("provider").value("apiKeySpec", std::string()),
+             std::string("key:openai"));
+  }
+
+  // Running it again is a no-op.
+  const json again = result_of(client.call("secrets.migrate_credentials"));
+  CHECK(again.value("ok", false));
+  CHECK_EQ(again.value("migrated", -1), 0);
+}
+
+// Scripted HTTP client for the capability probe: each send consumes the next
+// response; the last one repeats. Records every request for assertions.
+class ScriptedProbeHttp final : public kantoku::platform::IHttpClient {
+ public:
+  struct Reply {
+    int status = 200;
+    std::string body;
+    std::string error;
+  };
+  std::vector<Reply> replies;
+  std::vector<kantoku::platform::HttpRequest> requests;
+
+  kantoku::platform::HttpResponse send(
+      const kantoku::platform::HttpRequest& request) override {
+    requests.push_back(request);
+    const Reply& reply = next();
+    kantoku::platform::HttpResponse response;
+    response.status_code = reply.status;
+    response.body = reply.body;
+    response.error = reply.error;
+    return response;
+  }
+
+  kantoku::platform::HttpResponse send_stream(
+      const kantoku::platform::HttpRequest& request,
+      const kantoku::platform::StreamCallback& on_chunk,
+      const kantoku::platform::AbortPredicate& is_cancelled) override {
+    requests.push_back(request);
+    const Reply& reply = next();
+    kantoku::platform::HttpResponse response;
+    response.status_code = reply.status;
+    response.body = reply.body;
+    response.error = reply.error;
+    if (response.error.empty() && response.status_code >= 200 &&
+        response.status_code < 300 && on_chunk) {
+      on_chunk(reply.body);
+    }
+    (void)is_cancelled;
+    return response;
+  }
+
+ private:
+  const Reply& next() {
+    if (replies.empty()) {
+      static const Reply empty;
+      return empty;
+    }
+    const std::size_t index =
+        std::min<std::size_t>(calls_++, replies.size() - 1);
+    return replies[index];
+  }
+
+  std::size_t calls_ = 0;
+};
+
+void test_catalog_onboarding_rpc() {
+  Workspace ws = make_workspace("catalog-onboarding");
+  const fs::path config_dir = ws.root / "config";
+  const fs::path data_dir = ws.root / "data";
+  std::error_code code;
+  fs::create_directories(config_dir / "catalog", code);
+  fs::create_directories(data_dir, code);
+
+  const json fixture = {
+      {"schema_version", 1},
+      {"providers",
+       json::array(
+           {{{"id", "alpha"},
+             {"name", "Alpha Provider"},
+             {"endpoints", {{"openai", "https://alpha.example/v1"},
+                            {"anthropic", nullptr}}},
+             {"auth",
+              {{"type", "bearer"},
+               {"env", "KANTOKU_TEST_ALPHA_KEY"},
+               {"key_url", "https://alpha.example/keys"},
+               {"anonymous", false}}},
+             {"limits", {{"rpm", 30}, {"raw", "30 RPM"}}},
+             {"models",
+              json::array({{{"id", "alpha-1"}, {"ctx", 8192}, {"tools", true}}})},
+             {"trust", {{"source", "fixture"}}}},
+            {{"id", "beta"},
+             {"name", "Beta Anonymous"},
+             {"endpoints", {{"openai", nullptr},
+                            {"anthropic", "https://beta.example"}}},
+             {"auth", {{"type", "bearer"}, {"anonymous", true}}},
+             {"models",
+              json::array({{{"id", "beta-1"}, {"ctx", 4096},
+                            {"tools", false}}})}},
+            {{"id", "gamma"},
+             {"name", "Gamma Insecure"},
+             {"endpoints", {{"openai", "https://gamma.example/v1"},
+                            {"anthropic", nullptr}}},
+             {"auth", {{"type", "bearer"},
+                       {"key_url", "http://insecure.example/key"}}},
+             {"models", json::array({{{"id", "gamma-1"}}})}}})}};
+  {
+    std::ofstream out(config_dir / "catalog" / "fixture.json",
+                      std::ios::binary | std::ios::trunc);
+    out << fixture.dump(2) << "\n";
+  }
+
+  // A pre-existing capability cache entry for another provider must survive a
+  // probe (the cache is merged, not replaced).
+  {
+    std::ofstream out(config_dir / "capability_cache.json",
+                      std::ios::binary | std::ios::trunc);
+    out << json({{"schema_version", 1},
+                 {"providers",
+                  {{"other", {{"models", {{"other-1", {{"ok", true}}}}}}}}}})
+               .dump(2)
+        << "\n";
+  }
+
+  std::map<std::string, std::string> keys;
+  ScriptedProbeHttp http;
+  std::vector<std::string> opened_urls;
+  bool applied = false;
+
+  rpc::CatalogRpcOptions options;
+  options.config_dir = config_dir;
+  options.data_dir = data_dir;
+  options.http = &http;
+  options.keys.write = [&keys](std::string_view provider_id,
+                               std::string_view secret) {
+    keys[std::string(provider_id)] = std::string(secret);
+    return true;
+  };
+  options.keys.read =
+      [&keys](std::string_view provider_id) -> std::optional<std::string> {
+    const auto found = keys.find(std::string(provider_id));
+    if (found == keys.end()) {
+      return std::nullopt;
+    }
+    return found->second;
+  };
+  options.keys.erase = [&keys](std::string_view provider_id) {
+    return keys.erase(std::string(provider_id)) > 0;
+  };
+  options.resolve_secret = [](std::string_view spec)
+      -> std::optional<std::string> {
+    if (spec == "opencode:opencode") return std::string("opencode-secret");
+    if (spec == "opencode:opencode-go") return std::string("opencode-go-secret");
+    return std::nullopt;
+  };
+  options.open_url = [&opened_urls](std::string_view url, std::string*) {
+    opened_urls.push_back(std::string(url));
+    return true;
+  };
+  options.apply_provider_config = [&applied](std::string*) {
+    applied = true;
+    return true;
+  };
+  rpc::CatalogRpcService service(std::move(options));
+
+  // Provider listing, filters and merged source name.
+  json listed = service.providers(json::object());
+  CHECK(listed.value("ok", false));
+  CHECK(listed.at("providers").size() == 3);
+  const json& alpha = listed.at("providers").at(0);
+  CHECK(alpha.value("id", std::string()) == "alpha");
+  CHECK(alpha.value("source", std::string()) == "fixture");
+  CHECK(!alpha.value("hasKey", true));
+  CHECK(!alpha.value("envDetected", true));
+  CHECK(alpha.at("endpoints").at("openai").is_string());
+  CHECK(alpha.at("models").front().value("tools", false));
+  CHECK(listed.at("providers").at(1).at("auth").value("anonymous", false));
+  CHECK(service.providers({{"filter", "beta"}}).at("providers").size() == 1);
+  CHECK(service.providers({{"filter", {{"openaiOnly", true}}}})
+            .at("providers")
+            .size() == 2);
+  CHECK(service.providers({{"filter", {{"anonymous", true}}}})
+            .at("providers")
+            .size() == 1);
+  CHECK(service.providers({{"filter", {{"hasKey", true}}}})
+            .at("providers")
+            .empty());
+
+  // provider.list merges built-ins and catalog entries into one shape.
+  const auto entry_by_id = [](const json& response, const std::string& id) {
+    for (const auto& entry : response.at("providers")) {
+      if (entry.value("id", std::string()) == id) return entry;
+    }
+    return json();
+  };
+  json merged = service.provider_list(json::object());
+  CHECK(merged.value("ok", false));
+  CHECK_EQ(merged.at("providers").size(), std::size_t{7});  // 4 builtin + 3
+  const json opencode_entry = entry_by_id(merged, "opencode");
+  CHECK_EQ(opencode_entry.value("origin", std::string()),
+           std::string("builtin"));
+  CHECK_EQ(opencode_entry.value("kind", std::string()), std::string("openai"));
+  CHECK_EQ(opencode_entry.value("baseUrl", std::string()),
+           std::string("https://opencode.ai/zen/v1"));
+  CHECK_EQ(opencode_entry.value("apiKeySpec", std::string()),
+           std::string("opencode:opencode"));
+  CHECK_EQ(opencode_entry.at("auth").value("kind", std::string()),
+           std::string("opencode"));
+  CHECK_EQ(opencode_entry.at("auth").value("status", std::string()),
+           std::string("ready"));
+  CHECK(opencode_entry.value("usable", false));
+  CHECK(!entry_by_id(merged, "openai").value("usable", true));
+  CHECK_EQ(entry_by_id(merged, "openai").at("auth").value("kind", std::string()),
+           std::string("env"));
+  CHECK_EQ(entry_by_id(merged, "anthropic").value("kind", std::string()),
+           std::string("anthropic"));
+
+  const json alpha_entry = entry_by_id(merged, "alpha");
+  CHECK_EQ(alpha_entry.value("origin", std::string()),
+           std::string("catalog:fixture"));
+  CHECK_EQ(alpha_entry.value("catalogId", std::string()), std::string("alpha"));
+  CHECK_EQ(alpha_entry.value("kind", std::string()), std::string("openai"));
+  CHECK(!alpha_entry.value("usable", true));
+  CHECK_EQ(alpha_entry.value("unusableReason", std::string()),
+           std::string("API key needed"));
+  CHECK_EQ(alpha_entry.value("free", std::string()), std::string("full"));
+  CHECK_EQ(alpha_entry.at("models").at(0).value("id", std::string()),
+           std::string("alpha-1"));
+  const json beta_entry = entry_by_id(merged, "beta");
+  CHECK_EQ(beta_entry.value("kind", std::string()), std::string("anthropic"));
+  CHECK_EQ(beta_entry.value("baseUrl", std::string()),
+           std::string("https://beta.example"));
+  CHECK(beta_entry.value("usable", false));
+  CHECK_EQ(beta_entry.at("auth").value("kind", std::string()),
+           std::string("anonymous"));
+
+  // usableOnly hides everything whose auth cannot resolve right now.
+  const json usable =
+      service.provider_list({{"filter", {{"usableOnly", true}}}});
+  CHECK_EQ(usable.at("providers").size(), std::size_t{3});
+  CHECK(!entry_by_id(usable, "opencode").is_null());
+  CHECK(!entry_by_id(usable, "opencode-go").is_null());
+  CHECK(!entry_by_id(usable, "beta").is_null());
+
+  // A built-in id never resolves through the catalog.
+  CHECK(!service.resolve_provider({{"providerId", "opencode"}})
+             .value("ok", true));
+  const json resolved = service.resolve_provider({{"providerId", "beta"}});
+  CHECK(resolved.value("ok", false));
+  CHECK_EQ(resolved.value("kind", std::string()), std::string("anthropic"));
+  CHECK_EQ(resolved.value("baseUrl", std::string()),
+           std::string("https://beta.example"));
+  CHECK(resolved.value("anonymous", false));
+
+  // Environment detection.
+#ifdef _WIN32
+  _putenv_s("KANTOKU_TEST_ALPHA_KEY", "env-secret");
+#else
+  setenv("KANTOKU_TEST_ALPHA_KEY", "env-secret", 1);
+#endif
+  listed = service.providers(json::object());
+  CHECK(listed.at("providers").at(0).value("envDetected", false));
+  // Environment detection is only a hint: it never makes a provider usable.
+  const json env_listed = service.provider_list(json::object());
+  CHECK(entry_by_id(env_listed, "alpha").value("envDetected", false));
+  CHECK(!entry_by_id(env_listed, "alpha").value("usable", true));
+#ifdef _WIN32
+  _putenv_s("KANTOKU_TEST_ALPHA_KEY", "");
+#else
+  unsetenv("KANTOKU_TEST_ALPHA_KEY");
+#endif
+
+  // Key page: https is opened; http is rejected; a missing URL is an error.
+  const json opened = service.open_key_page({{"providerId", "alpha"}});
+  CHECK(opened.value("ok", false));
+  CHECK(opened_urls.size() == 1 &&
+        opened_urls.front() == "https://alpha.example/keys");
+  CHECK(!service.open_key_page({{"providerId", "gamma"}}).value("ok", true));
+  CHECK(!service.open_key_page({{"providerId", "beta"}}).value("ok", true));
+  CHECK(!service.open_key_page({{"providerId", "nope"}}).value("ok", true));
+
+  // Storing a key never echoes it and only lands in the key store.
+  const std::string secret = "super-secret-key";
+  const json saved =
+      service.set_key({{"providerId", "alpha"}, {"key", secret}});
+  CHECK(saved.value("ok", false));
+  CHECK(saved.value("hasKey", false));
+  CHECK(saved.dump().find(secret) == std::string::npos);
+  CHECK(keys.at("alpha") == secret);
+  CHECK(!service.set_key({{"providerId", "alpha"}, {"key", ""}})
+             .value("ok", true));
+  CHECK(!service.set_key({{"providerId", "nope"}, {"key", "x"}})
+             .value("ok", true));
+  listed = service.providers(json::object());
+  CHECK(listed.at("providers").at(0).value("hasKey", false));
+
+  // Probe: all four checks hit the provider and the key never leaves the
+  // key store / request headers.
+  http.replies = {
+      {200, R"({"data":[{"id":"alpha-1"}]})", ""},
+      {200, R"({"choices":[{"message":{"content":"OK"}}]})", ""},
+      {200,
+       R"({"choices":[{"message":{"tool_calls":[{"id":"c1","type":"function","function":{"name":"probe_echo","arguments":"{\"value\":\"ok\"}"}}]}}]})",
+       ""},
+      {200, "data: {\"choices\":[{\"delta\":{\"content\":\"1\"}}]}\n\n", ""},
+  };
+  const json probed = service.probe({{"providerId", "alpha"}});
+  CHECK(probed.value("ok", false));
+  CHECK(probed.value("model", std::string()) == "alpha-1");
+  CHECK(probed.at("checks").at("models").value("ok", false));
+  CHECK(probed.at("checks").at("chat").value("ok", false));
+  CHECK(probed.at("checks").at("tools").value("ok", false));
+  CHECK(probed.at("checks").at("streaming").value("ok", false));
+  CHECK(http.requests.size() == 4);
+  CHECK(http.requests.at(0).url == "https://alpha.example/v1/models");
+  CHECK(http.requests.at(1).url ==
+        "https://alpha.example/v1/chat/completions");
+  bool saw_auth = false;
+  for (const auto& request : http.requests) {
+    for (const auto& [name, value] : request.headers) {
+      if (name == "Authorization" && value == "Bearer " + secret) {
+        saw_auth = true;
+      }
+      CHECK(value.find(secret) == std::string::npos || name == "Authorization");
+    }
+  }
+  CHECK(saw_auth);
+  const fs::path cache_path = config_dir / "capability_cache.json";
+  CHECK(fs::exists(cache_path));
+  {
+    std::ifstream in(cache_path, std::ios::binary);
+    std::ostringstream text;
+    text << in.rdbuf();
+    CHECK(text.str().find(secret) == std::string::npos);
+    const json cache = json::parse(text.str());
+    CHECK(cache.at("providers")
+              .at("alpha")
+              .at("models")
+              .at("alpha-1")
+              .value("ok", false));
+    CHECK(cache.at("providers").contains("other"));
+  }
+  listed = service.providers(json::object());
+  CHECK(listed.at("providers").at(0).at("capability").is_object());
+
+  // A failing probe reports each check and redacts the key from provider
+  // error bodies.
+  const json failure_body = {
+      {"error", {{"message", "invalid key " + secret}}}};
+  http.replies = {{401, failure_body.dump(), ""}};
+  const json failed = service.probe({{"providerId", "alpha"}});
+  CHECK(!failed.value("ok", true));
+  CHECK(!failed.at("checks").at("models").value("ok", true));
+  CHECK(failed.at("checks")
+            .at("models")
+            .value("error", std::string())
+            .find(secret) == std::string::npos);
+  // A failed probe is a badge only; the saved key keeps the provider usable.
+  const json after_failed_probe = service.provider_list(json::object());
+  CHECK(entry_by_id(after_failed_probe, "alpha").value("usable", false));
+
+  // Anonymous providers can be probed without a key (the scripted endpoint
+  // answers 401 here, but the request is made); a provider that needs a key
+  // without one is rejected up front.
+  const json beta_probe = service.probe({{"providerId", "beta"}});
+  CHECK(beta_probe.contains("checks"));
+  CHECK(!beta_probe.value("ok", true));
+  const json gamma_probe = service.probe({{"providerId", "gamma"}});
+  CHECK(gamma_probe.value("error", std::string())
+            .find("no API key") != std::string::npos);
+
+  // Activating a provider writes the same config.json shape as the Provider
+  // Setting tab.
+  const json used = service.use({{"providerId", "alpha"}});
+  CHECK(used.value("ok", false));
+  CHECK(used.value("providerKind", std::string()) == "openai");
+  CHECK(used.value("model", std::string()) == "alpha-1");
+  CHECK(used.value("apiKeySpec", std::string()) == "key:alpha");
+  CHECK(used.value("applied", false));
+  CHECK(!used.value("needsRestart", true));
+  CHECK(applied);
+  {
+    std::ifstream in(data_dir / "config.json", std::ios::binary);
+    std::ostringstream text;
+    text << in.rdbuf();
+    CHECK(text.str().find(secret) == std::string::npos);
+    const json config = json::parse(text.str());
+    CHECK(config.at("provider").value("kind", std::string()) == "openai");
+    CHECK(config.at("provider").value("baseUrl", std::string()) ==
+          "https://alpha.example/v1");
+    CHECK(config.at("provider").value("apiKeySpec", std::string()) ==
+          "key:alpha");
+    CHECK(config.value("model", std::string()) == "alpha-1");
+  }
+  // Anonymous providers need no key spec at all.
+  const json used_beta =
+      service.use({{"providerId", "beta"}, {"model", "beta-1"}});
+  CHECK(used_beta.value("ok", false));
+  CHECK(used_beta.value("providerKind", std::string()) == "anthropic");
+  CHECK(used_beta.value("apiKeySpec", std::string()).empty());
+
+  // Removing the key updates the status.
+  const json removed = service.delete_key({{"providerId", "alpha"}});
+  CHECK(removed.value("ok", false));
+  CHECK(removed.value("deleted", false));
+  CHECK(keys.find("alpha") == keys.end());
+  listed = service.providers(json::object());
+  CHECK(!listed.at("providers").at(0).value("hasKey", true));
+}
+
+void test_provider_list_collision() {
+  Workspace ws = make_workspace("provider-collision");
+  const fs::path config_dir = ws.root / "config";
+  std::error_code code;
+  fs::create_directories(config_dir / "catalog", code);
+  {
+    std::ofstream out(config_dir / "catalog" / "fixture.json",
+                      std::ios::binary | std::ios::trunc);
+    out << json({{"schema_version", 1},
+                 {"providers",
+                  json::array(
+                      {{{"id", "opencode"},
+                        {"name", "Catalog opencode"},
+                        {"endpoints", {{"openai", "https://collide.example/v1"}}},
+                        {"models", json::array({{{"id", "collide-1"}}})}}})}})
+               .dump(2)
+        << "\n";
+  }
+
+  rpc::CatalogRpcOptions options;
+  options.config_dir = config_dir;
+  options.data_dir = ws.data_dir;
+  options.keys.read =
+      [](std::string_view provider_id) -> std::optional<std::string> {
+    if (provider_id == "opencode") return std::string("catalog-secret");
+    return std::nullopt;
+  };
+  options.resolve_secret = [](std::string_view spec)
+      -> std::optional<std::string> {
+    if (spec == "opencode:opencode") return std::string("opencode-secret");
+    return std::nullopt;
+  };
+  rpc::CatalogRpcService service(std::move(options));
+
+  const json listed = service.provider_list(json::object());
+  CHECK(listed.value("ok", false));
+  CHECK_EQ(listed.at("providers").size(), std::size_t{5});
+  bool saw_builtin = false;
+  bool saw_imported = false;
+  for (const auto& entry : listed.at("providers")) {
+    if (entry.value("id", std::string()) == "opencode") {
+      saw_builtin = entry.value("origin", std::string()) == "builtin";
+    }
+    if (entry.contains("catalogId") && entry.at("catalogId").is_string() &&
+        entry.at("catalogId").get<std::string>() == "opencode") {
+      saw_imported =
+          entry.value("id", std::string()) == "opencode~fixture" &&
+          entry.value("origin", std::string()) == "catalog:fixture";
+    }
+  }
+  CHECK(saw_builtin);
+  CHECK(saw_imported);
+
+  // The suffixed id resolves back to the catalog provider; the plain id stays
+  // built-in.
+  CHECK(!service.resolve_provider({{"providerId", "opencode"}})
+             .value("ok", true));
+  const json resolved =
+      service.resolve_provider({{"providerId", "opencode~fixture"}});
+  CHECK(resolved.value("ok", false));
+  CHECK_EQ(resolved.value("providerId", std::string()), std::string("opencode"));
+}
+
+void test_agent_prompt_catalog_provider() {
+  Workspace ws = make_workspace("agent-catalog-provider");
+  const fs::path config_dir = ws.root / "config";
+  std::error_code code;
+  fs::create_directories(config_dir / "catalog", code);
+  {
+    std::ofstream out(config_dir / "catalog" / "fixture.json",
+                      std::ios::binary | std::ios::trunc);
+    out << json(
+               {{"schema_version", 1},
+                {"providers",
+                 json::array(
+                     {{{"id", "alpha"},
+                       {"name", "Alpha"},
+                       {"endpoints", {{"openai", "https://alpha.example/v1"}}},
+                       {"models", json::array({{{"id", "alpha-1"}}})}},
+                      {{"id", "beta"},
+                       {"name", "Beta"},
+                       {"endpoints", {{"anthropic", "https://beta.example"}}},
+                       {"auth", {{"anonymous", true}}},
+                       {"models", json::array({{{"id", "beta-1"}}})}}})}})
+               .dump(2)
+        << "\n";
+  }
+
+  // Point the real key store at a temp home so `key:alpha` resolves without
+  // touching the user's private folder.
+  const fs::path home = ws.root / "home";
+  fs::create_directories(home / ".kantoku" / "private", code);
+  {
+    std::ofstream out(home / ".kantoku" / "private" / "api_keys.json",
+                      std::ios::binary | std::ios::trunc);
+    out << json({{"schema_version", 1},
+                 {"keys", {{"alpha", "catalog-secret"}}}})
+               .dump(2)
+        << "\n";
+  }
+  EnvRestore profile_guard("USERPROFILE");
+  EnvRestore home_guard("HOME");
+  set_env_value("USERPROFILE", kantoku::platform::path_to_utf8(home));
+  set_env_value("HOME", kantoku::platform::path_to_utf8(home));
+
+  ScriptedProbeHttp http;
+  http.replies = {
+      {200, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n", ""},
+      {200,
+       "event: content_block_delta\ndata: {\"type\":\"content_block_delta\","
+       "\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n"
+       "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+       ""},
+  };
+
+  rpc::RpcDispatcherOptions options = dispatcher_options(ws);
+  options.catalog_config_dir = config_dir;
+  options.catalog_resolve_secret = [](std::string_view)
+      -> std::optional<std::string> { return std::nullopt; };
+  rpc::RpcDispatcher dispatcher(options);
+  RpcClient client(dispatcher);
+
+  const json created =
+      result_of(client.call("session.create", {{"purpose", "provider run"}}));
+  const std::string session_id = created.value("sessionId", std::string());
+  CHECK(!session_id.empty());
+
+  rpc::SessionAgentServiceOptions agent_options;
+  agent_options.data_dir = ws.data_dir;
+  agent_options.workspace = ws.workspace;
+  agent_options.http = &http;
+  agent_options.config = agent::default_agent_config(ws.data_dir);
+  agent_options.config.provider.model = "mock-model";
+  rpc::SessionAgentService service(std::move(agent_options));
+  dispatcher.set_agent_service(&service);
+
+  const json response = result_of(client.call(
+      "agent.prompt", {{"sessionId", session_id},
+                       {"prompt", "hello"},
+                       {"provider", "alpha"},
+                       {"model", "alpha-1"}}));
+  CHECK(response.value("status", std::string()) == "completed");
+  CHECK(!http.requests.empty());
+  if (!http.requests.empty()) {
+    CHECK_EQ(http.requests.at(0).url,
+             std::string("https://alpha.example/v1/chat/completions"));
+    bool saw_auth = false;
+    for (const auto& [name, value] : http.requests.at(0).headers) {
+      if (name == "Authorization" && value == "Bearer catalog-secret") {
+        saw_auth = true;
+      }
+    }
+    CHECK(saw_auth);
+  }
+
+  // Anonymous Anthropic-compatible provider: the messages endpoint is used
+  // and no key is invented.
+  const json beta_response = result_of(client.call(
+      "agent.prompt", {{"sessionId", session_id},
+                       {"prompt", "hello again"},
+                       {"provider", "beta"},
+                       {"model", "beta-1"}}));
+  CHECK(beta_response.value("status", std::string()) == "completed");
+  CHECK(http.requests.size() >= 2);
+  if (http.requests.size() >= 2) {
+    CHECK_EQ(http.requests.at(1).url, std::string("https://beta.example/messages"));
+    bool saw_auth = false;
+    for (const auto& [name, value] : http.requests.at(1).headers) {
+      (void)value;
+      if (name == "Authorization" || name == "x-api-key") {
+        saw_auth = true;
+      }
+    }
+    CHECK(!saw_auth);
+  }
+  dispatcher.set_agent_service(nullptr);
 }
 
 void test_event_pump() {
@@ -1252,6 +1939,10 @@ int main() {
   test_full_jsonl_run();
   test_event_pump();
   test_catalog_rpc();
+  test_catalog_onboarding_rpc();
+  test_secrets_migration_rpc();
+  test_provider_list_collision();
+  test_agent_prompt_catalog_provider();
   test_topic_shift_rpc();
 
   const int failures = kantoku_test::failures();

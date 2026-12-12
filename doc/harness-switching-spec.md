@@ -117,6 +117,7 @@
   - `scoped` → `write_scope` を絶対パス化し、セッション `writeDirs` との共通部分のみ許可。共通部分が空なら UI で警告。
   - `session` → セッション設定そのまま。
 - deny: セッション `denyDirs` は常に優先。
+- **Secrets**: `%USERPROFILE%\.kantoku\private`（POSIX: `$HOME/.kantoku/private`）は、ハーネス・セッション権限に関係なく常に deny に追加される。`approve_outside_path` でも解除できない。read/write/edit は `..`・symlink/junction・大文字小文字・8.3 短縮名を正規化した上で拒否し、bash/exec はコマンド文字列に当該パス（絶対パス、`%USERPROFILE%`、`~`、`$HOME`、`${HOME}` 形式）を含む場合に拒否する（変数展開や glob を挟む指定は検出できないため best-effort）。
 - exec: `none` は bash を登録しない。`read_only` は既存 `SupervisorBoundaryGuard` のコマンド判定を流用。
 - 「範囲外パス承認」（`approve_outside_path`）は write が `none` のハーネスでは常に拒否。
 

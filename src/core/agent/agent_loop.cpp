@@ -4,6 +4,8 @@
 #include <sstream>
 #include <utility>
 
+#include "platform/platform.h"
+
 namespace kantoku::agent {
 namespace {
 
@@ -415,6 +417,9 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
           tool_context.allowed_read_dirs = options_.allowed_read_dirs;
           tool_context.allowed_write_dirs = options_.allowed_write_dirs;
           tool_context.denied_dirs = options_.denied_dirs;
+          // Always deny the private secrets folder, even when the caller (CLI,
+          // RPC without a harness, TUI) did not list it.
+          platform::append_private_dir_deny(&tool_context.denied_dirs);
           tool_context.approve_outside_path = options_.approve_outside_path;
           tool_result = tools_.invoke(call.name, arguments, tool_context);
         }

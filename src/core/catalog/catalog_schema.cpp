@@ -126,6 +126,47 @@ CatalogLimits parse_limits(const nlohmann::json& node) {
   return limits;
 }
 
+CatalogPricing parse_pricing(const nlohmann::json& node) {
+  CatalogPricing pricing;
+  if (!node.is_object()) {
+    return pricing;
+  }
+  pricing.has_pricing =
+      node.contains("input") || node.contains("output");
+  pricing.input_per_mtok = read_optional_number(node, "input").value_or(0.0);
+  pricing.output_per_mtok = read_optional_number(node, "output").value_or(0.0);
+  pricing.free_tier = read_bool(node, "free_tier", false);
+  pricing.credit_trial = read_bool(node, "credit_trial", false);
+  pricing.expires = read_bool(node, "expires", false);
+  pricing.free = read_string(node, "free");
+  pricing.raw = read_string(node, "raw");
+  return pricing;
+}
+
+nlohmann::json pricing_to_json(const CatalogPricing& pricing) {
+  nlohmann::json node = nlohmann::json::object();
+  if (pricing.has_pricing) {
+    node["input"] = number_to_json(pricing.input_per_mtok);
+    node["output"] = number_to_json(pricing.output_per_mtok);
+  }
+  if (pricing.free_tier) {
+    node["free_tier"] = true;
+  }
+  if (pricing.credit_trial) {
+    node["credit_trial"] = true;
+  }
+  if (pricing.expires) {
+    node["expires"] = true;
+  }
+  if (!pricing.free.empty()) {
+    node["free"] = pricing.free;
+  }
+  if (!pricing.raw.empty()) {
+    node["raw"] = pricing.raw;
+  }
+  return node;
+}
+
 CatalogProvider parse_provider_node(const nlohmann::json& node) {
   CatalogProvider provider;
   provider.id = read_string(node, "id");
@@ -143,6 +184,7 @@ CatalogProvider parse_provider_node(const nlohmann::json& node) {
     provider.auth.type = read_string(auth, "type", "bearer");
     provider.auth.env = read_string(auth, "env");
     provider.auth.key_url = read_string(auth, "key_url");
+    provider.auth.key_prefix = read_string(auth, "key_prefix");
     provider.auth.signup = read_string(auth, "signup");
     provider.auth.card = read_bool(auth, "card", false);
     provider.auth.phone = read_bool(auth, "phone", false);
@@ -152,6 +194,9 @@ CatalogProvider parse_provider_node(const nlohmann::json& node) {
   provider.url_params = read_string_array(node, "url_params");
   provider.limits = parse_limits(
       node.contains("limits") ? node.at("limits") : nlohmann::json());
+  provider.pricing = parse_pricing(
+      node.contains("pricing") ? node.at("pricing") : nlohmann::json());
+  provider.free = read_string(node, "free");
 
   if (node.contains("models") && node.at("models").is_array()) {
     for (const auto& item : node.at("models")) {
@@ -167,6 +212,9 @@ CatalogProvider parse_provider_node(const nlohmann::json& node) {
       model.tools = read_bool(item, "tools", false);
       model.vision = read_bool(item, "vision", false);
       model.tier = read_string(item, "tier");
+      model.pricing = parse_pricing(
+          item.contains("pricing") ? item.at("pricing") : nlohmann::json());
+      model.free = read_string(item, "free");
       provider.models.push_back(std::move(model));
     }
   }
@@ -291,6 +339,14 @@ std::vector<std::string> validate_catalog(const nlohmann::json& document) {
             errors.emplace_back(model_prefix + " must be an object");
           } else if (read_string(models.at(model_index), "id").empty()) {
             errors.emplace_back(model_prefix + ": missing id");
+          } else {
+            const nlohmann::json& model = models.at(model_index);
+            if (model.contains("pricing") && !model.at("pricing").is_object()) {
+              errors.emplace_back(model_prefix + ": pricing must be an object");
+            }
+            if (model.contains("free") && !model.at("free").is_string()) {
+              errors.emplace_back(model_prefix + ": free must be a string");
+            }
           }
         }
       }
@@ -321,6 +377,12 @@ std::vector<std::string> validate_catalog(const nlohmann::json& document) {
     }
     if (provider.contains("trust") && !provider.at("trust").is_object()) {
       errors.emplace_back(prefix + ": trust must be an object");
+    }
+    if (provider.contains("pricing") && !provider.at("pricing").is_object()) {
+      errors.emplace_back(prefix + ": pricing must be an object");
+    }
+    if (provider.contains("free") && !provider.at("free").is_string()) {
+      errors.emplace_back(prefix + ": free must be a string");
     }
   }
 
@@ -378,6 +440,9 @@ nlohmann::json provider_to_json(const CatalogProvider& provider) {
   auth["type"] = provider.auth.type;
   auth["env"] = provider.auth.env;
   auth["key_url"] = provider.auth.key_url;
+  if (!provider.auth.key_prefix.empty()) {
+    auth["key_prefix"] = provider.auth.key_prefix;
+  }
   auth["signup"] = provider.auth.signup;
   auth["card"] = provider.auth.card;
   auth["phone"] = provider.auth.phone;
@@ -386,6 +451,14 @@ nlohmann::json provider_to_json(const CatalogProvider& provider) {
 
   node["url_params"] = provider.url_params;
   node["limits"] = limits_to_json(provider.limits);
+  if (provider.pricing.has_pricing || !provider.pricing.free.empty() ||
+      provider.pricing.free_tier || provider.pricing.credit_trial ||
+      provider.pricing.expires || !provider.pricing.raw.empty()) {
+    node["pricing"] = pricing_to_json(provider.pricing);
+  }
+  if (!provider.free.empty()) {
+    node["free"] = provider.free;
+  }
 
   nlohmann::json models = nlohmann::json::array();
   for (const auto& model : provider.models) {
@@ -396,6 +469,14 @@ nlohmann::json provider_to_json(const CatalogProvider& provider) {
     item["vision"] = model.vision;
     if (!model.tier.empty()) {
       item["tier"] = model.tier;
+    }
+    if (model.pricing.has_pricing || !model.pricing.free.empty() ||
+        model.pricing.free_tier || model.pricing.credit_trial ||
+        model.pricing.expires || !model.pricing.raw.empty()) {
+      item["pricing"] = pricing_to_json(model.pricing);
+    }
+    if (!model.free.empty()) {
+      item["free"] = model.free;
     }
     models.push_back(std::move(item));
   }
@@ -431,6 +512,84 @@ nlohmann::json catalog_to_json(const CatalogDocument& catalog) {
   }
   node["providers"] = std::move(providers);
   return node;
+}
+
+// ---------------------------------------------------------------------------
+// "Fully free" classification
+// ---------------------------------------------------------------------------
+
+bool is_free_classification(std::string_view value) {
+  return value == "full" || value == "trial" || value == "limited" ||
+         value == "unknown";
+}
+
+namespace {
+
+std::string lowercase(std::string_view text) {
+  std::string lower(text);
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+                 [](unsigned char c) {
+                   return static_cast<char>(std::tolower(c));
+                 });
+  return lower;
+}
+
+bool mentions_any(const std::string& haystack,
+                  std::initializer_list<const char*> needles) {
+  for (const char* needle : needles) {
+    if (haystack.find(needle) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+std::string classify_free(const CatalogProvider& provider,
+                          const CatalogModel* model) {
+  const CatalogPricing& pricing =
+      model != nullptr ? model->pricing : provider.pricing;
+  std::string explicit_value =
+      model != nullptr ? model->free : provider.free;
+  if (!is_free_classification(explicit_value)) {
+    explicit_value = pricing.free;
+  }
+  if (is_free_classification(explicit_value)) {
+    return explicit_value;
+  }
+
+  if (pricing.credit_trial || pricing.expires) {
+    return "trial";
+  }
+  // A card or phone requirement means the free tier is gated, even when a
+  // paid tier also exists.
+  if (provider.auth.card || provider.auth.phone) {
+    return "limited";
+  }
+
+  const bool has_model = model != nullptr || !provider.models.empty();
+  const bool paid = pricing.has_pricing &&
+                    (pricing.input_per_mtok > 0.0 ||
+                     pricing.output_per_mtok > 0.0);
+  const bool no_paid_needed = !paid || pricing.free_tier;
+  if (no_paid_needed && has_model) {
+    return "full";
+  }
+
+  // Last resort: a keyword hint from the raw text when the adapter only
+  // supplied prose.
+  if (!pricing.has_pricing && !pricing.free_tier) {
+    const std::string text =
+        lowercase(pricing.raw + " " + provider.limits.raw);
+    if (mentions_any(text, {"trial", "credit", "expire", "one-time"})) {
+      return "trial";
+    }
+    if (mentions_any(text, {"card", "phone"})) {
+      return "limited";
+    }
+  }
+  return "unknown";
 }
 
 }  // namespace kantoku::catalog

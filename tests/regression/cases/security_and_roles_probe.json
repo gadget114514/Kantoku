@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "name": "security: builtin tools block private_dir, denied_dirs, and path traversal",
+      "kind": "probe",
+      "subcommand": "tool-security",
+      "request": {},
+      "expect": {
+        "ok": true,
+        "readPrivate": { "ok": false, "errorClass": "permission_denied" },
+        "writePrivate": { "ok": false, "errorClass": "permission_denied" },
+        "editPrivate": { "ok": false, "errorClass": "permission_denied" },
+        "bashPrivate": { "ok": false, "errorClass": "permission_denied" },
+        "readTraversal": { "ok": false, "errorClass": "out_of_workspace" },
+        "writeTraversal": { "ok": false, "errorClass": "out_of_workspace" },
+        "readDenied": { "ok": false, "errorClass": "permission_denied" },
+        "writeDenied": { "ok": false, "errorClass": "permission_denied" },
+        "readAllowed": { "ok": true }
+      }
+    },
+    {
+      "name": "role separation: harness resolve, policy engine, and boundary guard enforce role boundaries",
+      "kind": "probe",
+      "subcommand": "role-separation",
+      "request": {},
+      "expect": {
+        "ok": true,
+        "coding": {
+          "id": "coding",
+          "driver": "agent",
+          "modelRole": "default",
+          "tools": { "$contains": ["read", "write", "edit", "bash"] },
+          "writeScopeEmpty": false,
+          "allowOutsidePath": true
+        },
+        "designWithWorkspaceWrite": {
+          "id": "design",
+          "driver": "agent",
+          "modelRole": "design",
+          "tools": ["read", "edit", "write"],
+          "writeScopeEmpty": false,
+          "allowOutsidePath": true
+        },
+        "designWithSrcOnlyWrite": {
+          "id": "design",
+          "driver": "agent",
+          "modelRole": "design",
+          "writeScopeEmpty": true
+        },
+        "supervisor": {
+          "id": "supervisor",
+          "driver": "supervisor",
+          "modelRole": "supervisor",
+          "tools": ["read", "edit", "write"],
+          "oneActionPerTurn": true,
+          "maxTurns": 0
+        },
+        "policyPatch": "deny",
+        "policyWriteDefault": "deny",
+        "policySessionArchive": "confirm",
+        "guardRedirectAllowed": false,
+        "guardDestructiveAllowed": false,
+        "guardReadonlyAllowed": true
+      }
+    }
+  ]
+}

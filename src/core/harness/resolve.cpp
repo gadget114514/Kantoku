@@ -367,6 +367,9 @@ ResolvedHarness resolve(const HarnessDefinition& definition,
 
   resolved.permissions.read_dirs = inputs.session_read_dirs;
   resolved.permissions.denied_dirs = inputs.session_denied_dirs;
+  // The private secrets folder is denied for every run and harness, no matter
+  // what the session permission tree says (deny wins in the tool layer).
+  platform::append_private_dir_deny(&resolved.permissions.denied_dirs);
   resolved.permissions.write = definition.permissions.write;
   resolved.permissions.exec = definition.permissions.exec;
   resolved.permissions.allow_outside_path =

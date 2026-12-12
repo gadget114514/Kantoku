@@ -22,8 +22,29 @@ Path path_from_utf8(std::string_view utf8);
 
 Path resolve_config_dir();
 Path resolve_data_dir(const Path& workspace);
+// Folder that holds this user's secrets (API keys, auth tokens):
+// %USERPROFILE%\.kantoku\private on Windows, $HOME/.kantoku/private elsewhere.
+// Every agent tool is always denied access to it.
+Path resolve_private_dir();
 bool ensure_directory(const Path& path);
 bool path_exists(const Path& path);
+
+// Canonical form used for security decisions: absolute, `..` and
+// symlinks/junctions resolved where possible, Windows 8.3 short names
+// expanded.
+Path canonicalize_for_security(const Path& path);
+
+// True when `path` is the private secrets folder or lies inside it. Resolves
+// `..`, symlinks/junctions, case differences (Windows) and 8.3 short names.
+bool path_is_in_private_dir(const Path& path);
+
+// Best-effort check for shell command text that mentions the private folder
+// (absolute path, %USERPROFILE%, %HOME%, ~, $HOME or ${HOME} forms; case- and
+// separator-insensitive). Variable indirection and globs are not detected.
+bool text_mentions_private_dir(std::string_view text);
+
+// Appends the private folder to a denied-dirs list unless it is already there.
+void append_private_dir_deny(std::vector<Path>* dirs);
 
 // Opens `path` with the OS default application (editor, file manager, ...).
 // Returns false and fills `error` when the request could not be started.

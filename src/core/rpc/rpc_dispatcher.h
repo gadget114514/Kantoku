@@ -52,6 +52,19 @@ struct RpcDispatcherOptions {
   // Directory holding catalog_loaders.json / catalog/ / providers.override.json.
   // Empty selects the platform config dir (the normal GUI/CLI behavior).
   std::filesystem::path catalog_config_dir;
+  // Optional catalog key-store / secret-resolver overrides for tests. Empty
+  // fields use the real KeyStore and platform secret resolution.
+  std::function<bool(std::string_view, std::string_view)> catalog_key_write;
+  std::function<std::optional<std::string>(std::string_view)> catalog_key_read;
+  std::function<bool(std::string_view)> catalog_key_erase;
+  std::function<std::optional<std::string>(std::string_view)>
+      catalog_resolve_secret;
+  // Optional key store folder / legacy credential backend overrides for the
+  // secrets.* RPC. Tests inject fakes so they never touch the real private
+  // folder or Windows Credential Manager; empty values use the real ones.
+  std::filesystem::path secrets_dir;
+  std::function<std::optional<std::string>(std::string_view)> credential_read;
+  std::function<bool(std::string_view)> credential_erase;
   // Default session used when a request omits sessionId.
   std::string session_id;
   std::string model;
@@ -222,6 +235,16 @@ class RpcDispatcher {
   nlohmann::json catalog_discard(const nlohmann::json& params);
   nlohmann::json catalog_open_definition(const nlohmann::json& params);
   nlohmann::json catalog_reload(const nlohmann::json& params);
+  nlohmann::json catalog_providers(const nlohmann::json& params);
+  nlohmann::json catalog_open_key_page(const nlohmann::json& params);
+  nlohmann::json catalog_set_key(const nlohmann::json& params);
+  nlohmann::json catalog_delete_key(const nlohmann::json& params);
+  nlohmann::json catalog_probe(const nlohmann::json& params);
+  nlohmann::json catalog_use(const nlohmann::json& params);
+  nlohmann::json provider_list(const nlohmann::json& params);
+  nlohmann::json provider_resolve(const nlohmann::json& params);
+
+  nlohmann::json secrets_migrate_credentials(const nlohmann::json& params);
 
   nlohmann::json approval_list(const nlohmann::json& params);
   nlohmann::json approval_decide(const nlohmann::json& params);

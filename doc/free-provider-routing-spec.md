@@ -84,6 +84,21 @@ catalog_loaders.json ──(設定ダイアログで名前選択 / 全部読み�
 
 - 数値 limit は読めた範囲のみ。読めなければ `raw` のみ保持し、実測で学習（§3.2）。
 - `env` 名は `id` を大文字化して `_API_KEY` を付与（Adapter で上書き可）。
+- `auth.key_prefix`（任意）は鍵入力欄の形式ヒント（例 `"sk-"`）。
+- `pricing`（任意、USD / 100万トークン）: `{ "input": 0.5, "output": 1.5,
+  "free_tier": true, "credit_trial": false, "expires": false, "raw": "..." }`。
+  `models[].pricing` と provider / model 単位の明示 `free` も書ける。
+- `free` 分類（provider と model ごと）: `"full"` / `"trial"` / `"limited"` /
+  `"unknown"`。規則（`catalog::classify_free`）:
+  1. 明示 `free`（model → provider → pricing.free の順）が最優先。
+  2. 期限付き・一回限りの無料クレジット（`credit_trial` / `expires`）→ `trial`。
+  3. サインアップにカードまたは電話が必要 → `limited`。
+  4. 有料価格が無い（全価格が 0 か未指定。`free_tier` があれば有料枠があっても可）、
+     モデルが 1 つ以上、期限/クレジット無し → `full`。
+  5. それ以外 → `unknown`。
+  構造化フィールドが無く raw テキストだけの場合は、
+  "trial" / "credit" / "expire" を含めば `trial`、"card" / "phone" を含めば
+  `limited` とするヒントを使う。
 
 ### 1.4 ユーザ上書き `~/.kantoku/providers.override.json`
 
@@ -95,6 +110,7 @@ catalog_loaders.json ──(設定ダイアログで名前選択 / 全部読み�
 - 更新は差分（追加／終了／limit 変更）を表示し承認で反映。自動承認は opt-in。
 - `https` のみ。`base_url` のホストが前回から変わったプロバイダは鍵を送る前に再承認。
 - 記述フィールド（notes 等）は UI 表示専用。LLM に渡さない。
+- API キーは `%USERPROFILE%\.kantoku\private\api_keys.json`（POSIX: `$HOME/.kantoku/private/api_keys.json`、`{"schema_version":1,"keys":{"<providerId>":"<key>"}}`）に保存し、設定では `key:<providerId>` で参照する。このフォルダは全エージェントツールが常に拒否する（権限ツリーにも locked で表示され、解除できない）。
 
 ## 2. オンボーディング UX
 
@@ -104,6 +120,51 @@ catalog_loaders.json ──(設定ダイアログで名前選択 / 全部読み�
   結果は `capability_cache.json` に保存し、カタログ自己申告より優先。
 - 匿名可プロバイダは鍵なしで既定有効。
 - ユーザが選ぶのはプール: `free-strong` / `free-fast` / `free-vision` / `local-only` / カスタム。
+
+### 2.1 統一プロバイダリスト `provider.list`
+
+GUI / RPC のプロバイダリストは `provider.list` 1 本に統合する（`catalog.providers`
+は設定ダイアログの Catalog タブ専用として残す）。
+
+- 組み込み（`opencode` / `opencode-go` / `openai` / `anthropic`）とカタログ取り込みを
+  同じ形のエントリで返す: `{id, label, kind: "openai"|"anthropic", baseUrl,
+  models[], apiKeySpec, origin: "builtin"|"catalog:<name>", catalogId,
+  auth: {kind: "opencode"|"key"|"cred"|"env"|"anonymous", status, setupHint},
+  free, usable, unusableReason?}`。
+- 組み込みの認証: `opencode` / `opencode-go` は既定で `opencode:` 仕様のまま。
+  生キーを貼り付けた場合のみ `api_keys.json`（`key:<id>`）へ保存する。`openai` /
+  `anthropic` も貼り付けキーは `key:<id>` へ保存し、`env:` / 旧 `cred:` は
+  引き続き解決する（`cred:kantoku-<id>` は起動時に一度だけ移行）。
+  取り込み側は `key:<id>` または匿名。
+- 衝突時: 組み込み id が勝ち、カタログ側は `<id>~<source>` の接尾辞付き別エントリ。
+- usable の定義（ユーザ決定、これ以外は無い）: カタログが「API キー不要（匿名）」
+  と言っている、または `api_keys.json` にそのキーがある。組み込みは認証が解決
+  できること（opencode 仕様が解決可能、または cred/env/key が存在）。
+  **環境変数と probe 結果は usable に影響しない**（probe はバッジ表示のみ、
+  env 変数検出はヒント表示のみ）。
+- 新規セッションダイアログは既定で usable のみを「Built-in / Free (catalog)」で
+  グループ表示し、`fully free` バッジを付ける。"show all" で使えないものも
+  理由付き（"API key needed" + Catalog タブへ飛ぶボタン）で表示する。
+- エージェント実行: セッションの provider/model は `agent.prompt` に渡り、
+  カタログのプロバイダ id は kind / baseUrl / キーへ解決される
+  （`provider.resolve` と同じ規則）。
+
+### 2.1 「完全無料」判定と使える provider
+
+`catalog::classify_free()`（`src/core/catalog/catalog.h`）が provider / model ごとに 4 段階で返す:
+
+- `full`（完全無料 / fully free）: 支払い方法・有料 tier 不要で、記載モデルに有料価格がなく、無料枠に期限もクレジット trial もない（匿名または鍵のみで登録可）。
+- `trial`: 期限付き / 一度きりの無料クレジット。
+- `limited`: 日次・RPM 制限付きでカードまたは電話が必要な無料 tier。
+- `unknown`: 情報不足。
+
+規則: カタログの明示 `free`（provider / model / pricing.free）が最優先。次に期限付き・一度きりクレジット → `trial`、カード/電話必須 → `limited`、記載モデルが全て無料（価格ゼロ/未記載）で 1 つ以上モデルがあり期限なし → `full`、それ以外は `unknown`。UI は `full` に緑の「完全無料 / Fully free」バッジを出す（カタログタブ・New Session の両方）。
+
+**使える（usable）の規則**（ユーザ決定、これ以外は無い）:
+
+`usable = カタログが鍵不要（匿名）と言っている || api_keys.json に鍵がある`
+
+環境変数の検出と能力プローブの結果は usable を変えない（表示バッジ・ヒントのみ）。組み込み provider（opencode / opencode-go / openai / anthropic）は既存の認証（OpenCode 認証、`cred:`、`env:`、`key:`）が解決できれば usable。`provider.list` が両者を共通の entry 形（`origin`, `auth{kind,status,setupHint}`, `free`, `usable`, `unusableReason`）で返し、New Session ダイアログ・`/provider`・`/models`・カタログタブは同じ形を使う。New Session は既定で usable のみを「Built-in / Free (catalog)」にグループ表示し、「すべて表示」で使えないものを理由付き無効表示にする。モデル選択は選択 provider のモデル（プローブ済み優先）に追従する。
 
 ## 3. ルーター
 
@@ -185,6 +246,7 @@ catalog_loaders.json ──(設定ダイアログで名前選択 / 全部読み�
 | `providers.override.json` | ユーザ上書き |
 | `capability_cache.json` | プローブ実測 |
 | `router_state.json` | 予算・ヘルス（再起動跨ぎ） |
+| `%USERPROFILE%\.kantoku\private\api_keys.json` | API キー（`key:<providerId>` 参照）。全エージェントツールから常に拒否 |
 
 ## 6. 実装ステップ
 

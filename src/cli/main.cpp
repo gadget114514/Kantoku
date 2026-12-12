@@ -21,6 +21,7 @@
 #include "core/project/ports.h"
 #include "core/project/project.h"
 #include "core/recall/recall.h"
+#include "core/secrets/key_store.h"
 #include "core/session/session.h"
 #include "core/supervisor/boundary_guard.h"
 #include "core/supervisor/runtime.h"
@@ -80,7 +81,7 @@ void print_usage() {
          "      --max-turns <n>     Maximum LLM calls for this run\n"
          "      --confirm-plan      Ask before creating planned sessions\n"
          "      --config-dir        Resolve the user config directory\n"
-         "      --resolve-secret S  Resolve a secret spec (env:VAR / cred:NAME / opencode)\n"
+         "      --resolve-secret S  Resolve a secret spec (env:VAR / cred:NAME / key:PROVIDER / opencode)\n"
          "\n"
          "Hierarchy commands:\n"
          "  project list|show|create|update|pin|archive|merge\n"
@@ -1014,6 +1015,13 @@ int run_hierarchy_command(const std::vector<std::string>& args) {
 int main(int argc, char** argv) {
   std::vector<std::string> args(argv + 1, argv + argc);
 
+#ifdef KANTOKU_CLI_DEFAULT_TUI
+  // `ktk` is a short launcher for the TUI: `ktk [options]` == `kantoku-cli tui [options]`.
+  if (args.empty() || args[0] != "tui") {
+    args.insert(args.begin(), "tui");
+  }
+#endif
+
   if (!args.empty() && is_hierarchy_command(args[0])) {
     return run_hierarchy_command(args);
   }
@@ -1145,7 +1153,8 @@ int main(int argc, char** argv) {
         std::cerr << "--resolve-secret requires a spec\n";
         return 2;
       }
-      const auto resolved = kantoku::platform::resolve_secret(args[++i]);
+      const auto resolved =
+          kantoku::secrets::resolve_secret_spec(args[++i]);
       if (resolved.has_value()) {
         std::cout << "resolved\n";
         return 0;

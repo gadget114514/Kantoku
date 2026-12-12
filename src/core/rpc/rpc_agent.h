@@ -36,6 +36,11 @@ struct AgentPromptRequest {
   std::string harness;
   std::string provider;
   std::string api_key_spec;
+  // Resolved catalog provider overrides (from provider.list entry ids):
+  // applied after the built-in provider override.
+  std::string provider_kind;      // "openai" | "anthropic"
+  std::string provider_base_url;
+  bool clear_api_key = false;     // anonymous provider: send no Authorization
   int max_turns = 0;
   std::string run_id;
   // Skip the topic-shift check for this prompt (resolve accept/reject and

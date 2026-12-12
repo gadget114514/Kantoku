@@ -276,6 +276,57 @@ TriageCard JSON は `id`, `taskId`, `failureClass`, `detail`, `recommendations[]
 | `workspace.list` | なし | `{ok, file, workspaces[]}`（`workspaces.json` 一覧） |
 | `workspace.pin` | `path`, `pinned?`, `order?` | `{ok, path, pinned, workspaces[]}` |
 
+### 5.10a `catalog.*`（プロバイダカタログ / オンボーディング）
+
+`CatalogRpcService`（`src/core/rpc/rpc_catalog.*`）が `catalog_loaders.json`、`catalog/<source>.json`、`providers.override.json` を扱う。設定ディレクトリは既定で `platform::resolve_config_dir()`（Windows: `%LOCALAPPDATA%\\Kantoku`）。
+
+| メソッド | params | result |
+| :--- | :--- | :--- |
+| `catalog.list_loaders` | なし | `{ok, path, catalogDir, loaders[], errors[], warnings[], providerCount, staged[]}`。各 loader は `name`, `enabled`, `program`, `args`, `timeoutSec`, `providerCount`, `lastUpdated`, `lastUpdatedMs`, `lastResult`。 |
+| `catalog.load` | `names[]` または `all:true` | `{ok, results[], loaded, failed, unknown[], errors[]}`。各結果は `{name, ok, staged, diff{added,removed,changedLimits}, error, stderrTail, providerCount}`。実行中は `catalog.progress` イベントを push する。 |
+| `catalog.commit` | `names[]` | `{ok, committed[], failed[], reloaded, reloadError, providerCount, warnings[]}`。ステージ済みファイルを `catalog/<name>.json` へ原子的に置換し、統合カタログを再読込する。 |
+| `catalog.discard` | `names[]` | `{ok, discarded[], notStaged[]}` |
+| `catalog.open_definition` | なし | `{ok, path, error}`。`catalog_loaders.json` が無ければテンプレートを作成して既定アプリで開く。 |
+| `catalog.reload` | なし | `{ok, loaderCount, providerCount, warnings[], errors[], error}` |
+| `catalog.providers` | `filter?` | `{ok, providers[], count, filtered, warnings[], cachePath, error?}`。`filter` は検索文字列、または `{text, openaiOnly, anthropicOnly, noKeyNeeded, hasKey, tools, anonymous}` のオブジェクト。各 provider は `id`, `name`, `tier`, `enabled`, `source`, `endpoints{openai,anthropic}`, `auth{type,anonymous,keyUrl,keyPrefix,env,signup,card,phone}`, `limits`, `pricing`, `free`（`full`/`trial`/`limited`/`unknown`）, `usable`, `unusableReason`, `models[]`（`id`, `context`, `tools`, `vision`, `tier`, `free`, `pricing`）, `hasKey`（`api_keys.json` に該当 provider のキーがある）, `envDetected`（`auth.env` が環境に設定済み）, `capability`（`capability_cache.json` の該当ノード、無ければ `null`）。 |
+| `catalog.open_key_page` | `providerId` | `{ok, providerId, url, error}`。`auth.key_url` を既定ブラウザで開く。`https` 以外は拒否する。 |
+| `catalog.set_key` | `providerId`, `key` | `{ok, providerId, hasKey, envDetected}`。キーは `api_keys.json`（`%USERPROFILE%\.kantoku\private`）にのみ保存し、レスポンスには決して返さない。 |
+| `catalog.delete_key` | `providerId` | `{ok, providerId, deleted, hasKey, envDetected}` |
+| `catalog.probe` | `providerId`, `model?` | `{ok, providerId, model, endpointKind, checks{models,chat,tools,streaming}, checkedAt, cacheError?}`。各 check は `{ok, error}`。`/models`、1 トークン応答、ツール呼び出し 1 回、ストリーミングを短いタイムアウトで試し、結果を `<config_dir>/capability_cache.json` に provider+model 単位で保存する。 |
+| `catalog.use` | `providerId`, `model?` | `{ok, providerId, model, providerKind, baseUrl, apiKeySpec, applied, needsRestart, configPath, applyError?}`。`<data-dir>/config.json` の `provider` を更新する（Provider Setting タブと同じ保存形式）。`apiKeySpec` は保存済みキーなら `key:<id>`、環境変数検出時は `env:<NAME>`、匿名なら空。実行中の Agent に反映できた場合は `applied:true`、再起動が必要な場合は `needsRestart:true`。 |
+
+`secrets.*`（API キー管理）:
+
+| メソッド | params | result |
+| :--- | :--- | :--- |
+| `secrets.migrate_credentials` | なし | `{ok, migrated, providerIds[], error?}`。`<data-dir>/config.json` 内の旧 `cred:kantoku-<id>` 仕様を `api_keys.json`（`%USERPROFILE%\.kantoku\private`）へコピーし、`key:<id>` に切り替える。資格情報はキーファイルと config の両方を書き込めた後にのみ削除する。キーそのものは返さない。再実行しても移行対象が無ければ `migrated:0`。 |
+
+`provider.*`（New Session ダイアログ / `/provider` / `/models` 用）:
+
+| メソッド | params | result |
+| :--- | :--- | :--- |
+| `provider.list` | `filter?` | `{ok, providers[], count, usableCount, warnings[], error?}`。組み込み provider（`opencode`, `opencode-go`, `openai`, `anthropic`）と取り込み済みカタログ provider を 1 つの形にマージする。`filter` は検索文字列、または `{text, usableOnly, freeOnly}`。各 entry は `id`, `label`, `kind`（`openai`/`anthropic`）, `baseUrl`, `models[]`（`id`, `context`, `tools`, `vision`, `free`, `pricing`）, `apiKeySpec`（`key:<catalogId>` / 空（匿名）/ `env:<NAME>`（検出時）/ 組み込みの `opencode:<id>`・`key:<id>`・`cred:`・`env:`）, `origin`（`builtin` または `catalog:<source>`）, `catalogId`, `auth{kind,status,setupHint}`（kind は `opencode`/`key`/`cred`/`env`/`anonymous`）, `free`, `usable`, `unusableReason`, `hasKey`, `envDetected`, `capability`。ID が組み込みと衝突したカタログ provider は `<id>~<source>` に接尾辞される（組み込みが優先）。 |
+| `provider.resolve` | `providerId`, `model?` | `{ok, providerId, entryId, kind, baseUrl, apiKeySpec, anonymous, models[], model}`。New Session で選んだ entry を Agent 実行設定へ解決する。組み込み ID は `apply_provider_override` が担当するためエラーを返す。 |
+
+`usable` の規則: カタログが匿名利用可（API キー不要）と言っている、または `api_keys.json` にその provider のキーがある場合のみ `true`。環境変数とプローブ結果は `usable` を変えない（バッジ・ヒント表示のみ）。組み込み provider は認証（OpenCode 認証 / `cred:` / `env:` / `key:`）が解決できる場合に `true`。`agent.prompt` は `provider` に `provider.list` の entry ID を受け取り、カタログ provider なら `kind`/`baseUrl`/`apiKeySpec` をここから解決する。
+
+`capability_cache.json` の形式:
+
+```json
+{ "schema_version": 1,
+  "providers": {
+    "groq": {
+      "updatedAt": "2026-12-12T10:00:00Z",
+      "models": {
+        "llama-3.3-70b-versatile": {
+          "checkedAt": "2026-12-12T10:00:00Z",
+          "ok": true,
+          "checks": { "models": {"ok": true, "error": ""},
+                      "chat": {"ok": true, "error": ""},
+                      "tools": {"ok": true, "error": ""},
+                      "streaming": {"ok": true, "error": ""} } } } } } }
+```
+
 ### 5.11 `gui.*`（Windows GUI ホスト専用）
 
 `kantoku.exe` の `main_windows.cpp` が WebView2 ブリッジ上で直接処理するローカル RPC（CLI `kantoku-cli --rpc` には含まれない）。
@@ -341,6 +392,7 @@ Supervisor ループが破壊的操作で承認待ちになると `pending` に�
 | MCP | `mcp.status` / `mcp.tool_result` | enable/disable、ツール呼び出し結果。 |
 | Escalation | `escalation.created` / `escalation.answered` | `escalate.create` / `escalate.answer`。 |
 | Triage | `triage.created` / `triage.resolved` | `triage.create` / `triage.resolve`。 |
+| Catalog | `catalog.progress` | `catalog.load` 実行中。params は `name`, `index`, `total`, `state`（`running` / `done` / `failed`）, `ok`, `error`, `providerCount`。 |
 | Approval | `approval.decided` | `approval.decide`。 |
 | Supervisor | `supervisor.job_succeeded` / `supervisor.job_failed` / `supervisor.escalation_arrived` / `supervisor.triage_arrived` / `supervisor.approval_requested` / `supervisor.approval_decided` / `supervisor.user_message` / `supervisor.session_output` / `supervisor.timer_tick` | `RpcDispatcher::pump_events(source)` が `IEventSource`（`TaskWorkerRuntime` など）から転送。params は `eventId`, `taskId`, `jobId`, `detail`, `data`。 |
 

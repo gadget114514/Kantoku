@@ -5,6 +5,7 @@
 #include <thread>
 
 #include "core/llm/provider_internal.h"
+#include "core/secrets/key_store.h"
 
 namespace kantoku::llm {
 
@@ -52,19 +53,20 @@ ApiKeyResolution resolve_api_key(std::string_view spec) {
 
   const bool env_ref = spec.rfind("env:", 0) == 0;
   const bool cred_ref = spec.rfind("cred:", 0) == 0;
+  const bool key_ref = spec.rfind("key:", 0) == 0;
   const bool opencode_ref =
       spec == "opencode" || spec.rfind("opencode:", 0) == 0;
   const bool variable_ref =
       spec.size() >= 4 && spec.substr(0, 2) == "${" && spec.back() == '}';
-  if (!env_ref && !cred_ref && !opencode_ref && !variable_ref) {
+  if (!env_ref && !cred_ref && !key_ref && !opencode_ref && !variable_ref) {
     resolution.ok = false;
     resolution.error =
-        "API key must be referenced as env:NAME, cred:NAME, opencode[:PROVIDER], "
-        "or ${NAME}; plaintext keys are not allowed";
+        "API key must be referenced as env:NAME, cred:NAME, key:PROVIDER, "
+        "opencode[:PROVIDER], or ${NAME}; plaintext keys are not allowed";
     return resolution;
   }
 
-  const auto resolved = platform::resolve_secret(spec);
+  const auto resolved = secrets::resolve_secret_spec(spec);
   if (!resolved.has_value() || resolved->empty()) {
     resolution.ok = false;
     resolution.error = "API key reference could not be resolved";
