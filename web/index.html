@@ -178,6 +178,30 @@
               Coding
             </button>
             <span class="harness-pending" id="harness-pending-hint" hidden></span>
+            <select
+              class="select composer-provider-select"
+              id="session-provider-select"
+              aria-label="Session provider"
+              data-i18n-title="composer.provider.title"
+              title="このセッションのプロバイダを切り替え"
+            ></select>
+            <select
+              class="select composer-model-select"
+              id="session-model-select"
+              aria-label="Session model"
+              data-i18n-title="composer.model.title"
+              title="このセッションのモデルを切り替え"
+            ></select>
+            <input
+              type="text"
+              class="text-input composer-model-input"
+              id="session-model-input"
+              aria-label="Custom model ID"
+              placeholder="Model"
+              data-i18n-placeholder="composer.modelInput.placeholder"
+              autocomplete="off"
+              hidden
+            />
           </div>
           <textarea
             id="composer-input"

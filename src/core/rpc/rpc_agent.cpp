@@ -1,6 +1,7 @@
 #include "core/rpc/rpc_agent.h"
 
 #include <algorithm>
+#include <cctype>
 #include <optional>
 #include <utility>
 
@@ -80,6 +81,84 @@ std::string entry_string(const session::SessionEntry& entry, const char* key) {
   return it->get<std::string>();
 }
 
+// Titles the GUI/CLI use when the user left the title blank.
+bool is_placeholder_title(const std::string& title) {
+  std::string lower;
+  for (char c : title) {
+    if (c != ' ') {
+      lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+  }
+  return lower.empty() || lower == "newsession" || lower == "kantokusession" ||
+         lower == "untitled" || lower == "(untitled)";
+}
+
+// Cleans an LLM reply into a one-line title: first non-empty line, quotes
+// and a "Title:" prefix stripped, cut to 60 code points on a UTF-8 boundary.
+std::string clean_generated_title(const std::string& raw) {
+  std::string line;
+  std::size_t start = 0;
+  while (start <= raw.size()) {
+    std::size_t end = raw.find('\n', start);
+    if (end == std::string::npos) end = raw.size();
+    std::string candidate = raw.substr(start, end - start);
+    const auto first = candidate.find_first_not_of(" \t\r\"'`*#");
+    if (first != std::string::npos) {
+      const auto last = candidate.find_last_not_of(" \t\r\"'`*.");
+      line = candidate.substr(first, last - first + 1);
+      break;
+    }
+    start = end + 1;
+  }
+  for (const char* prefix : {"Title:", "title:", "タイトル:", "タイトル："}) {
+    const std::string p(prefix);
+    if (line.rfind(p, 0) == 0) {
+      line = line.substr(p.size());
+      const auto first = line.find_first_not_of(" \t\"'");
+      line = first == std::string::npos ? std::string() : line.substr(first);
+    }
+  }
+  constexpr std::size_t kMaxCodePoints = 60;
+  std::size_t count = 0;
+  for (std::size_t i = 0; i < line.size(); ++i) {
+    if ((static_cast<unsigned char>(line[i]) & 0xC0) != 0x80) {
+      if (count == kMaxCodePoints) {
+        return line.substr(0, i);
+      }
+      ++count;
+    }
+  }
+  return line;
+}
+
+std::string generate_session_title(llm::ILlmProvider& provider,
+                                   const std::string& model,
+                                   const std::string& prompt) {
+  llm::LlmRequest request;
+  request.model = model;
+  request.system =
+      "You name chat sessions. Reply with only a short title (at most 8 "
+      "words, no quotes, no trailing punctuation) that summarizes the user's "
+      "first message. Write the title in the same language as the message.";
+  request.temperature = 0.0;
+  request.max_tokens = 60;
+  llm::LlmMessage message;
+  message.role = "user";
+  // Keep the request small: the opening of the prompt is enough to name it.
+  message.content = prompt.size() > 4000 ? prompt.substr(0, 4000) : prompt;
+  request.messages.push_back(std::move(message));
+  std::string text;
+  provider.stream(
+      request,
+      [&text](const llm::LlmEvent& event) {
+        if (event.type == llm::LlmEventType::TextDelta) {
+          text += event.text;
+        }
+      },
+      []() { return false; });
+  return clean_generated_title(text);
+}
+
 }  // namespace
 
 SessionAgentService::SessionAgentService(SessionAgentServiceOptions options)
@@ -156,6 +235,28 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
       *target_error = "failed to load session";
     }
     return nullptr;
+  }
+
+  // --- Auto title: an untitled session is named by the LLM from its first
+  // prompt (config "autoTitle", off by default). Failures leave it untitled.
+  if (effective_config.auto_title && !request.prompt.empty() &&
+      is_placeholder_title(loaded->header().title)) {
+    std::string title_model = effective_config.roles.model_for(agent::Role::Router);
+    if (title_model.empty()) {
+      title_model = request.model.empty() ? effective_config.provider.model
+                                          : request.model;
+    }
+    try {
+      std::string title =
+          generate_session_title(*effective_provider, title_model, request.prompt);
+      if (!title.empty()) {
+        loaded->header().title = std::move(title);
+        std::string save_error;
+        loaded->save(&save_error);
+      }
+    } catch (const std::exception&) {
+      // Title generation is best effort.
+    }
   }
 
   // --- Harness resolution (harness-switching spec §3-§5) -------------------

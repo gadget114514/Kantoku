@@ -33,7 +33,7 @@ cmake --build build --config Release
 powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 ```
 
-Or directly with Inno Setup 6 (`ISCC.exe`) after staging binaries into `installer\dist\win64\`:
+Or directly with Inno Setup 6 (`ISCC.exe`) after staging binaries into `dist\win64\`:
 
 ```powershell
 ISCC.exe installer\Kantoku.iss

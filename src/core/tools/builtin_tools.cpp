@@ -222,11 +222,10 @@ nlohmann::json bash_parameters() {
 
 bool path_in_any(const std::filesystem::path& candidate,
                  const std::vector<std::filesystem::path>& dirs) {
-  std::error_code code;
   for (const auto& dir : dirs) {
     if (dir.empty()) continue;
     const std::filesystem::path normalized =
-        std::filesystem::absolute(dir, code).lexically_normal();
+        platform::canonicalize_for_security(dir);
     if (path_within(normalized, candidate)) {
       return true;
     }
@@ -238,10 +237,9 @@ bool is_path_allowed(const std::filesystem::path& workspace,
                      const std::filesystem::path& candidate,
                      const ToolContext& context, bool is_write,
                      const std::filesystem::path& extra_dir = {}) {
-  std::error_code code;
   if (!extra_dir.empty()) {
     const std::filesystem::path normalized =
-        std::filesystem::absolute(extra_dir, code).lexically_normal();
+        platform::canonicalize_for_security(extra_dir);
     if (path_within(normalized, candidate)) {
       return true;
     }
@@ -271,14 +269,13 @@ bool resolve_workspace_path(const ToolContext& context,
   if (workspace.empty()) {
     workspace = std::filesystem::current_path();
   }
-  std::error_code code;
-  workspace = std::filesystem::absolute(workspace, code);
+  workspace = platform::canonicalize_for_security(workspace);
 
   std::filesystem::path candidate = platform::path_from_utf8(path_text);
   if (candidate.is_relative()) {
     candidate = workspace / candidate;
   }
-  candidate = std::filesystem::absolute(candidate, code).lexically_normal();
+  candidate = platform::canonicalize_for_security(candidate);
 
   // The private secrets folder is always denied. Checked before the regular
   // permission tree and before approve_outside_path so nothing can grant it.

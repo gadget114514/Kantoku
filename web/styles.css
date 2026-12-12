@@ -1723,9 +1723,24 @@ pre.json {
 
 .composer-harness {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   align-items: center;
   min-height: 22px;
+}
+
+.composer-provider-select,
+.composer-model-select,
+.composer-model-input {
+  height: 24px;
+  padding: 2px 8px;
+  font-size: 11px;
+  max-width: 220px;
+}
+
+.composer-model-input {
+  min-width: 120px;
+  max-width: 190px;
 }
 
 .harness-pill {
@@ -3247,11 +3262,21 @@ button.solid.danger:hover:not(:disabled) {
 }
 
 .modal-card.settings-modal {
-  min-height: 480px;
+  min-width: min(560px, 92vw);
+  max-width: 96vw;
+  min-height: 560px;
+  height: min(760px, 88vh);
+  max-height: 94vh;
+  resize: both;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
 }
 
 .modal-card.settings-modal .modal-body {
+  flex: 1 1 auto;
   min-height: 340px;
+  overflow-y: auto;
 }
 
 .catalog-toolbar {
@@ -3474,6 +3499,12 @@ button.solid.danger:hover:not(:disabled) {
 .catalog-model-select {
   min-width: 160px;
   max-width: 320px;
+}
+
+.catalog-model-input {
+  min-width: 160px;
+  max-width: 260px;
+  flex: 1 1 180px;
 }
 
 .catalog-provider-actions {

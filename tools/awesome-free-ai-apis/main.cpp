@@ -109,13 +109,41 @@ int command_fetch(const std::vector<std::string>& args) {
                 3);
   }
 
-  const awesome_free_ai_apis::ConvertResult converted =
+  awesome_free_ai_apis::ConvertResult converted =
       awesome_free_ai_apis::convert_document(document);
   if (!converted.ok()) {
     nlohmann::json summary = {{"command", "fetch"}, {"ok", false}};
     summary["errors"] = converted.errors;
     print_summary(summary);
     return 2;
+  }
+
+  // Best-effort: fetch sibling data/models.json so catalog providers ship with
+  // their model lists before an API key is configured.
+  {
+    std::string models_url;
+    const std::string suffix = "/providers.json";
+    if (url.size() > suffix.size() &&
+        url.compare(url.size() - suffix.size(), suffix.size(), suffix) == 0) {
+      models_url = url.substr(0, url.size() - suffix.size()) + "/models.json";
+    }
+    if (!models_url.empty()) {
+      kantoku::platform::HttpRequest models_req;
+      models_req.method = "GET";
+      models_req.url = models_url;
+      models_req.timeout_ms = 60000;
+      models_req.headers.emplace_back("Accept", "application/json");
+      const kantoku::platform::HttpResponse models_res = http->send(models_req);
+      if (models_res.ok()) {
+        try {
+          const nlohmann::json models_doc = nlohmann::json::parse(
+              kantoku::exec::strip_utf8_bom(models_res.body));
+          awesome_free_ai_apis::merge_models(&converted.document, models_doc);
+        } catch (const std::exception&) {
+          // Ignore malformed models.json; providers.json still succeeds.
+        }
+      }
+    }
   }
 
   std::string error;

@@ -307,4 +307,65 @@ ConvertResult convert_document(const nlohmann::json& source) {
   return result;
 }
 
+void merge_models(nlohmann::json* catalog_document,
+                  const nlohmann::json& models_source) {
+  if (catalog_document == nullptr || !catalog_document->is_object() ||
+      !catalog_document->contains("providers") ||
+      !catalog_document->at("providers").is_array()) {
+    return;
+  }
+  const nlohmann::json* models_array = nullptr;
+  if (models_source.is_array()) {
+    models_array = &models_source;
+  } else if (models_source.is_object() && models_source.contains("models") &&
+             models_source.at("models").is_array()) {
+    models_array = &models_source.at("models");
+  }
+  if (models_array == nullptr) {
+    return;
+  }
+
+  auto& providers = (*catalog_document)["providers"];
+  for (const auto& item : *models_array) {
+    if (!item.is_object()) {
+      continue;
+    }
+    const std::string provider_id = read_string(item, "provider");
+    const std::string model_id = read_string(item, "id");
+    const std::string type = read_string(item, "type");
+    if (provider_id.empty() || model_id.empty()) {
+      continue;
+    }
+    if (!type.empty() && type != "chat") {
+      continue;
+    }
+    for (auto& provider : providers) {
+      if (!provider.is_object() || read_string(provider, "id") != provider_id) {
+        continue;
+      }
+      if (!provider.contains("models") || !provider.at("models").is_array()) {
+        provider["models"] = nlohmann::json::array();
+      }
+      auto& list = provider["models"];
+      const bool duplicate = std::any_of(
+          list.begin(), list.end(), [&](const nlohmann::json& existing) {
+            return existing.is_object() &&
+                   read_string(existing, "id") == model_id;
+          });
+      if (duplicate) {
+        break;
+      }
+      nlohmann::json entry = {{"id", model_id}};
+      if (item.contains("context") && item.at("context").is_number()) {
+        entry["ctx"] = item.at("context");
+      }
+      if (item.contains("vision") && item.at("vision").is_boolean()) {
+        entry["vision"] = item.at("vision");
+      }
+      list.push_back(std::move(entry));
+      break;
+    }
+  }
+}
+
 }  // namespace awesome_free_ai_apis

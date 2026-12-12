@@ -13,6 +13,7 @@
 
 #include "core/exec/process.h"
 #include "core/exec/text.h"
+#include "core/llm/model_catalog.h"
 #include "core/llm/provider.h"
 #include "core/secrets/key_store.h"
 #include "platform/platform.h"
@@ -1504,6 +1505,121 @@ nlohmann::json CatalogRpcService::open_key_page(
           {"providerId", provider_id},
           {"url", key_url},
           {"error", opened ? std::string() : short_error(error)}};
+}
+
+nlohmann::json CatalogRpcService::open_url(const nlohmann::json& params) {
+  std::string url = param_string(params, "url");
+  if (url.empty()) {
+    url = "https://github.com/RitOnchain/awesome-free-ai-apis";
+  }
+  if (!is_https_url(url)) {
+    return {{"ok", false},
+            {"url", url},
+            {"error", "URL must use https"}};
+  }
+
+  std::string error;
+  bool opened = false;
+  if (options_.open_url) {
+    opened = options_.open_url(url, &error);
+  } else {
+    opened = platform::open_in_default_app(platform::path_from_utf8(url),
+                                           &error);
+  }
+  return {{"ok", opened},
+          {"url", url},
+          {"error", opened ? std::string() : short_error(error)}};
+}
+
+nlohmann::json CatalogRpcService::models(const nlohmann::json& params) {
+  const std::string provider_id = param_string(params, "providerId");
+  if (provider_id.empty()) {
+    return {{"ok", false}, {"error", "catalog.models needs providerId"}};
+  }
+  std::string store_error;
+  if (!ensure_store(&store_error)) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"models", nlohmann::json::array()},
+            {"error", store_error}};
+  }
+
+  catalog::CatalogProvider provider;
+  {
+    std::lock_guard<std::mutex> guard(store_mutex_);
+    const catalog::CatalogProvider* found =
+        store_ ? store_->find(provider_id) : nullptr;
+    if (found == nullptr) {
+      return {{"ok", false},
+              {"providerId", provider_id},
+              {"models", nlohmann::json::array()},
+              {"error", "unknown provider: " + provider_id}};
+    }
+    provider = *found;
+  }
+
+  const std::string kind = provider_kind(provider);
+  const std::string base_url = provider_endpoint(provider);
+  if (base_url.empty()) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"models", nlohmann::json::array()},
+            {"error", "provider has no endpoint"}};
+  }
+
+  const auto stored = key_read(provider_id);
+  std::string key = stored.has_value() ? *stored : std::string();
+  if (key.empty() && !provider.auth.env.empty()) {
+    const auto env = platform::get_env(provider.auth.env);
+    if (env.has_value()) {
+      key = *env;
+    }
+  }
+  if (key.empty() && !provider.auth.anonymous) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"models", nlohmann::json::array()},
+            {"error", "no API key: save one or set " +
+                          (provider.auth.env.empty() ? "the provider's env var"
+                                                    : provider.auth.env)}};
+  }
+
+  platform::IHttpClient* http = http_client();
+  if (http == nullptr) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"models", nlohmann::json::array()},
+            {"error", "HTTP client is not available"}};
+  }
+
+  platform::HttpRequest request;
+  request.method = "GET";
+  request.url = join_url(base_url, "models");
+  request.headers = request_headers(kind, key);
+  request.timeout_ms = kProbeTimeoutMs;
+  const platform::HttpResponse response = http->send(request);
+  if (!response.error.empty()) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"models", nlohmann::json::array()},
+            {"error", short_error(response.error)}};
+  }
+  if (response.status_code < 200 || response.status_code >= 300) {
+    return {{"ok", false},
+            {"providerId", provider_id},
+            {"status", response.status_code},
+            {"models", nlohmann::json::array()},
+            {"error", "HTTP " + std::to_string(response.status_code)}};
+  }
+
+  nlohmann::json parsed = nlohmann::json::parse(response.body, nullptr, false);
+  std::vector<std::string> ids = kind == "anthropic"
+                                     ? llm::parse_anthropic_models(parsed)
+                                     : llm::parse_openai_models(parsed);
+  return {{"ok", true},
+          {"providerId", provider_id},
+          {"models", std::move(ids)},
+          {"error", std::string()}};
 }
 
 nlohmann::json CatalogRpcService::set_key(const nlohmann::json& params) {

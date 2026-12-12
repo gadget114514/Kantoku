@@ -52,6 +52,7 @@ export class ChatView {
     onEscalateAnswer = null,
     onApprovalDecide = null,
     harnessLabel = null,
+    providerLabel = null,
   } = {}) {
     this.timeline = timeline;
     this.onBranch = onBranch;
@@ -61,6 +62,7 @@ export class ChatView {
     this.onEscalateAnswer = onEscalateAnswer;
     this.onApprovalDecide = onApprovalDecide;
     this.harnessLabel = harnessLabel;
+    this.providerLabel = providerLabel;
     this.sessionId = "";
     this.header = null;
     this.stream = null;
@@ -355,12 +357,18 @@ export class ChatView {
       class: `message role-${model.role}`,
       dataset: { entryId: model.id || "" },
     });
+    const rawModel = String(model.model || "");
+    const provider =
+      rawModel && !rawModel.includes("/") && this.providerLabel
+        ? String(this.providerLabel() || "")
+        : "";
+    const modelChip = rawModel ? (provider ? `${provider}/${rawModel}` : rawModel) : "";
     article.append(
       h(
         "header",
         { class: "message-head" },
         h("span", { class: "role", text: model.roleLabel }),
-        model.model ? h("span", { class: "chip", text: model.model }) : null,
+        modelChip ? h("span", { class: "chip", text: modelChip }) : null,
         model.ts ? h("time", { class: "time", text: formatClock(model.ts) }) : null,
         model.usage
           ? h("span", { class: "chip", title: "Token usage", text: usageSummary(model.usage) })

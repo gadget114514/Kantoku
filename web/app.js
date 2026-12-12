@@ -374,6 +374,42 @@ function recordInputHistory(text) {
   saveInputHistory(current);
 }
 
+const LIVE_MODELS_STORAGE_KEY = "kantoku.liveModels.v1";
+
+function loadLiveModelsCache() {
+  if (state.liveModelsByProvider) return state.liveModelsByProvider;
+  try {
+    const raw = JSON.parse(localStorage.getItem(LIVE_MODELS_STORAGE_KEY) || "null");
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      state.liveModelsByProvider = raw;
+      return state.liveModelsByProvider;
+    }
+  } catch {
+    // Ignore corrupt storage.
+  }
+  state.liveModelsByProvider = {};
+  return state.liveModelsByProvider;
+}
+
+function getLiveModelsForProvider(providerId) {
+  if (!providerId) return [];
+  const cache = loadLiveModelsCache();
+  const list = cache[providerId];
+  return Array.isArray(list) ? list : [];
+}
+
+function saveLiveModelsCache(providerId, models) {
+  if (!providerId || !Array.isArray(models)) return;
+  const clean = [...new Set(models.map((m) => String(m || "").trim()).filter(Boolean))];
+  const cache = loadLiveModelsCache();
+  cache[providerId] = clean;
+  try {
+    localStorage.setItem(LIVE_MODELS_STORAGE_KEY, JSON.stringify(cache));
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
 const persistGuiStateToDisk = debounce(() => {
   if (!rpc.available) return;
   attempt("gui.state.save", {
@@ -1206,6 +1242,89 @@ function renderHeader() {
           ? "Native bridge error"
           : "Connecting…";
   renderHarnessPill();
+  renderSessionProviderModelControls();
+}
+
+const CUSTOM_MODEL_VALUE = "__custom_model__";
+
+function renderSessionProviderModelControls() {
+  const providerSelect = $("session-provider-select");
+  const modelSelect = $("session-model-select");
+  const modelInput = $("session-model-input");
+  if (!providerSelect || !modelSelect || !modelInput) return;
+
+  const sid = state.activeSessionId;
+  const pref = currentSessionPref() || {};
+  const entries = visibleProviderEntries(state.providerEntries || []);
+  const selectedProvider = pref.provider || "";
+  const selectedModel = pref.model || "";
+
+  providerSelect.replaceChildren();
+  const defaultProviderText = state.providerConfig?.providerKind
+    ? `${t("provider.default", "Default")} (${state.providerConfig.providerKind})`
+    : t("provider.default", "Default");
+  providerSelect.append(h("option", { value: "", text: defaultProviderText }));
+
+  const groups = [
+    { key: "builtin", items: entries.filter((e) => e.group === "builtin") },
+    { key: "catalog", items: entries.filter((e) => e.group !== "builtin") },
+  ];
+  for (const group of groups) {
+    if (group.items.length === 0) continue;
+    const optgroup = h("optgroup", { label: providerGroupLabel(group.key) });
+    for (const entry of group.items) {
+      const opt = h("option", {
+        value: entry.id,
+        text: providerEntryLabel(entry, { withReason: true }),
+      });
+      if (!entry.usable && entry.id !== selectedProvider) {
+        opt.disabled = true;
+      }
+      optgroup.append(opt);
+    }
+    providerSelect.append(optgroup);
+  }
+  if (
+    selectedProvider &&
+    !entries.some((e) => String(e.id) === String(selectedProvider))
+  ) {
+    providerSelect.append(
+      h("option", { value: selectedProvider, text: selectedProvider }),
+    );
+  }
+  providerSelect.value = selectedProvider;
+
+  const activeEntry = selectedProvider
+    ? providerEntryById(selectedProvider)
+    : null;
+  const staticModels = activeEntry ? providerModelIds(activeEntry) : [];
+  const liveModels = getLiveModelsForProvider(selectedProvider);
+  const models = [...new Set([...staticModels, ...liveModels])];
+  modelSelect.replaceChildren();
+  const defaultModelText = state.providerConfig?.model
+    ? `${t("model.default", "Default")} (${state.providerConfig.model})`
+    : t("model.default", "Default");
+  modelSelect.append(h("option", { value: "", text: defaultModelText }));
+  for (const modelId of models) {
+    modelSelect.append(h("option", { value: modelId, text: modelId }));
+  }
+  if (selectedModel && !models.includes(selectedModel)) {
+    modelSelect.append(h("option", { value: selectedModel, text: selectedModel }));
+  }
+  modelSelect.append(
+    h("option", { value: CUSTOM_MODEL_VALUE, text: t("model.custom", "Custom model ID…") }),
+  );
+  modelSelect.value = state.customModelEditing ? CUSTOM_MODEL_VALUE : selectedModel;
+  modelSelect.disabled = !sid;
+
+  if (document.activeElement !== modelInput) {
+    modelInput.value = selectedModel;
+  }
+  // The free-text model field stays hidden until "Custom model ID…" is picked.
+  modelInput.hidden = !(sid && state.customModelEditing);
+  modelInput.placeholder = t("composer.modelInput.placeholder", "Model");
+  providerSelect.disabled = !sid;
+  modelInput.disabled = !sid;
 }
 
 function renderHarnessPill() {
@@ -1251,6 +1370,7 @@ async function refreshActiveHarness(sessionId = state.activeSessionId) {
     state.activeHarness = null;
   }
   renderHarnessPill();
+  renderSessionProviderModelControls();
 }
 
 async function setHarness(harnessId, { reason = "user" } = {}) {
@@ -1960,20 +2080,72 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
   const modelControl = modal.controls?.get("model");
   if (!providerControl) return;
 
+  const modelField = modelControl?.input?.closest(".field");
+  const modelSelect = modelField
+    ? h("select", { class: "select", "aria-label": "Select model" })
+    : null;
+  if (modelField && modelSelect) {
+    modelField.insertBefore(modelSelect, modelControl.input);
+    modelSelect.addEventListener("change", () => {
+      if (modelSelect.value) {
+        modelControl.input.value = modelSelect.value;
+      }
+    });
+    modelControl.input.addEventListener("input", () => {
+      const val = modelControl.input.value;
+      if ([...modelSelect.options].some((opt) => opt.value === val)) {
+        modelSelect.value = val;
+      }
+    });
+  }
+
   const syncModelSuggestions = () => {
-    const entry = entries.find(
-      (item) => String(item.id) === String(providerControl.input.value),
-    );
-    const ids = entry ? providerModelIds(entry) : [];
+    const providerId = String(providerControl.input.value || "");
+    const entry = entries.find((item) => String(item.id) === providerId);
+    const staticIds = entry ? providerModelIds(entry) : [];
+    const cachedIds = providerId ? getLiveModelsForProvider(providerId) : [];
+    const ids = [...new Set([...staticIds, ...cachedIds])];
     const datalist = modelControl?.input?.list || null;
     if (datalist) {
       datalist.replaceChildren(...ids.map((id) => h("option", { value: id })));
     }
+    if (modelSelect) {
+      modelSelect.replaceChildren(
+        ...(ids.length > 0
+          ? ids.map((id) => h("option", { value: id, text: id }))
+          : [h("option", { value: "", text: t("settings.catalog.noModels", "no models") })]),
+      );
+      modelSelect.disabled = ids.length === 0;
+    }
     if (modelControl) {
-      if (ids.length > 0 && !ids.includes(modelControl.input.value)) {
-        modelControl.input.value = ids[0];
+      if (ids.length > 0) {
+        if (!ids.includes(modelControl.input.value)) {
+          modelControl.input.value = entry?.defaultModel || ids[0];
+        }
+        if (modelSelect) {
+          modelSelect.value = modelControl.input.value;
+        }
+      } else {
+        modelControl.input.value = entry?.defaultModel || "";
       }
-      modelControl.input.placeholder = ids[0] || "subq-savant-1.4-free";
+      modelControl.input.placeholder = ids[0] || t("settings.catalog.modelPlaceholder", "Model ID (optional)");
+    }
+    if (entry && entry.group !== "builtin" && entry.usable && ids.length === 0) {
+      attempt("catalog.models", { providerId: entry.id }).then((res) => {
+        if (
+          String(providerControl.input.value || "") !== providerId ||
+          !res.ok ||
+          !res.value?.ok ||
+          !Array.isArray(res.value.models) ||
+          res.value.models.length === 0
+        ) {
+          return;
+        }
+        entry.models = [...res.value.models];
+        saveLiveModelsCache(entry.id, res.value.models);
+        renderSessionProviderModelControls();
+        syncModelSuggestions();
+      });
     }
   };
 
@@ -2080,6 +2252,7 @@ async function loadProviderConfig() {
     state.providerConfig = res.value;
     renderHeader();
   }
+  loadProviderEntries();
 }
 
 // Merged provider entries (built-in + imported catalog) for the New Session
@@ -2091,6 +2264,7 @@ async function loadProviderEntries() {
   } catch {
     state.providerEntries = [];
   }
+  renderSessionProviderModelControls();
   return state.providerEntries;
 }
 
@@ -2575,6 +2749,15 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       ),
     };
   };
+  const chkAutoTitle = mkCheck(
+    t("settings.autoTitle", "Auto-name untitled sessions with the LLM"),
+    current.autoTitle === true,
+    t(
+      "settings.autoTitle.hint",
+      "When a session has no title, the first message is sent to the LLM to generate one (one extra short request).",
+    ),
+  );
+  providerPanel.append(chkAutoTitle.node);
   const chkFolders = mkCheck("Session folders ([Session folders])", autoCfg.includeWorkspaceFolders);
   const chkMode = mkCheck("Session harness & Design writable folder ([Session harness])", autoCfg.includeMode);
   const chkAttach = mkCheck("Attached file paths ([Attached files])", autoCfg.includeAttachments);
@@ -2740,9 +2923,14 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
   const filterHasKey = providerFilterBox(t("settings.catalog.filter.hasKey", "Has key"), "hasKey");
   const filterTools = providerFilterBox(t("settings.catalog.filter.tools", "Tools supported"), "tools");
   const filterFree = providerFilterBox(t("settings.catalog.filter.free", "Fully free"), "freeOnly");
+  const filterNoCardPhone = providerFilterBox(
+    t("settings.catalog.filter.noCardPhone", "No card / phone"),
+    "noCardPhone",
+  );
   const providerList = h("div", { class: "catalog-provider-list" });
   const providerStatus = h("div", { class: "field-hint", text: "" });
   let catalogProviders = [];
+  const liveCatalogModels = new Map();
   providerSearch.addEventListener("input", () => renderProviders());
 
   const currentProviderFilter = () => ({
@@ -2752,6 +2940,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     hasKey: filterHasKey.input.checked,
     tools: filterTools.input.checked,
     freeOnly: filterFree.input.checked,
+    noCardPhone: filterNoCardPhone.input.checked,
   });
 
   const providerActionButton = (label, onClick, primary = false) =>
@@ -2907,21 +3096,89 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
   };
 
   const providerRow = (provider) => {
-    const models = Array.isArray(provider.models) ? provider.models : [];
+    const cachedModels = getLiveModelsForProvider(provider.id).map((id) => ({ id }));
+    const models =
+      Array.isArray(provider.models) && provider.models.length > 0
+        ? provider.models
+        : liveCatalogModels.get(provider.id) || cachedModels;
     const modelSelect = h(
       "select",
       { class: "select catalog-model-select" },
-      models.length === 0
-        ? [h("option", { value: "", text: t("settings.catalog.noModels", "no models") })]
-        : models.map((model) =>
-            h("option", {
-              value: model.id,
-              text: `${model.id}${model.context ? ` (${model.context})` : ""}`,
-            }),
-          ),
     );
-    modelSelect.disabled = models.length === 0;
-    const selectedModel = () => modelSelect.value || "";
+    const modelInput = h("input", {
+      type: "text",
+      class: "text-input catalog-model-input",
+      placeholder: t("settings.catalog.modelPlaceholder", "Model ID (optional)"),
+      value: models.length > 0 ? models[0].id || "" : "",
+      autocomplete: "off",
+    });
+    const populateRowModels = (list) => {
+      modelSelect.replaceChildren();
+      if (!Array.isArray(list) || list.length === 0) {
+        modelSelect.append(
+          h("option", { value: "", text: t("settings.catalog.noModels", "no models") }),
+        );
+        modelSelect.disabled = true;
+        return;
+      }
+      for (const model of list) {
+        const id = typeof model === "string" ? model : model.id;
+        const ctx = typeof model === "object" && model.context ? ` (${model.context})` : "";
+        modelSelect.append(h("option", { value: id, text: `${id}${ctx}` }));
+      }
+      modelSelect.disabled = false;
+      if (modelInput.value && list.some((m) => (typeof m === "string" ? m : m.id) === modelInput.value)) {
+        modelSelect.value = modelInput.value;
+      } else if (!modelInput.value) {
+        const firstId = typeof list[0] === "string" ? list[0] : list[0].id;
+        modelSelect.value = firstId || "";
+        modelInput.value = firstId || "";
+      }
+    };
+    populateRowModels(models);
+    modelSelect.addEventListener("change", () => {
+      modelInput.value = modelSelect.value || "";
+    });
+    const selectedModel = () =>
+      modelInput.value.trim() || (!modelSelect.disabled ? modelSelect.value : "") || "";
+
+    const fetchRowModels = async ({ silent = false } = {}) => {
+      try {
+        const res = await call("catalog.models", { providerId: provider.id });
+        if (!res?.ok) {
+          if (!silent) {
+            showToast(res?.error || "Failed to fetch models", { kind: "error" });
+          }
+          return [];
+        }
+        const fetched = Array.isArray(res.models) ? res.models : [];
+        if (fetched.length > 0) {
+          provider.models = fetched.map((id) => ({ id }));
+          liveCatalogModels.set(provider.id, provider.models);
+          saveLiveModelsCache(provider.id, fetched);
+          populateRowModels(provider.models);
+          await loadProviderEntries();
+          const entry = providerEntryById(provider.id);
+          if (entry) {
+            entry.models = [...fetched];
+          }
+          renderSessionProviderModelControls();
+        }
+        if (!silent) {
+          showToast(
+            fetched.length > 0
+              ? `${provider.name || provider.id}: ${fetched.length} models`
+              : `${provider.name || provider.id}: 0 models`,
+          );
+        }
+        return fetched;
+      } catch (error) {
+        if (!silent) {
+          showToast(describeError(error), { kind: "error" });
+        }
+        return [];
+      }
+    };
     const probeBox = h("div", { class: "catalog-probe" });
     provider._probeBox = probeBox;
     const lastProbe = probeResults.get(provider.id);
@@ -2972,6 +3229,51 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     const actions = h("span", { class: "catalog-provider-actions" });
     const status = providerKeyStatus(provider);
 
+    const getKeyBtn = providerActionButton(
+      t("settings.catalog.getKey", "Get key"),
+      async () => {
+        try {
+          const response = await call("catalog.open_key_page", { providerId: provider.id });
+          if (!response?.ok) {
+            showToast(response?.error || "No key page for this provider", { kind: "error" });
+            return;
+          }
+          keyArea.hidden = false;
+          keyInput.focus();
+        } catch (error) {
+          showToast(describeError(error), { kind: "error" });
+        }
+      },
+    );
+
+    keyArea.append(
+      keyInput,
+      providerActionButton(t("settings.catalog.saveKey", "Save key"), async () => {
+        const key = keyInput.value;
+        if (!key) {
+          showToast(t("settings.catalog.key.required", "Enter a key first"), { kind: "error" });
+          return;
+        }
+        try {
+          const response = await call("catalog.set_key", { providerId: provider.id, key });
+          keyInput.value = "";
+          if (!response?.ok) {
+            showToast(response?.error || "Failed to save the key", { kind: "error" });
+            return;
+          }
+          showToast(t("settings.catalog.key.savedToast", "Key saved."));
+          const fetched = await fetchRowModels({ silent: true });
+          await refreshProviders();
+          const probeModel = selectedModel() || (fetched[0] || "");
+          if (probeModel) {
+            await probeProvider(provider, probeModel);
+          }
+        } catch (error) {
+          showToast(describeError(error), { kind: "error" });
+        }
+      }),
+    );
+
     if (status === "not-needed") {
       actions.append(
         providerActionButton(
@@ -2979,46 +3281,10 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
           () => probeThenUse(provider, selectedModel()),
           true,
         ),
+        getKeyBtn,
       );
     } else if (status === "missing") {
-      actions.append(
-        providerActionButton(t("settings.catalog.getKey", "Get key"), async () => {
-          try {
-            const response = await call("catalog.open_key_page", { providerId: provider.id });
-            if (!response?.ok) {
-              showToast(response?.error || "No key page for this provider", { kind: "error" });
-              return;
-            }
-            keyArea.hidden = false;
-            keyInput.focus();
-          } catch (error) {
-            showToast(describeError(error), { kind: "error" });
-          }
-        }),
-      );
-      keyArea.append(
-        keyInput,
-        providerActionButton(t("settings.catalog.saveKey", "Save key"), async () => {
-          const key = keyInput.value;
-          if (!key) {
-            showToast(t("settings.catalog.key.required", "Enter a key first"), { kind: "error" });
-            return;
-          }
-          try {
-            const response = await call("catalog.set_key", { providerId: provider.id, key });
-            keyInput.value = "";
-            if (!response?.ok) {
-              showToast(response?.error || "Failed to save the key", { kind: "error" });
-              return;
-            }
-            showToast(t("settings.catalog.key.savedToast", "Key saved."));
-            await refreshProviders();
-            await probeProvider(provider, selectedModel());
-          } catch (error) {
-            showToast(describeError(error), { kind: "error" });
-          }
-        }),
-      );
+      actions.append(getKeyBtn);
     } else {
       actions.append(
         providerActionButton(
@@ -3029,6 +3295,11 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
         providerActionButton(t("settings.catalog.test", "Test"), () =>
           probeProvider(provider, selectedModel()),
         ),
+        providerActionButton(
+          t("settings.catalog.fetchModels", "Models"),
+          () => fetchRowModels(),
+        ),
+        getKeyBtn,
       );
       if (provider.hasKey) {
         actions.append(
@@ -3054,6 +3325,24 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
         h("span", { class: "badge muted", text: providerEndpointType(provider) }),
         freeBadge(provider.free),
         keyStatusBadge(provider),
+        provider.auth?.card
+          ? h("span", {
+              class: "badge catalog-cap failed",
+              text: t("settings.catalog.auth.card", "Card required"),
+            })
+          : null,
+        provider.auth?.phone
+          ? h("span", {
+              class: "badge catalog-cap failed",
+              text: t("settings.catalog.auth.phone", "Phone required"),
+            })
+          : null,
+        !provider.auth?.keyUrl && !provider.auth?.anonymous
+          ? h("span", {
+              class: "badge muted",
+              text: t("settings.catalog.auth.noKeyPage", "No key URL"),
+            })
+          : null,
         capabilityBadges(provider).map((badge) =>
           h("span", {
             class: `badge catalog-cap ${badge.ok ? "ok" : "failed"}`,
@@ -3078,12 +3367,18 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
         provider.source
           ? h("span", { class: "badge muted", text: provider.source })
           : null,
+        provider.auth?.signup
+          ? h("span", {
+              class: "field-hint",
+              text: `${t("settings.catalog.auth.signup", "Signup")}: ${provider.auth.signup}`,
+            })
+          : null,
         // Catalog descriptions are untrusted: `text` assigns textContent.
         provider.notes
           ? h("span", { class: "field-hint catalog-provider-notes", text: provider.notes })
           : null,
       ),
-      h("div", { class: "catalog-provider-controls" }, modelSelect, actions),
+      h("div", { class: "catalog-provider-controls" }, modelSelect, modelInput, actions),
       keyArea,
       probeBox,
     );
@@ -3091,7 +3386,11 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
 
   const renderProviders = () => {
     providerList.replaceChildren();
-    const visible = filterProviders(catalogProviders, currentProviderFilter());
+    const filter = currentProviderFilter();
+    let visible = filterProviders(catalogProviders, filter);
+    if (filter.noCardPhone) {
+      visible = visible.filter((p) => !p.auth?.card && !p.auth?.phone);
+    }
     if (visible.length === 0) {
       providerList.append(
         h("div", {
@@ -3118,6 +3417,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
         "catalog providers",
       )}`;
       renderProviders();
+      loadProviderEntries();
     } catch (error) {
       providerStatus.textContent = describeError(error);
     }
@@ -3132,6 +3432,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     filterHasKey.node,
     filterTools.node,
     filterFree.node,
+    filterNoCardPhone.node,
   );
 
   // Sequential capability test over every usable provider, with progress and
@@ -3413,6 +3714,24 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
         }
       },
     ),
+    catalogButton(
+      t("settings.catalog.openCatalogUrl", "Open Free Providers Catalog"),
+      async () => {
+        try {
+          const response = await call("catalog.open_url", {
+            url: "https://github.com/RitOnchain/awesome-free-ai-apis",
+          });
+          showToast(
+            response?.ok
+              ? `${t("settings.catalog.opened", "Opened")}: ${response.url}`
+              : response?.error || "Failed to open catalog URL",
+            { kind: response?.ok ? "info" : "error" },
+          );
+        } catch (error) {
+          showToast(describeError(error), { kind: "error" });
+        }
+      },
+    ),
     catalogButton(t("settings.catalog.reload", "Reload"), async () => {
       try {
         const response = await call("catalog.reload");
@@ -3474,7 +3793,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     subtitle: current.apiKeyResolved
       ? "API key is currently resolved."
       : "API key is not resolved yet — set a reference or paste a key.",
-    width: "min(740px, 92vw)",
+    width: "min(980px, 94vw)",
     className: "settings-modal",
     body,
     onClose: () => unsubscribeCatalogProgress(),
@@ -3506,6 +3825,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
               baseUrl: baseUrlInput.value.trim(),
               model: modelInput.value.trim(),
               apiKeyInput: keyInput.value.trim(),
+              autoTitle: chkAutoTitle.input.checked,
             });
             state.providerConfig = saved;
             if (state.workspace) {
@@ -4296,9 +4616,20 @@ async function runSlashCommand(rawText) {
   if (cmd === "/models") {
     const provider = sessionProviderLabel();
     await loadProviderEntries();
+    const forceRefresh = arg.trim().toLowerCase() === "refresh";
     const entry = providerEntryById(provider);
     if (entry) {
-      const models = providerModelIds(entry);
+      const cached = getLiveModelsForProvider(provider);
+      let models = [...new Set([...providerModelIds(entry), ...cached])];
+      if (entry.group !== "builtin" && (forceRefresh || models.length === 0)) {
+        const live = await attempt("catalog.models", { providerId: provider });
+        if (live.ok && live.value?.ok && Array.isArray(live.value.models) && live.value.models.length > 0) {
+          models = live.value.models;
+          entry.models = [...models];
+          saveLiveModelsCache(provider, models);
+          renderSessionProviderModelControls();
+        }
+      }
       const currentModel = sessionModelLabel();
       const text =
         models.length === 0
@@ -4307,12 +4638,25 @@ async function runSlashCommand(rawText) {
       chat.appendNoticeEvent({ name: `models (${entry.label || provider})`, text });
       return true;
     }
+    if (!forceRefresh) {
+      const cached = getLiveModelsForProvider(provider);
+      if (cached.length > 0) {
+        const currentModel = sessionModelLabel();
+        const text = `Current: ${currentModel}\n\n${cached.map((m) => `- ${m}`).join("\n")}`;
+        chat.appendNoticeEvent({ name: `models (${provider})`, text });
+        return true;
+      }
+    }
     const res = await attempt("gui.models.list", { provider });
     if (!res.ok) {
       showToast(describeError(res.error), { kind: "error" });
       return true;
     }
     const models = res.value?.models || [];
+    if (models.length > 0 && provider) {
+      saveLiveModelsCache(provider, models);
+      renderSessionProviderModelControls();
+    }
     const currentModel = sessionModelLabel();
     if (!res.value?.ok && models.length === 0) {
       chat.appendNoticeEvent({
@@ -4899,6 +5243,7 @@ const chat = new ChatView({
     await refreshEscalationsNow();
   },
   harnessLabel: (id) => harnessDisplayLabel(id),
+  providerLabel: () => sessionProviderLabel(),
 });
 
 const sessionsView = new SessionsView({
@@ -5295,6 +5640,113 @@ async function boot() {
   $("permissions-button")?.addEventListener("click", () => openPermissionsDialog());
   $("attach-button")?.addEventListener("click", () => pickAttachments());
   $("harness-pill")?.addEventListener("click", () => openHarnessMenu());
+  $("session-provider-select")?.addEventListener("change", (event) => {
+    const sid = state.activeSessionId;
+    if (!sid) return;
+    const nextProvider = event.target.value || "";
+    const entry = nextProvider ? providerEntryById(nextProvider) : null;
+    const staticModels = entry ? providerModelIds(entry) : [];
+    const cachedModels = nextProvider ? getLiveModelsForProvider(nextProvider) : [];
+    const models = [...new Set([...staticModels, ...cachedModels])];
+    const nextModel = entry?.defaultModel || models[0] || "";
+    const pref = currentSessionPref() || {};
+    saveSessionPref(sid, {
+      ...pref,
+      provider: nextProvider,
+      model: nextModel,
+      apiKeySpec: entry ? undefined : pref.apiKeySpec,
+    });
+    renderHeader();
+    const targetLabel = `${
+      nextProvider || state.providerConfig?.providerKind || "default"
+    }${nextModel ? ` / ${nextModel}` : ""}`;
+    const hasMessages =
+      Array.isArray(state.activeSession?.entries) &&
+      state.activeSession.entries.some((e) => e.type === "message");
+    const now = Date.now();
+    const lastWarnAt = Number(window.localStorage.getItem("kantoku.switchWarnAt.v1") || 0);
+    const shouldWarn = hasMessages && (!lastWarnAt || now - lastWarnAt > 30 * 60 * 1000);
+    if (shouldWarn) {
+      try {
+        window.localStorage.setItem("kantoku.switchWarnAt.v1", String(now));
+      } catch {
+        // Ignore storage failures.
+      }
+      const warnText = t(
+        "composer.provider.switchWarning",
+        "Session history is preserved (not discarded) and will be sent to the new provider from the next turn. Prompt cache resets, and context limits or tool/thinking compatibility may differ.",
+      );
+      chat.appendNoticeEvent({
+        name: `${t("composer.provider.switched", "Provider")}: ${targetLabel}`,
+        text: warnText,
+      });
+      showToast(`${targetLabel}: ${warnText}`, { kind: "info" });
+    } else {
+      showToast(`${t("composer.provider.switched", "Provider")}: ${targetLabel}`);
+    }
+    if (entry && entry.group !== "builtin" && models.length === 0) {
+      attempt("catalog.models", { providerId: nextProvider }).then((res) => {
+        if (res.ok && res.value?.ok && Array.isArray(res.value.models) && res.value.models.length > 0) {
+          entry.models = [...res.value.models];
+          saveLiveModelsCache(nextProvider, res.value.models);
+          const curPref = currentSessionPref() || {};
+          if (curPref.provider === nextProvider && !curPref.model) {
+            saveSessionPref(sid, { ...curPref, model: entry.models[0] });
+          }
+          renderHeader();
+        }
+      });
+    }
+  });
+  $("session-model-select")?.addEventListener("change", (event) => {
+    const sid = state.activeSessionId;
+    if (!sid) return;
+    const input = $("session-model-input");
+    if (event.target.value === CUSTOM_MODEL_VALUE) {
+      state.customModelEditing = true;
+      renderHeader();
+      if (input) {
+        input.hidden = false;
+        input.focus();
+        input.select();
+      }
+      return;
+    }
+    state.customModelEditing = false;
+    const nextModel = event.target.value || "";
+    const pref = currentSessionPref() || {};
+    saveSessionPref(sid, { ...pref, model: nextModel });
+    if (input) input.value = nextModel;
+    renderHeader();
+  });
+  const commitCustomModel = (input) => {
+    const sid = state.activeSessionId;
+    state.customModelEditing = false;
+    if (sid) {
+      const nextModel = String(input.value || "").trim();
+      if (nextModel) {
+        const pref = currentSessionPref() || {};
+        saveSessionPref(sid, { ...pref, model: nextModel });
+      }
+    }
+    renderHeader();
+  };
+  $("session-model-input")?.addEventListener("change", (event) =>
+    commitCustomModel(event.target),
+  );
+  $("session-model-input")?.addEventListener("blur", (event) => {
+    if (state.customModelEditing) commitCustomModel(event.target);
+  });
+  $("session-model-input")?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      commitCustomModel(event.target);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      state.customModelEditing = false;
+      renderHeader();
+    }
+  });
   $("chat-meta")?.addEventListener("click", () => {
     if (state.activeSessionId) openSessionFoldersDialog();
   });

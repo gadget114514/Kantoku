@@ -912,6 +912,12 @@ void RpcDispatcher::register_methods() {
   register_method("catalog.open_key_page", [this](const auto& p) {
     return catalog_open_key_page(p);
   });
+  register_method("catalog.open_url", [this](const auto& p) {
+    return catalog_open_url(p);
+  });
+  register_method("catalog.models", [this](const auto& p) {
+    return catalog_models(p);
+  });
   register_method("catalog.set_key",
                   [this](const auto& p) { return catalog_set_key(p); });
   register_method("catalog.delete_key",
@@ -2771,6 +2777,16 @@ nlohmann::json RpcDispatcher::catalog_open_key_page(
   return catalog_->open_key_page(params);
 }
 
+nlohmann::json RpcDispatcher::catalog_open_url(
+    const nlohmann::json& params) {
+  return catalog_->open_url(params);
+}
+
+nlohmann::json RpcDispatcher::catalog_models(
+    const nlohmann::json& params) {
+  return catalog_->models(params);
+}
+
 nlohmann::json RpcDispatcher::catalog_set_key(const nlohmann::json& params) {
   return catalog_->set_key(params);
 }
@@ -2933,6 +2949,10 @@ nlohmann::json RpcDispatcher::pty_spawn(const nlohmann::json& params) {
     }
   }
   std::error_code path_error;
+  if (kantoku::platform::path_is_in_private_dir(working_directory)) {
+    fail(ErrorCode::InvalidParams,
+         "working directory is in the private secrets folder");
+  }
   if (!std::filesystem::is_directory(working_directory, path_error)) {
     fail(ErrorCode::InvalidParams,
          "working directory not found: " +

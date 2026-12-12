@@ -6,9 +6,11 @@
 build*/
 
 ws/
-.hancho
+.hancho/
 .kantoku/
 .tools/
+installer/dist/
+dist/
 
 
 # User-specific files

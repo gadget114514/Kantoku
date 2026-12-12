@@ -55,6 +55,18 @@
               "error": "$regex:https"
             }
           }
+        },
+        {
+          "request": {
+            "method": "catalog.open_url",
+            "params": { "url": "file:///C:/Windows/System32/calc.exe" }
+          },
+          "expect": {
+            "result": {
+              "ok": false,
+              "error": "$regex:https"
+            }
+          }
         }
       ]
     },

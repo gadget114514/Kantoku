@@ -5,10 +5,16 @@
 #include "platform/platform.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -228,6 +234,86 @@ void append_private_dir_deny(std::vector<Path>* dirs) {
     }
   }
   dirs->push_back(private_dir);
+}
+
+bool write_file_atomic(const Path& path, std::string_view content,
+                       std::string* error, bool restrict_permissions) {
+  static std::atomic<std::uint64_t> temp_seq{0};
+  std::error_code code;
+  if (path.has_parent_path()) {
+    std::filesystem::create_directories(path.parent_path(), code);
+  }
+  Path temp = path;
+  temp += ".tmp." + std::to_string(++temp_seq);
+  {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      if (error != nullptr) {
+        *error = "cannot write " + path_to_utf8(path);
+      }
+      return false;
+    }
+    if (!content.empty()) {
+      out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    }
+    out.flush();
+    if (!out) {
+      out.close();
+      std::filesystem::remove(temp, code);
+      if (error != nullptr) {
+        *error = "failed while writing " + path_to_utf8(path);
+      }
+      return false;
+    }
+  }
+#ifndef _WIN32
+  if (restrict_permissions) {
+    ::chmod(temp.c_str(), 0600);
+  }
+#else
+  (void)restrict_permissions;
+#endif
+#ifdef _WIN32
+  if (MoveFileExW(temp.c_str(), path.c_str(),
+                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    return true;
+  }
+  const DWORD err = GetLastError();
+  if (err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED) {
+    // Readers using std::ifstream on Windows omit FILE_SHARE_DELETE, which
+    // blocks MoveFileExW replacement; fall back to in-place write after the
+    // temp write succeeded.
+    std::ofstream fallback(path, std::ios::binary | std::ios::trunc);
+    if (fallback) {
+      if (!content.empty()) {
+        fallback.write(content.data(),
+                       static_cast<std::streamsize>(content.size()));
+      }
+      fallback.flush();
+      if (fallback) {
+        std::filesystem::remove(temp, code);
+        return true;
+      }
+    }
+  }
+  std::filesystem::remove(temp, code);
+  if (error != nullptr) {
+    *error = "failed to replace " + path_to_utf8(path) + " (error " +
+             std::to_string(err) + ")";
+  }
+  return false;
+#else
+  std::filesystem::rename(temp, path, code);
+  if (code) {
+    std::filesystem::remove(temp, code);
+    if (error != nullptr) {
+      *error = "failed to replace " + path_to_utf8(path) + ": " +
+               code.message();
+    }
+    return false;
+  }
+  return true;
+#endif
 }
 
 }  // namespace kantoku::platform

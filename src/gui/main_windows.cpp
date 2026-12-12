@@ -59,6 +59,40 @@ constexpr UINT_PTR kSmokeTimerId = 1;
 //   gui.context.prune   - append a context_edit entry (non-destructive prune)
 //   gui.session.label   - append a label entry to a session
 std::mutex g_gui_log_mutex;
+std::mutex g_gui_state_mutex;
+
+bool path_is_within_root(const std::filesystem::path& root,
+                         const std::filesystem::path& candidate) {
+  if (root.empty()) {
+    return false;
+  }
+  const std::string root_str =
+      kantoku::platform::path_to_utf8(
+          kantoku::platform::canonicalize_for_security(root));
+  const std::string cand_str =
+      kantoku::platform::path_to_utf8(
+          kantoku::platform::canonicalize_for_security(candidate));
+  if (root_str.empty()) {
+    return false;
+  }
+  auto lower = [](std::string s) {
+    for (char& c : s) {
+      if (c == '\\') c = '/';
+      else c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+  };
+  const std::string r = lower(root_str);
+  const std::string c = lower(cand_str);
+  if (c == r) {
+    return true;
+  }
+  std::string prefix = r;
+  if (prefix.back() != '/') {
+    prefix.push_back('/');
+  }
+  return c.rfind(prefix, 0) == 0;
+}
 
 void gui_log(const std::filesystem::path& data_dir, std::string_view tag,
              std::string_view text) {
@@ -206,21 +240,19 @@ std::vector<std::filesystem::path> pick_files_dialog(
   return chosen;
 }
 
-bool handle_gui_message(const std::string& message, HWND hwnd,
-                        kantoku::gui::WebViewHost& host,
-                        kantoku::rpc::RpcDispatcher& dispatcher) {
+std::optional<std::string> handle_gui_async_message(
+    const std::string& message, kantoku::rpc::RpcDispatcher& dispatcher) {
   nlohmann::json request = nlohmann::json::parse(message, nullptr, false);
   if (request.is_discarded() || !request.is_object()) {
-    return false;
+    return std::nullopt;
   }
   const std::string method = request.value("method", "");
-  if (method != "gui.workspace.open" && method != "gui.folder.pick" &&
-      method != "gui.file.pick" && method != "gui.dir.list" &&
-      method != "gui.config.get" && method != "gui.config.save" &&
-      method != "gui.state.get" && method != "gui.state.save" &&
-      method != "gui.claude_md.read" && method != "gui.models.list" &&
-      method != "gui.context.prune" && method != "gui.session.label") {
-    return false;
+  if (method != "gui.dir.list" && method != "gui.config.get" &&
+      method != "gui.config.save" && method != "gui.state.get" &&
+      method != "gui.state.save" && method != "gui.claude_md.read" &&
+      method != "gui.models.list" && method != "gui.context.prune" &&
+      method != "gui.session.label") {
+    return std::nullopt;
   }
 
   const nlohmann::json id =
@@ -229,6 +261,17 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
       request.contains("params") && request["params"].is_object()
           ? request["params"]
           : nlohmann::json::object();
+
+  auto post_json = [](const nlohmann::json& value) -> std::optional<std::string> {
+    return value.dump();
+  };
+  struct HostShim {
+    std::optional<std::string>* out = nullptr;
+    void post_message(std::string text) { *out = std::move(text); }
+  };
+  std::optional<std::string> reply;
+  HostShim host{&reply};
+  (void)post_json;
 
   if (method == "gui.context.prune" || method == "gui.session.label") {
     nlohmann::json response = {{"jsonrpc", "2.0"}, {"id", id}};
@@ -241,12 +284,12 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
         params.value("targetId", params.value("entryId", ""));
     if (session_id.empty() || target_id.empty()) {
       reply_error(-32602, "sessionId and targetId are required");
-      return true;
+      return reply;
     }
     const auto known = dispatcher.sessions().session(session_id);
     if (!known.has_value() || known->path().empty()) {
       reply_error(-32001, "session not found: " + session_id);
-      return true;
+      return reply;
     }
     // Re-read the file instead of using the SessionManager copy: earlier
     // GUI-side edits are only on disk, and appending to a stale copy would
@@ -254,7 +297,7 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
     auto session = kantoku::session::Session::load(known->path());
     if (!session.has_value()) {
       reply_error(-32000, "failed to load session: " + session_id);
-      return true;
+      return reply;
     }
     std::string entry_id;
     if (method == "gui.context.prune") {
@@ -267,7 +310,7 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
       const std::string note = params.value("note", "");
       if (note.empty()) {
         reply_error(-32602, "note is required");
-        return true;
+        return reply;
       }
       entry_id = session->append_label(target_id, note);
     }
@@ -275,17 +318,18 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
     if (!session->save(&save_error)) {
       reply_error(-32000, save_error.empty() ? "failed to save session"
                                              : save_error);
-      return true;
+      return reply;
     }
     response["result"] = {{"ok", true},
                           {"sessionId", session_id},
                           {"targetId", target_id},
                           {"entryId", entry_id}};
     host.post_message(response.dump());
-    return true;
+    return reply;
   }
 
   if (method == "gui.config.get") {
+    std::lock_guard<std::mutex> guard(g_gui_state_mutex);
     const auto loaded =
         kantoku::agent::load_agent_config(dispatcher.data_dir());
     const auto& cfg = loaded.config;
@@ -300,12 +344,14 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
           {"baseUrl", cfg.provider.provider.base_url},
           {"model", cfg.provider.model},
           {"apiKeySpec", cfg.provider.provider.api_key_spec},
+          {"autoTitle", cfg.auto_title},
           {"apiKeyResolved", resolved.has_value() && !resolved->empty()}}}};
     host.post_message(response.dump());
-    return true;
+    return reply;
   }
 
   if (method == "gui.config.save") {
+    std::lock_guard<std::mutex> guard(g_gui_state_mutex);
     nlohmann::json response = {{"jsonrpc", "2.0"}, {"id", id}};
     const auto reply_error = [&](int code, const std::string& text) {
       response["error"] = {{"code", code}, {"message", text}};
@@ -353,27 +399,30 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
         reply_error(-32000,
                     saved.error.empty() ? "failed to store API key"
                                         : saved.error);
-        return true;
+        return reply;
       }
       if (!saved.api_key_spec.empty()) {
         provider_node["apiKeySpec"] = saved.api_key_spec;
       }
     }
     doc["provider"] = std::move(provider_node);
-
-    std::ofstream out(cfg_path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-      reply_error(-32000, "failed to write config.json");
-      return true;
+    if (params.contains("autoTitle") && params["autoTitle"].is_boolean()) {
+      doc["autoTitle"] = params["autoTitle"].get<bool>();
     }
-    out << doc.dump(2) << "\n";
-    out.close();
+
+    std::string write_err;
+    if (!kantoku::platform::write_file_atomic(cfg_path, doc.dump(2) + "\n",
+                                              &write_err)) {
+      reply_error(-32000, write_err.empty() ? "failed to write config.json"
+                                            : write_err);
+      return reply;
+    }
 
     const auto reloaded =
         kantoku::agent::load_agent_config(dispatcher.data_dir());
     if (!reloaded.ok) {
       reply_error(-32000, reloaded.error);
-      return true;
+      return reply;
     }
     if (auto* agent = dynamic_cast<kantoku::rpc::SessionAgentService*>(
             dispatcher.agent_service())) {
@@ -381,7 +430,7 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
       if (!agent->update_config(reloaded.config, &update_err)) {
         reply_error(-32000, update_err.empty() ? "failed to apply provider"
                                                : update_err);
-        return true;
+        return reply;
       }
     }
     dispatcher.set_default_model(reloaded.config.provider.model);
@@ -393,12 +442,14 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
         {"baseUrl", reloaded.config.provider.provider.base_url},
         {"model", reloaded.config.provider.model},
         {"apiKeySpec", reloaded.config.provider.provider.api_key_spec},
+        {"autoTitle", reloaded.config.auto_title},
         {"apiKeyResolved", resolved.has_value() && !resolved->empty()}};
     host.post_message(response.dump());
-    return true;
+    return reply;
   }
 
   if (method == "gui.state.get") {
+    std::lock_guard<std::mutex> guard(g_gui_state_mutex);
     const std::filesystem::path state_path =
         dispatcher.data_dir() / "gui-state.json";
     nlohmann::json doc = {{"lastActiveSessions", nlohmann::json::object()},
@@ -447,10 +498,11 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
           {"path", kantoku::platform::path_to_utf8(state_path)},
           {"state", std::move(doc)}}}};
     host.post_message(response.dump());
-    return true;
+    return reply;
   }
 
   if (method == "gui.state.save") {
+    std::lock_guard<std::mutex> guard(g_gui_state_mutex);
     nlohmann::json response = {{"jsonrpc", "2.0"}, {"id", id}};
     const std::filesystem::path state_path =
         dispatcher.data_dir() / "gui-state.json";
@@ -481,48 +533,20 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
         params["projectSettings"].is_object()) {
       doc["projectSettings"] = params["projectSettings"];
     }
-    std::error_code dir_err;
-    std::filesystem::create_directories(state_path.parent_path(), dir_err);
-    std::ofstream out(state_path, std::ios::binary | std::ios::trunc);
-    if (!out) {
+    std::string write_err;
+    if (!kantoku::platform::write_file_atomic(state_path, doc.dump(2) + "\n",
+                                              &write_err)) {
       response["error"] = {{"code", -32000},
-                           {"message", "failed to write gui-state.json"}};
+                           {"message", write_err.empty()
+                                           ? "failed to write gui-state.json"
+                                           : write_err}};
       host.post_message(response.dump());
-      return true;
+      return reply;
     }
-    out << doc.dump(2) << "\n";
-    out.close();
     response["result"] = {{"ok", true},
                           {"path", kantoku::platform::path_to_utf8(state_path)}};
     host.post_message(response.dump());
-    return true;
-  }
-
-  if (method == "gui.file.pick") {
-    const std::wstring title =
-        params.contains("title") && params["title"].is_string()
-            ? kantoku::platform::utf8_to_wide(params["title"].get<std::string>())
-            : L"Select files to attach";
-    const std::filesystem::path initial_dir =
-        params.contains("initialDir") && params["initialDir"].is_string()
-            ? kantoku::platform::path_from_utf8(
-                  params["initialDir"].get<std::string>())
-            : std::filesystem::path{};
-    const bool multiple = params.value("multiple", true);
-    const auto chosen =
-        pick_files_dialog(hwnd, title.c_str(), initial_dir, multiple);
-    nlohmann::json response = {{"jsonrpc", "2.0"}, {"id", id}};
-    if (chosen.empty()) {
-      response["result"] = {{"ok", false}, {"cancelled", true}};
-    } else {
-      nlohmann::json paths = nlohmann::json::array();
-      for (const auto& p : chosen) {
-        paths.push_back(kantoku::platform::path_to_utf8(p));
-      }
-      response["result"] = {{"ok", true}, {"paths", std::move(paths)}};
-    }
-    host.post_message(response.dump());
-    return true;
+    return reply;
   }
 
   if (method == "gui.dir.list") {
@@ -532,7 +556,7 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
             ? kantoku::platform::path_from_utf8(params["path"].get<std::string>())
             : dispatcher.data_dir().parent_path();
     std::error_code ec;
-    target = std::filesystem::absolute(target, ec).lexically_normal();
+    target = kantoku::platform::canonicalize_for_security(target);
     if (kantoku::platform::path_is_in_private_dir(target)) {
       nlohmann::json denied = {
           {"jsonrpc", "2.0"},
@@ -542,7 +566,7 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
             {"error", "path is in the private secrets folder"},
             {"dirs", nlohmann::json::array()}}}};
       host.post_message(denied.dump());
-      return true;
+      return reply;
     }
     nlohmann::json dirs = nlohmann::json::array();
     if (std::filesystem::is_directory(target, ec)) {
@@ -554,6 +578,7 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
         if (ec) break;
         std::error_code item_ec;
         if (!entry.is_directory(item_ec)) continue;
+        if (kantoku::platform::path_is_in_private_dir(entry.path())) continue;
         std::string name =
             kantoku::platform::path_to_utf8(entry.path().filename());
         if (name.empty()) continue;
@@ -571,7 +596,8 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
                  child_ec)) {
           if (child_ec) break;
           std::error_code sub_ec;
-          if (sub.is_directory(sub_ec)) {
+          if (sub.is_directory(sub_ec) &&
+              !kantoku::platform::path_is_in_private_dir(sub.path())) {
             has_children = true;
             break;
           }
@@ -590,7 +616,7 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
           {"path", kantoku::platform::path_to_utf8(target)},
           {"dirs", std::move(dirs)}}}};
     host.post_message(response.dump());
-    return true;
+    return reply;
   }
 
   if (method == "gui.models.list") {
@@ -608,7 +634,7 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
                             {"models", nlohmann::json::array()},
                             {"error", "HTTP client unavailable"}};
       host.post_message(response.dump());
-      return true;
+      return reply;
     }
     const auto listed = kantoku::llm::fetch_models(
         cfg.provider.provider.kind, cfg.provider.provider, *http);
@@ -618,16 +644,44 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
                           {"models", listed.models},
                           {"error", listed.error}};
     host.post_message(response.dump());
-    return true;
+    return reply;
   }
 
   if (method == "gui.claude_md.read") {
-    const std::filesystem::path base_dir =
+    std::filesystem::path base_dir =
         params.contains("dir") && params["dir"].is_string() &&
                 !params["dir"].get<std::string>().empty()
             ? kantoku::platform::path_from_utf8(params["dir"].get<std::string>())
             : dispatcher.data_dir().parent_path();
-    const std::filesystem::path claude_path = base_dir / "CLAUDE.md";
+    base_dir = kantoku::platform::canonicalize_for_security(base_dir);
+    const std::filesystem::path claude_path =
+        kantoku::platform::canonicalize_for_security(base_dir / "CLAUDE.md");
+    if (kantoku::platform::path_is_in_private_dir(base_dir) ||
+        kantoku::platform::path_is_in_private_dir(claude_path)) {
+      nlohmann::json response = {
+          {"jsonrpc", "2.0"},
+          {"id", id},
+          {"result",
+           {{"ok", false},
+            {"found", false},
+            {"error", "path is in the private secrets folder"}}}};
+      host.post_message(response.dump());
+      return reply;
+    }
+    const bool in_workspace =
+        path_is_within_root(dispatcher.workspace(), base_dir) ||
+        path_is_within_root(dispatcher.data_dir().parent_path(), base_dir);
+    if (!in_workspace) {
+      nlohmann::json response = {
+          {"jsonrpc", "2.0"},
+          {"id", id},
+          {"result",
+           {{"ok", false},
+            {"found", false},
+            {"error", "path escapes the workspace boundary"}}}};
+      host.post_message(response.dump());
+      return reply;
+    }
     std::error_code io_err;
     bool found = false;
     std::string content;
@@ -652,6 +706,55 @@ bool handle_gui_message(const std::string& message, HWND hwnd,
           {"found", found},
           {"path", kantoku::platform::path_to_utf8(claude_path)},
           {"content", std::move(content)}}}};
+    host.post_message(response.dump());
+    return reply;
+  }
+
+  return std::nullopt;
+}
+
+bool handle_gui_dialog_message(const std::string& message, HWND hwnd,
+                               kantoku::gui::WebViewHost& host) {
+  nlohmann::json request = nlohmann::json::parse(message, nullptr, false);
+  if (request.is_discarded() || !request.is_object()) {
+    return false;
+  }
+  const std::string method = request.value("method", "");
+  if (method != "gui.workspace.open" && method != "gui.folder.pick" &&
+      method != "gui.file.pick") {
+    return false;
+  }
+
+  const nlohmann::json id =
+      request.contains("id") ? request["id"] : nlohmann::json(nullptr);
+  const nlohmann::json params =
+      request.contains("params") && request["params"].is_object()
+          ? request["params"]
+          : nlohmann::json::object();
+
+  if (method == "gui.file.pick") {
+    const std::wstring title =
+        params.contains("title") && params["title"].is_string()
+            ? kantoku::platform::utf8_to_wide(params["title"].get<std::string>())
+            : L"Select files to attach";
+    const std::filesystem::path initial_dir =
+        params.contains("initialDir") && params["initialDir"].is_string()
+            ? kantoku::platform::path_from_utf8(
+                  params["initialDir"].get<std::string>())
+            : std::filesystem::path{};
+    const bool multiple = params.value("multiple", true);
+    const auto chosen =
+        pick_files_dialog(hwnd, title.c_str(), initial_dir, multiple);
+    nlohmann::json response = {{"jsonrpc", "2.0"}, {"id", id}};
+    if (chosen.empty()) {
+      response["result"] = {{"ok", false}, {"cancelled", true}};
+    } else {
+      nlohmann::json paths = nlohmann::json::array();
+      for (const auto& p : chosen) {
+        paths.push_back(kantoku::platform::path_to_utf8(p));
+      }
+      response["result"] = {{"ok", true}, {"paths", std::move(paths)}};
+    }
     host.post_message(response.dump());
     return true;
   }
@@ -1051,14 +1154,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                 std::string::npos) {
           PostMessageW(hwnd, kSmokePassMessage, 0, 0);
         }
+      },
+      [&dispatcher](const std::string& message) {
+        return handle_gui_async_message(message, *dispatcher);
       });
   state.bridge->start();
   state.host.set_message_handler(
-      [&state, hwnd, &dispatcher, data_dir](std::string message) {
+      [&state, hwnd, data_dir](std::string message) {
         if (should_log_rpc_message(message)) {
           gui_log(data_dir, "rpc.in", redact_gui_log_payload(message));
         }
-        if (handle_gui_message(message, hwnd, state.host, *dispatcher)) {
+        if (handle_gui_dialog_message(message, hwnd, state.host)) {
           return;
         }
         if (state.bridge) {

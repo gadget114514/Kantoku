@@ -23,7 +23,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 
 The script configures a Visual Studio 2022 x64 build in `build\installer`, builds
 `kantoku-cli`, `kantoku` and `kantoku-replay`, stages them in
-`installer\dist\win64`, and runs `ISCC.exe`.
+`dist\win64`, and runs `ISCC.exe`.
 
 Useful options:
 
@@ -36,7 +36,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 `
     -IsccPath 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
 ```
 
-The setup executable is written to `installer\output\Kantoku-<version>-x64-setup.exe`.
+The setup executable is written to `dist\Kantoku-<version>-x64-setup.exe`.
 
 ## Compile the installer only
 
@@ -49,8 +49,10 @@ After the payload has been staged once:
 Preprocessor values can be overridden on the command line:
 
 ```powershell
-ISCC.exe /DAppVersion=0.2.0 /DReleaseDir=installer\dist\win64 `
-    /DOutputDir=installer\output installer\Kantoku.iss
+# Pass absolute paths: relative ones resolve against installer\ (ReleaseDir)
+# and against ReleaseDir (OutputDir).
+ISCC.exe /DAppVersion=0.2.0 "/DReleaseDir=$PWD\dist\win64" `
+    "/DOutputDir=$PWD\dist" installer\Kantoku.iss
 ```
 
 ## Notes

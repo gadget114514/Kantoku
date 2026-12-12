@@ -22,6 +22,11 @@ struct ConvertResult {
 // "providers" array.
 ConvertResult convert_document(const nlohmann::json& source);
 
+// Merges entries from RitOnchain data/models.json into a converted catalog
+// document (matching each model's "provider" field to provider["id"]).
+void merge_models(nlohmann::json* catalog_document,
+                  const nlohmann::json& models_source);
+
 // Converts one source provider object. Returns null when the provider has no
 // usable https endpoint (the caller records a warning).
 nlohmann::json convert_provider(const nlohmann::json& source,

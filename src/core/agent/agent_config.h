@@ -74,6 +74,9 @@ struct AgentConfig {
   ToolSettings tools;
   HarnessSwitchSettings harness_switch;
   TopicShiftSettings topic_shift;
+  // When true, an untitled session gets an LLM-generated title from its
+  // first prompt. config.json: "autoTitle": true. Off by default.
+  bool auto_title = false;
   int max_turns = 12;
 };
 

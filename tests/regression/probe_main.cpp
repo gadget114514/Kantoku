@@ -28,6 +28,7 @@
 #include "core/supervisor/hancho_work_backend.h"
 #include "core/supervisor/policy.h"
 #include "core/supervisor/runtime.h"
+#include "core/supervisor/supervisor_loop.h"
 #include "core/supervisor/work_backend.h"
 #include "core/tools/builtin_tools.h"
 #include "core/tools/tool_registry.h"
@@ -266,6 +267,16 @@ int role_separation(const fs::path& request_file) {
   const auto exec_destructive = guard.inspect_exec("git push origin main", 5000);
   const auto exec_readonly = guard.inspect_exec("git status", 5000);
 
+  kantoku::supervisor::SupervisorLoopOptions sup_opts;
+  sup_opts.workspace = workspace;
+  sup_opts.harness =
+      kantoku::harness::resolve(find_builtin("supervisor"), ws_inputs);
+  kantoku::supervisor::SupervisorLoop sup_loop({}, sup_opts);
+  const std::string sup_harness_exec_policy(
+      kantoku::supervisor::policy_decision_name(
+          sup_loop.policy().evaluate("exec", nlohmann::json::object(), pctx)
+              .decision));
+
   nlohmann::json output = {
       {"ok", true},
       {"coding",
@@ -288,6 +299,7 @@ int role_separation(const fs::path& request_file) {
        std::string(kantoku::supervisor::policy_decision_name(
            policy.evaluate("session_manage", {{"action", "archive"}}, pctx)
                .decision))},
+      {"supervisorHarnessExecPolicy", sup_harness_exec_policy},
       {"guardRedirectAllowed", exec_redirect.allowed},
       {"guardDestructiveAllowed", exec_destructive.allowed},
       {"guardReadonlyAllowed", exec_readonly.allowed},

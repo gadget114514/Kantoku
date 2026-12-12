@@ -29,6 +29,12 @@ Path resolve_private_dir();
 bool ensure_directory(const Path& path);
 bool path_exists(const Path& path);
 
+// Atomically writes `content` to `path` via a temporary file and rename.
+// When `restrict_permissions` is true, POSIX temp files are created 0600.
+bool write_file_atomic(const Path& path, std::string_view content,
+                       std::string* error = nullptr,
+                       bool restrict_permissions = false);
+
 // Canonical form used for security decisions: absolute, `..` and
 // symlinks/junctions resolved where possible, Windows 8.3 short names
 // expanded.

@@ -117,7 +117,10 @@ class RpcDispatcher {
   int pump_events(supervisor::IEventSource& source, int max_events = 16);
 
   bool stop_requested() const { return stop_; }
-  void request_stop() { stop_ = true; }
+  void request_stop() {
+    stop_ = true;
+    approval_cv_.notify_all();
+  }
 
   void set_agent_service(IAgentService* agent) { agent_ = agent; }
   IAgentService* agent_service() { return agent_; }
@@ -126,6 +129,7 @@ class RpcDispatcher {
     options_.model = std::move(model);
   }
   const std::filesystem::path& data_dir() const { return options_.data_dir; }
+  const std::filesystem::path& workspace() const { return options_.workspace; }
 
   // Connects the optional PTY backend (kantoku_pty).  When no factory is set
   // the pty.* methods stay registered but answer Unsupported.  The dispatcher
@@ -237,6 +241,8 @@ class RpcDispatcher {
   nlohmann::json catalog_reload(const nlohmann::json& params);
   nlohmann::json catalog_providers(const nlohmann::json& params);
   nlohmann::json catalog_open_key_page(const nlohmann::json& params);
+  nlohmann::json catalog_open_url(const nlohmann::json& params);
+  nlohmann::json catalog_models(const nlohmann::json& params);
   nlohmann::json catalog_set_key(const nlohmann::json& params);
   nlohmann::json catalog_delete_key(const nlohmann::json& params);
   nlohmann::json catalog_probe(const nlohmann::json& params);

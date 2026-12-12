@@ -64,53 +64,8 @@ nlohmann::json read_document(const fs::path& path) {
 bool write_document_atomic(const fs::path& path,
                            const nlohmann::json& document,
                            std::string* error) {
-  std::error_code code;
-  if (!path.parent_path().empty()) {
-    fs::create_directories(path.parent_path(), code);
-  }
-  fs::path temp = path;
-  temp += ".tmp";
-  {
-    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-    if (!out) {
-      if (error != nullptr) {
-        *error = "cannot write " + platform::path_to_utf8(path);
-      }
-      return false;
-    }
-    out << document.dump(2) << "\n";
-    out.flush();
-    if (!out) {
-      if (error != nullptr) {
-        *error = "failed while writing " + platform::path_to_utf8(path);
-      }
-      return false;
-    }
-  }
-#ifndef _WIN32
-  ::chmod(temp.c_str(), 0600);
-#endif
-#ifdef _WIN32
-  if (MoveFileExW(temp.c_str(), path.c_str(),
-                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    return true;
-  }
-  if (error != nullptr) {
-    *error = "failed to replace " + platform::path_to_utf8(path) + " (error " +
-             std::to_string(GetLastError()) + ")";
-  }
-  return false;
-#else
-  fs::rename(temp, path, code);
-  if (code) {
-    if (error != nullptr) {
-      *error = "failed to replace " + platform::path_to_utf8(path) + ": " +
-               code.message();
-    }
-    return false;
-  }
-  return true;
-#endif
+  return platform::write_file_atomic(path, document.dump(2) + "\n", error,
+                                     true);
 }
 
 bool valid_id(std::string_view provider_id) {

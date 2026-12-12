@@ -5,8 +5,8 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 #
 # Produces:
-#   installer\dist\win64\        staged binaries (kantoku.exe, kantoku-cli.exe, ...)
-#   installer\output\*.exe       the setup executable
+#   dist\win64\                  staged binaries (kantoku.exe, kantoku-cli.exe, ...)
+#   dist\*.exe                   the setup executable
 #
 # The release binaries are linked with the static MSVC runtime so the
 # installer does not need to ship the VC++ Redistributable. The WebView2
@@ -39,8 +39,8 @@ if (-not $BuildDir) {
 }
 $BuildDir = [System.IO.Path]::GetFullPath($BuildDir)
 
-$StageDir = Join-Path $RootDir 'installer\dist\win64'
-$OutputDir = Join-Path $RootDir 'installer\output'
+$StageDir = Join-Path $RootDir 'dist\win64'
+$OutputDir = Join-Path $RootDir 'dist'
 $IssFile = Join-Path $RootDir 'installer\Kantoku.iss'
 
 function Find-Iscc {

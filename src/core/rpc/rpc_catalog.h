@@ -84,6 +84,8 @@ class CatalogRpcService {
   // Onboarding (spec §2).
   nlohmann::json providers(const nlohmann::json& params);
   nlohmann::json open_key_page(const nlohmann::json& params);
+  nlohmann::json open_url(const nlohmann::json& params);
+  nlohmann::json models(const nlohmann::json& params);
   nlohmann::json set_key(const nlohmann::json& params);
   nlohmann::json delete_key(const nlohmann::json& params);
   nlohmann::json probe(const nlohmann::json& params);

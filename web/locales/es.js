@@ -59,6 +59,10 @@ export default {
   "composer.attach.title": "Adjuntar archivos al mensaje (/attach)",
   "composer.steer": "Steer",
   "composer.steer.title": "Inyectar una instrucción de redirección en el siguiente turno sin detener al agente (agent.steer)",
+  "composer.modelInput.placeholder": "Model",
+  "model.custom": "ID de modelo personalizado…",
+  "settings.autoTitle": "Nombrar automáticamente las sesiones sin título con el LLM",
+  "settings.autoTitle.hint": "Si una sesión no tiene título, el primer mensaje se envía al LLM para generarlo (una solicitud corta adicional).",
   "composer.send": "Enviar",
   "composer.send.title": "Enviar mensaje o comando / (Enter / Ctrl+Enter)",
 

@@ -59,6 +59,7 @@
         "policyPatch": "deny",
         "policyWriteDefault": "deny",
         "policySessionArchive": "confirm",
+        "supervisorHarnessExecPolicy": "deny",
         "guardRedirectAllowed": false,
         "guardDestructiveAllowed": false,
         "guardReadonlyAllowed": true

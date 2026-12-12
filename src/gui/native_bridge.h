@@ -6,6 +6,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -27,9 +28,14 @@ class NativeBridge {
  public:
   // Called on the worker thread for every message headed to the WebView.
   using OutgoingObserver = std::function<void(const std::string&)>;
+  // Optional worker-thread handler for GUI-specific RPCs that do not require
+  // an HWND (disk I/O, directory listing, HTTP model listing, etc.).
+  using AsyncMessageHandler =
+      std::function<std::optional<std::string>(const std::string&)>;
 
   NativeBridge(rpc::RpcDispatcher& dispatcher, HWND target,
-               UINT output_message, OutgoingObserver observer = {});
+               UINT output_message, OutgoingObserver observer = {},
+               AsyncMessageHandler async_handler = {});
   ~NativeBridge();
 
   NativeBridge(const NativeBridge&) = delete;
@@ -49,6 +55,7 @@ class NativeBridge {
   HWND target_ = nullptr;
   UINT output_message_ = 0;
   OutgoingObserver observer_;
+  AsyncMessageHandler async_handler_;
 
   std::mutex mutex_;
   std::condition_variable wakeup_;

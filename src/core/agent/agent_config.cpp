@@ -526,6 +526,9 @@ AgentConfig parse_agent_config(const nlohmann::json& document,
     }
   }
 
+  config.auto_title =
+      read_bool(document, {"autoTitle", "auto_title"}, config.auto_title);
+
   if (document.contains("agent") && document.at("agent").is_object()) {
     const auto turns = read_int(document.at("agent"),
                                 {"maxTurns", "max_turns"}, 0);

@@ -33,7 +33,7 @@ cmake --build build --config Release
 powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 ```
 
-または `installer\dist\win64\` へバイナリを配置した状態で `ISCC.exe` を直接実行します：
+または `dist\win64\` へバイナリを配置した状態で `ISCC.exe` を直接実行します：
 
 ```powershell
 ISCC.exe installer\Kantoku.iss

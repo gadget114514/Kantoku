@@ -34,11 +34,11 @@
 ; after the script has staged the files once. Paths in [Setup] are resolved
 ; against SourceDir, so the default output directory climbs back out of it.
 #ifndef ReleaseDir
-  #define ReleaseDir "dist\win64"
+  #define ReleaseDir "..\dist\win64"
 #endif
 
 #ifndef OutputDir
-  #define OutputDir "..\..\output"
+  #define OutputDir ".."
 #endif
 
 [Setup]
@@ -67,7 +67,7 @@ ChangesEnvironment=yes
 CloseApplications=yes
 RestartApplications=no
 UninstallDisplayIcon={app}\kantoku.exe
-SetupIconFile=..\..\..\images\appicon2.ico
+SetupIconFile=..\..\images\appicon2.ico
 VersionInfoVersion={#AppVersion}
 VersionInfoCompany={#AppPublisher}
 VersionInfoDescription={#AppName} Setup

@@ -9,6 +9,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "platform/platform.h"
+
 namespace kantoku::session {
 namespace {
 
@@ -368,28 +370,12 @@ bool Session::save(std::string* error) {
     }
     return false;
   }
-  std::error_code code;
-  if (path_.has_parent_path()) {
-    std::filesystem::create_directories(path_.parent_path(), code);
-  }
-  std::ofstream stream(path_, std::ios::binary | std::ios::trunc);
-  if (!stream) {
-    if (error) {
-      *error = "failed to open session file for writing";
-    }
-    return false;
-  }
-  stream << header_.to_json().dump() << '\n';
+  std::ostringstream buffer;
+  buffer << header_.to_json().dump() << '\n';
   for (const auto& entry : entries_) {
-    stream << entry.value.dump() << '\n';
+    buffer << entry.value.dump() << '\n';
   }
-  if (!stream) {
-    if (error) {
-      *error = "failed to write session file";
-    }
-    return false;
-  }
-  return true;
+  return platform::write_file_atomic(path_, buffer.str(), error);
 }
 
 bool Session::append_to_file(const std::filesystem::path& path,

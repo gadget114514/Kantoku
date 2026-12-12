@@ -4,6 +4,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "core/rpc/rpc_agent.h"
 #include "core/rpc/rpc_dispatcher.h"
 
 namespace kantoku::gui {
@@ -14,11 +15,13 @@ constexpr std::size_t kWorkerCount = 4;
 }  // namespace
 
 NativeBridge::NativeBridge(rpc::RpcDispatcher& dispatcher, HWND target,
-                           UINT output_message, OutgoingObserver observer)
+                           UINT output_message, OutgoingObserver observer,
+                           AsyncMessageHandler async_handler)
     : dispatcher_(dispatcher),
       target_(target),
       output_message_(output_message),
-      observer_(std::move(observer)) {}
+      observer_(std::move(observer)),
+      async_handler_(std::move(async_handler)) {}
 
 NativeBridge::~NativeBridge() { stop(); }
 
@@ -42,6 +45,13 @@ void NativeBridge::stop() {
       return;
     }
     stop_ = true;
+  }
+  dispatcher_.request_stop();
+  if (auto* agent = dispatcher_.agent_service()) {
+    const std::string active_session =
+        agent->status().value("sessionId", std::string());
+    std::string cancel_error;
+    agent->cancel(active_session, &cancel_error);
   }
   wakeup_.notify_all();
   for (auto& worker : workers_) {
@@ -76,6 +86,13 @@ void NativeBridge::run() {
       }
       message = std::move(queue_.front());
       queue_.pop_front();
+    }
+
+    if (async_handler_) {
+      if (auto handled = async_handler_(message); handled.has_value()) {
+        post(std::move(*handled));
+        continue;
+      }
     }
 
     const auto response = dispatcher_.handle_line(message);

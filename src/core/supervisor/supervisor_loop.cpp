@@ -148,6 +148,10 @@ SupervisorLoop::SupervisorLoop(SupervisorLoopDeps deps,
       policy_.set("edit", PolicyDecision::Allow,
                   "scoped supervisor file editing");
     }
+    if (options_.harness->permissions.exec == harness::ExecPermission::None) {
+      policy_.set("exec", PolicyDecision::Deny,
+                  "the supervisor harness disables exec");
+    }
     policy_.set("wait", PolicyDecision::Allow,
                 "waiting on dispatched work is blocking, not polling");
     policy_.set("status", PolicyDecision::Allow, "read-only work status");

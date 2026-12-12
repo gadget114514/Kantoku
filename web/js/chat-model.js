@@ -103,13 +103,18 @@ export function roleLabel(role) {
 function messageModel(entry) {
   const role = String(entry.role || "assistant");
   const blocks = normalizeContent(entry.content);
+  const rawModel = entry.model || "";
+  const formattedModel =
+    rawModel && entry.provider && !String(rawModel).includes("/")
+      ? `${entry.provider}/${rawModel}`
+      : rawModel;
   return {
     kind: "message",
     id: entry.id || "",
     role,
     roleLabel: roleLabel(role),
     blocks,
-    model: entry.model || "",
+    model: formattedModel,
     usage: entry.usage || null,
     ts: entry.ts || "",
     text: blocks
