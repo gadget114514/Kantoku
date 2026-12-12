@@ -9,6 +9,7 @@
 - **Native Desktop GUI & Embedded WebView2**: Single-binary desktop app (`kantoku.exe`) with a three-pane layout (Sessions/Tasks, Chat, Resources/Graph/PTY) and no local HTTP server required.
 - **Multi-Provider LLM Support**: Built-in support for `opencode`, `opencode-go`, `openai`, and `anthropic`, with secure API key storage via Windows Credential Manager (`cred:kantoku-<provider>`).
 - **Minimal Core Toolset**: `read`, `write`, `edit`, `bash` (with UTF-8 output handling, raw log capture, and tail-first projection), `mcp` (`list` / `enable` / `disable` / `register`), and `memory_query`.
+- **Switchable Harnesses**: Each session runs under a harness (`supervisor` / `design` / `coding`) that defines its system prompt, tool set, permissions, compaction and loop limits as JSON data (built-ins plus overrides in `<data_dir>/harnesses/`). Harnesses can only narrow session permissions, and switching mid-session keeps the same conversation history. Exposed over RPC (`harness.list`, `session.harness.get` / `set`); the GUI switcher is in progress.
 - **Granular File Access Control**:
   - **Global Settings** (`Provider Setting`, `Session Auto-Send`, `Global File Permissions`, UI Language: `en` / `ja` / `es`)
   - **Project Settings** (per-project title & Read/Write/Deny folder permissions)
@@ -46,6 +47,8 @@ The installer uses `images\appicon2.ico` (`images\appicon.ico` for `kantoku.exe`
 - [Basic Design](doc/basic-design.md)
 - [JSON-RPC Protocol](doc/rpc-protocol.md)
 - [Task Cards](doc/task-cards.md)
+- [Harness Switching](doc/harness-switching-spec.md)
+- [Free Provider Catalog & Routing](doc/free-provider-routing-spec.md)
 
 ## License
 

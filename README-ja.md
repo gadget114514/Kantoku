@@ -9,6 +9,7 @@
 - **ネイティブ GUI（Win32 + WebView2）**：Web アセットをバイナリに埋め込んだ単体実行ファイル（`kantoku.exe`）で、Sessions/Tasks・Chat・Resources/Graph/PTY の 3 ペイン構成を提供します。
 - **マルチプロバイダ対応**：`opencode`・`opencode-go`・`openai`・`anthropic` に対応し、API キーは Windows 資格情報マネージャー（`cred:kantoku-<provider>`）へ暗号化保存できます。
 - **シンプルなコアツール構成**：`read`・`write`・`edit`・`bash`（UTF-8 変換・生ログ保存・末尾優先投影対応）・`mcp`（`list` / `enable` / `disable` / `register`）・`memory_query` を搭載。
+- **ハーネス切替**：セッションごとにハーネス（`supervisor` / `design` / `coding`）を選び、システムプロンプト・ツール集合・権限・圧縮方針・ループ上限を JSON の定義データで切り替えます（組み込み定義＋`<data_dir>/harnesses/` で上書き）。ハーネスはセッション権限を狭めるだけで、セッション内で切り替えても同じ会話履歴で続きます。RPC（`harness.list`、`session.harness.get` / `set`）で利用でき、GUI の切替ボタンは実装中です。
 - **階層的なファイルアクセス制御**：
   - **全体設定（Global Settings）**：`Provider Setting`・`Session Auto-Send`（`CLAUDE.md` 読込チェック等）・`Global File Permissions`・UI 言語切替（英語 / 日本語 / スペイン語）
   - **プロジェクト設定（Project Settings）**：プロジェクト単位のタイトルとフォルダ Read/Write/Deny 権限
@@ -46,6 +47,8 @@ ISCC.exe installer\Kantoku.iss
 - [基本設計書](doc/basic-design.md)
 - [JSON-RPC プロトコル仕様](doc/rpc-protocol.md)
 - [タスクカード](doc/task-cards.md)
+- [ハーネス切替仕様](doc/harness-switching-spec.md)
+- [無料プロバイダのカタログ取り込みと自動ルーティング仕様](doc/free-provider-routing-spec.md)
 
 ## ライセンス
 
