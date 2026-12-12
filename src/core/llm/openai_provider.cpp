@@ -4,6 +4,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/llm/message_codec.h"
 #include "core/llm/provider_internal.h"
 
 namespace kantoku::llm::detail {
@@ -261,23 +262,8 @@ class OpenAiProvider final : public ILlmProvider {
     body["stream"] = true;
     body["stream_options"] = {{"include_usage", true}};
 
-    nlohmann::json messages = nlohmann::json::array();
-    if (!request.system.empty()) {
-      messages.push_back({{"role", "system"}, {"content", request.system}});
-    }
-    for (const auto& message : request.messages) {
-      nlohmann::json entry;
-      entry["role"] = message.role;
-      entry["content"] = message.content;
-      if (!message.name.empty()) {
-        entry["name"] = message.name;
-      }
-      if (!message.tool_call_id.empty()) {
-        entry["tool_call_id"] = message.tool_call_id;
-      }
-      messages.push_back(std::move(entry));
-    }
-    body["messages"] = std::move(messages);
+    body["messages"] = to_openai_messages(request.system, request.messages,
+                                          CodecOptions{});
 
     if (!request.tools.empty()) {
       nlohmann::json tools = nlohmann::json::array();

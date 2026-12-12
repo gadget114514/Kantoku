@@ -44,11 +44,28 @@ struct LlmEvent {
   static LlmEvent make_done();
 };
 
+enum class ContentBlockType { Text, ToolUse, ToolResult, Image, Thinking };
+
+struct ContentBlock {
+  ContentBlockType type = ContentBlockType::Text;
+  std::string text;
+  std::string id;
+  std::string name;
+  nlohmann::json input = nlohmann::json::object();
+  std::string tool_use_id;
+  bool is_error = false;
+  std::string media_type;
+  std::string data;
+};
+
 struct LlmMessage {
   std::string role;
   std::string content;
   std::string name;
   std::string tool_call_id;
+  // Canonical block form. When empty, the message is a single text block
+  // (role "tool" with a tool_call_id becomes a tool_result block).
+  std::vector<ContentBlock> blocks;
 };
 
 struct LlmTool {

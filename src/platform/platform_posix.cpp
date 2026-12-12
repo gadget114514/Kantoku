@@ -1145,6 +1145,35 @@ bool path_exists(const Path& path) {
   return std::filesystem::exists(path, ec);
 }
 
+bool open_in_default_app(const Path& path, std::string* error) {
+  const std::string target = path.string();
+  const pid_t pid = fork();
+  if (pid < 0) {
+    if (error != nullptr) {
+      *error = "fork failed while opening " + target;
+    }
+    return false;
+  }
+  if (pid == 0) {
+#if defined(__APPLE__)
+    execlp("open", "open", target.c_str(), static_cast<char*>(nullptr));
+#else
+    execlp("xdg-open", "xdg-open", target.c_str(),
+           static_cast<char*>(nullptr));
+#endif
+    _exit(127);
+  }
+  int status = 0;
+  if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) ||
+      WEXITSTATUS(status) != 0) {
+    if (error != nullptr) {
+      *error = "failed to open " + target;
+    }
+    return false;
+  }
+  return true;
+}
+
 std::string os_name() {
 #if defined(__APPLE__)
   return "macos";

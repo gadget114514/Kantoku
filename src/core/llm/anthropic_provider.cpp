@@ -3,6 +3,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/llm/message_codec.h"
 #include "core/llm/provider_internal.h"
 
 namespace kantoku::llm::detail {
@@ -247,14 +248,7 @@ class AnthropicProvider final : public ILlmProvider {
       body["system"] = request.system;
     }
 
-    nlohmann::json messages = nlohmann::json::array();
-    for (const auto& message : request.messages) {
-      if (message.role == "system") {
-        continue;
-      }
-      messages.push_back({{"role", message.role}, {"content", message.content}});
-    }
-    body["messages"] = std::move(messages);
+    body["messages"] = to_anthropic_messages(request.messages, CodecOptions{});
 
     if (!request.tools.empty()) {
       nlohmann::json tools = nlohmann::json::array();

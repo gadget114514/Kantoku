@@ -1,0 +1,436 @@
+#include "core/catalog/catalog.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <utility>
+
+namespace kantoku::catalog {
+namespace {
+
+bool is_https_url(std::string_view value) {
+  static constexpr std::string_view kPrefix = "https://";
+  if (value.size() < kPrefix.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < kPrefix.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(value[i])) !=
+        kPrefix[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string read_string(const nlohmann::json& node, const char* key,
+                        const std::string& fallback = {}) {
+  if (!node.is_object() || !node.contains(key)) {
+    return fallback;
+  }
+  const nlohmann::json& value = node.at(key);
+  return value.is_string() ? value.get<std::string>() : fallback;
+}
+
+bool read_bool(const nlohmann::json& node, const char* key, bool fallback) {
+  if (!node.is_object() || !node.contains(key)) {
+    return fallback;
+  }
+  const nlohmann::json& value = node.at(key);
+  return value.is_boolean() ? value.get<bool>() : fallback;
+}
+
+std::int64_t read_int64(const nlohmann::json& node, const char* key,
+                        std::int64_t fallback = 0) {
+  if (!node.is_object() || !node.contains(key)) {
+    return fallback;
+  }
+  const nlohmann::json& value = node.at(key);
+  if (value.is_number_integer()) {
+    return value.get<std::int64_t>();
+  }
+  if (value.is_number_unsigned()) {
+    return static_cast<std::int64_t>(value.get<std::uint64_t>());
+  }
+  if (value.is_number_float()) {
+    return static_cast<std::int64_t>(value.get<double>());
+  }
+  return fallback;
+}
+
+std::optional<double> read_optional_number(const nlohmann::json& node,
+                                           const char* key) {
+  if (!node.is_object() || !node.contains(key)) {
+    return std::nullopt;
+  }
+  const nlohmann::json& value = node.at(key);
+  if (value.is_number()) {
+    return value.get<double>();
+  }
+  return std::nullopt;
+}
+
+std::vector<std::string> read_string_array(const nlohmann::json& node,
+                                           const char* key) {
+  std::vector<std::string> values;
+  if (!node.is_object() || !node.contains(key) ||
+      !node.at(key).is_array()) {
+    return values;
+  }
+  for (const auto& item : node.at(key)) {
+    if (item.is_string()) {
+      const std::string text = item.get<std::string>();
+      if (!text.empty()) {
+        values.push_back(text);
+      }
+    }
+  }
+  return values;
+}
+
+nlohmann::json number_to_json(double value) {
+  if (std::floor(value) == value &&
+      std::abs(value) <= 9.0e15) {
+    return static_cast<std::int64_t>(value);
+  }
+  return value;
+}
+
+nlohmann::json limits_to_json(const CatalogLimits& limits) {
+  nlohmann::json node = nlohmann::json::object();
+  if (limits.rpm.has_value()) {
+    node["rpm"] = number_to_json(*limits.rpm);
+  }
+  if (limits.rpd.has_value()) {
+    node["rpd"] = number_to_json(*limits.rpd);
+  }
+  if (limits.tpd.has_value()) {
+    node["tpd"] = number_to_json(*limits.tpd);
+  }
+  if (!limits.raw.empty()) {
+    node["raw"] = limits.raw;
+  }
+  return node;
+}
+
+CatalogLimits parse_limits(const nlohmann::json& node) {
+  CatalogLimits limits;
+  if (!node.is_object()) {
+    return limits;
+  }
+  limits.rpm = read_optional_number(node, "rpm");
+  limits.rpd = read_optional_number(node, "rpd");
+  limits.tpd = read_optional_number(node, "tpd");
+  limits.raw = read_string(node, "raw");
+  return limits;
+}
+
+CatalogProvider parse_provider_node(const nlohmann::json& node) {
+  CatalogProvider provider;
+  provider.id = read_string(node, "id");
+  provider.name = read_string(node, "name", provider.id);
+  provider.tier = read_string(node, "tier");
+
+  if (node.contains("endpoints") && node.at("endpoints").is_object()) {
+    const nlohmann::json& endpoints = node.at("endpoints");
+    provider.endpoints.openai = read_string(endpoints, "openai");
+    provider.endpoints.anthropic = read_string(endpoints, "anthropic");
+  }
+
+  if (node.contains("auth") && node.at("auth").is_object()) {
+    const nlohmann::json& auth = node.at("auth");
+    provider.auth.type = read_string(auth, "type", "bearer");
+    provider.auth.env = read_string(auth, "env");
+    provider.auth.key_url = read_string(auth, "key_url");
+    provider.auth.signup = read_string(auth, "signup");
+    provider.auth.card = read_bool(auth, "card", false);
+    provider.auth.phone = read_bool(auth, "phone", false);
+    provider.auth.anonymous = read_bool(auth, "anonymous", false);
+  }
+
+  provider.url_params = read_string_array(node, "url_params");
+  provider.limits = parse_limits(
+      node.contains("limits") ? node.at("limits") : nlohmann::json());
+
+  if (node.contains("models") && node.at("models").is_array()) {
+    for (const auto& item : node.at("models")) {
+      if (!item.is_object()) {
+        continue;
+      }
+      CatalogModel model;
+      model.id = read_string(item, "id");
+      if (model.id.empty()) {
+        continue;
+      }
+      model.ctx = read_int64(item, "ctx");
+      model.tools = read_bool(item, "tools", false);
+      model.vision = read_bool(item, "vision", false);
+      model.tier = read_string(item, "tier");
+      provider.models.push_back(std::move(model));
+    }
+  }
+
+  if (node.contains("trust") && node.at("trust").is_object()) {
+    const nlohmann::json& trust = node.at("trust");
+    provider.trust.source = read_string(trust, "source");
+    provider.trust.verified = read_string(trust, "verified");
+    provider.trust.flags = read_string_array(trust, "flags");
+  }
+
+  provider.display_notes = read_string(node, "display_notes");
+
+  // Effective fields may be present when a provider is serialized after
+  // overrides were applied.
+  provider.enabled = read_bool(node, "enabled", true);
+  provider.priority = static_cast<int>(read_int64(node, "priority"));
+  provider.api_key_spec = read_string(node, "api_key_spec");
+  return provider;
+}
+
+}  // namespace
+
+std::vector<std::string> validate_catalog(const nlohmann::json& document) {
+  std::vector<std::string> errors;
+  if (!document.is_object()) {
+    errors.emplace_back("catalog root must be a JSON object");
+    return errors;
+  }
+
+  if (!document.contains("schema_version")) {
+    errors.emplace_back("missing schema_version");
+  } else if (!document.at("schema_version").is_number_integer()) {
+    errors.emplace_back("schema_version must be an integer");
+  } else if (document.at("schema_version").get<int>() !=
+             kCatalogSchemaVersion) {
+    errors.emplace_back("unsupported schema_version " +
+                        document.at("schema_version").dump() + " (expected " +
+                        std::to_string(kCatalogSchemaVersion) + ")");
+  }
+
+  if (!document.contains("providers")) {
+    errors.emplace_back("missing providers array");
+    return errors;
+  }
+  if (!document.at("providers").is_array()) {
+    errors.emplace_back("providers must be an array");
+    return errors;
+  }
+
+  std::vector<std::string> seen_ids;
+  const nlohmann::json& providers = document.at("providers");
+  for (std::size_t index = 0; index < providers.size(); ++index) {
+    const std::string prefix =
+        "providers[" + std::to_string(index) + "]";
+    const nlohmann::json& provider = providers.at(index);
+    if (!provider.is_object()) {
+      errors.emplace_back(prefix + " must be an object");
+      continue;
+    }
+
+    const std::string id = read_string(provider, "id");
+    if (id.empty()) {
+      errors.emplace_back(prefix + ": missing id");
+    } else if (std::find(seen_ids.begin(), seen_ids.end(), id) !=
+               seen_ids.end()) {
+      errors.emplace_back(prefix + ": duplicate provider id '" + id + "'");
+    } else {
+      seen_ids.push_back(id);
+    }
+
+    if (provider.contains("name") && !provider.at("name").is_string()) {
+      errors.emplace_back(prefix + ": name must be a string");
+    }
+
+    bool has_https_endpoint = false;
+    if (!provider.contains("endpoints") ||
+        !provider.at("endpoints").is_object()) {
+      errors.emplace_back(prefix + ": missing endpoints object");
+    } else {
+      const nlohmann::json& endpoints = provider.at("endpoints");
+      for (const char* key : {"openai", "anthropic"}) {
+        if (!endpoints.contains(key)) {
+          continue;
+        }
+        const nlohmann::json& value = endpoints.at(key);
+        if (value.is_null()) {
+          continue;
+        }
+        if (!value.is_string()) {
+          errors.emplace_back(prefix + ": endpoints." + key +
+                              " must be a string or null");
+          continue;
+        }
+        const std::string url = value.get<std::string>();
+        if (url.empty()) {
+          continue;
+        }
+        if (!is_https_url(url)) {
+          errors.emplace_back(prefix + ": endpoints." + key +
+                              " must be an https URL");
+        } else {
+          has_https_endpoint = true;
+        }
+      }
+    }
+    if (!has_https_endpoint) {
+      errors.emplace_back(prefix +
+                          ": endpoints must contain at least one https URL");
+    }
+
+    if (provider.contains("models")) {
+      if (!provider.at("models").is_array()) {
+        errors.emplace_back(prefix + ": models must be an array");
+      } else {
+        const nlohmann::json& models = provider.at("models");
+        for (std::size_t model_index = 0; model_index < models.size();
+             ++model_index) {
+          const std::string model_prefix =
+              prefix + ".models[" + std::to_string(model_index) + "]";
+          if (!models.at(model_index).is_object()) {
+            errors.emplace_back(model_prefix + " must be an object");
+          } else if (read_string(models.at(model_index), "id").empty()) {
+            errors.emplace_back(model_prefix + ": missing id");
+          }
+        }
+      }
+    }
+
+    if (provider.contains("url_params") &&
+        !provider.at("url_params").is_array()) {
+      errors.emplace_back(prefix + ": url_params must be an array");
+    }
+
+    if (provider.contains("limits")) {
+      const nlohmann::json& limits = provider.at("limits");
+      if (!limits.is_object()) {
+        errors.emplace_back(prefix + ": limits must be an object");
+      } else {
+        for (const char* key : {"rpm", "rpd", "tpd"}) {
+          if (limits.contains(key) && !limits.at(key).is_null() &&
+              !limits.at(key).is_number()) {
+            errors.emplace_back(prefix + ": limits." + key +
+                                " must be a number");
+          }
+        }
+      }
+    }
+
+    if (provider.contains("auth") && !provider.at("auth").is_object()) {
+      errors.emplace_back(prefix + ": auth must be an object");
+    }
+    if (provider.contains("trust") && !provider.at("trust").is_object()) {
+      errors.emplace_back(prefix + ": trust must be an object");
+    }
+  }
+
+  return errors;
+}
+
+CatalogDocument parse_catalog(const nlohmann::json& document) {
+  CatalogDocument catalog;
+  if (!document.is_object()) {
+    return catalog;
+  }
+  if (document.contains("schema_version") &&
+      document.at("schema_version").is_number_integer()) {
+    catalog.schema_version = document.at("schema_version").get<int>();
+  }
+  if (document.contains("providers") &&
+      document.at("providers").is_array()) {
+    for (const auto& item : document.at("providers")) {
+      if (!item.is_object()) {
+        continue;
+      }
+      CatalogProvider provider = parse_provider_node(item);
+      if (!provider.id.empty()) {
+        catalog.providers.push_back(std::move(provider));
+      }
+    }
+  }
+  return catalog;
+}
+
+CatalogProvider parse_provider(const nlohmann::json& node) {
+  return parse_provider_node(node);
+}
+
+nlohmann::json provider_to_json(const CatalogProvider& provider) {
+  nlohmann::json node = nlohmann::json::object();
+  node["id"] = provider.id;
+  node["name"] = provider.name;
+  if (!provider.tier.empty()) {
+    node["tier"] = provider.tier;
+  }
+
+  nlohmann::json endpoints = nlohmann::json::object();
+  endpoints["openai"] =
+      provider.endpoints.openai.empty()
+          ? nlohmann::json(nullptr)
+          : nlohmann::json(provider.endpoints.openai);
+  endpoints["anthropic"] =
+      provider.endpoints.anthropic.empty()
+          ? nlohmann::json(nullptr)
+          : nlohmann::json(provider.endpoints.anthropic);
+  node["endpoints"] = std::move(endpoints);
+
+  nlohmann::json auth = nlohmann::json::object();
+  auth["type"] = provider.auth.type;
+  auth["env"] = provider.auth.env;
+  auth["key_url"] = provider.auth.key_url;
+  auth["signup"] = provider.auth.signup;
+  auth["card"] = provider.auth.card;
+  auth["phone"] = provider.auth.phone;
+  auth["anonymous"] = provider.auth.anonymous;
+  node["auth"] = std::move(auth);
+
+  node["url_params"] = provider.url_params;
+  node["limits"] = limits_to_json(provider.limits);
+
+  nlohmann::json models = nlohmann::json::array();
+  for (const auto& model : provider.models) {
+    nlohmann::json item = nlohmann::json::object();
+    item["id"] = model.id;
+    item["ctx"] = model.ctx;
+    item["tools"] = model.tools;
+    item["vision"] = model.vision;
+    if (!model.tier.empty()) {
+      item["tier"] = model.tier;
+    }
+    models.push_back(std::move(item));
+  }
+  node["models"] = std::move(models);
+
+  nlohmann::json trust = nlohmann::json::object();
+  trust["source"] = provider.trust.source;
+  trust["verified"] = provider.trust.verified;
+  trust["flags"] = provider.trust.flags;
+  node["trust"] = std::move(trust);
+
+  if (!provider.display_notes.empty()) {
+    node["display_notes"] = provider.display_notes;
+  }
+  if (!provider.enabled) {
+    node["enabled"] = provider.enabled;
+  }
+  if (provider.priority != 0) {
+    node["priority"] = provider.priority;
+  }
+  if (!provider.api_key_spec.empty()) {
+    node["api_key_spec"] = provider.api_key_spec;
+  }
+  return node;
+}
+
+nlohmann::json catalog_to_json(const CatalogDocument& catalog) {
+  nlohmann::json node = nlohmann::json::object();
+  node["schema_version"] = catalog.schema_version;
+  nlohmann::json providers = nlohmann::json::array();
+  for (const auto& provider : catalog.providers) {
+    providers.push_back(provider_to_json(provider));
+  }
+  node["providers"] = std::move(providers);
+  return node;
+}
+
+}  // namespace kantoku::catalog

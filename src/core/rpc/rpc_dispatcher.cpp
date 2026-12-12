@@ -9,6 +9,7 @@
 
 #include "core/mcp/mcp_manager.h"
 #include "core/recall/recall.h"
+#include "core/rpc/rpc_catalog.h"
 #include "core/rpc/rpc_util.h"
 #include "core/supervisor/runtime.h"
 #include "core/tools/builtin_tools.h"
@@ -596,6 +597,16 @@ RpcDispatcher::RpcDispatcher(RpcDispatcherOptions options)
   agent_ = options_.agent;
   default_session_id_ = options_.session_id;
 
+  const std::filesystem::path catalog_config_dir =
+      options_.catalog_config_dir.empty()
+          ? kantoku::catalog::default_config_dir()
+          : options_.catalog_config_dir;
+  catalog_ = std::make_unique<CatalogRpcService>(catalog_config_dir);
+  catalog_->set_event_sink(
+      [this](const std::string& type, nlohmann::json params) {
+        emit_event(type, std::move(params));
+      });
+
   std::string error;
   tasks_.initialize(&error);
 
@@ -809,6 +820,22 @@ void RpcDispatcher::register_methods() {
   // usage.*
   register_method("usage.get",
                   [this](const auto& p) { return usage_get(p); });
+
+  // catalog.*
+  register_method("catalog.list_loaders", [this](const auto& p) {
+    return catalog_list_loaders(p);
+  });
+  register_method("catalog.load",
+                  [this](const auto& p) { return catalog_load(p); });
+  register_method("catalog.commit",
+                  [this](const auto& p) { return catalog_commit(p); });
+  register_method("catalog.discard",
+                  [this](const auto& p) { return catalog_discard(p); });
+  register_method("catalog.open_definition", [this](const auto& p) {
+    return catalog_open_definition(p);
+  });
+  register_method("catalog.reload",
+                  [this](const auto& p) { return catalog_reload(p); });
 
   // approval.*
   register_method("approval.list",
@@ -2254,6 +2281,39 @@ nlohmann::json RpcDispatcher::usage_get(const nlohmann::json& params) {
           {"sessions", session_count},
           {"totals", usage_totals_to_json(totals)},
           {"byRole", std::move(by_role)}};
+}
+
+// ---------------------------------------------------------------------------
+// catalog.*
+// ---------------------------------------------------------------------------
+
+nlohmann::json RpcDispatcher::catalog_list_loaders(
+    const nlohmann::json& params) {
+  (void)params;
+  return catalog_->list_loaders();
+}
+
+nlohmann::json RpcDispatcher::catalog_load(const nlohmann::json& params) {
+  return catalog_->load(params);
+}
+
+nlohmann::json RpcDispatcher::catalog_commit(const nlohmann::json& params) {
+  return catalog_->commit(params);
+}
+
+nlohmann::json RpcDispatcher::catalog_discard(const nlohmann::json& params) {
+  return catalog_->discard(params);
+}
+
+nlohmann::json RpcDispatcher::catalog_open_definition(
+    const nlohmann::json& params) {
+  (void)params;
+  return catalog_->open_definition();
+}
+
+nlohmann::json RpcDispatcher::catalog_reload(const nlohmann::json& params) {
+  (void)params;
+  return catalog_->reload();
 }
 
 // ---------------------------------------------------------------------------

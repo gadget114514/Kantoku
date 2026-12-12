@@ -99,6 +99,7 @@ add_library(kantoku_core STATIC
   src/core/llm/openai_provider.cpp
   src/core/llm/anthropic_provider.cpp
   src/core/llm/model_catalog.cpp
+  src/core/llm/message_codec.cpp
   src/core/task/task.cpp
   src/core/task/task_verify.cpp
   src/core/task/task_markdown.cpp
@@ -111,6 +112,7 @@ add_library(kantoku_core STATIC
   src/core/rpc/rpc_protocol.cpp
   src/core/rpc/rpc_agent.cpp
   src/core/rpc/rpc_dispatcher.cpp
+  src/core/rpc/rpc_catalog.cpp
   src/core/rpc/rpc_server.cpp
   src/core/compaction/strategy.cpp
   src/core/compaction/pipeline.cpp
@@ -138,7 +140,7 @@ target_link_libraries(kantoku_core PUBLIC ${KANTOKU_JSON_TARGET})
 target_compile_features(kantoku_core PUBLIC cxx_std_20)
 target_compile_definitions(kantoku_core PUBLIC KANTOKU_VERSION="${PROJECT_VERSION}")
 if(WIN32)
-  target_link_libraries(kantoku_core PUBLIC winhttp advapi32)
+  target_link_libraries(kantoku_core PUBLIC winhttp advapi32 shell32)
 else()
   find_package(Threads REQUIRED)
   find_package(CURL REQUIRED)
@@ -172,6 +174,48 @@ if(KANTOKU_ENABLE_PTY)
     add_subdirectory(src/pty)
   endif()
 endif()
+
+# Catalog core is built as its own static library (with the platform layer it
+# needs) so it stays independent from concurrent work on kantoku_core.
+add_library(kantoku_catalog_core STATIC
+  ${KANTOKU_PLATFORM_SOURCES}
+  src/core/exec/text.cpp
+  src/core/catalog/catalog_schema.cpp
+  src/core/catalog/catalog_core_loader.cpp
+  src/core/catalog/catalog_core_store.cpp
+)
+target_include_directories(kantoku_catalog_core PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+target_link_libraries(kantoku_catalog_core PUBLIC ${KANTOKU_JSON_TARGET})
+target_compile_features(kantoku_catalog_core PUBLIC cxx_std_20)
+if(WIN32)
+  target_link_libraries(kantoku_catalog_core PUBLIC winhttp advapi32 shell32)
+else()
+  find_package(Threads REQUIRED)
+  find_package(CURL REQUIRED)
+  target_link_libraries(kantoku_catalog_core PUBLIC Threads::Threads CURL::libcurl)
+endif()
+
+# The RPC bridge exposes the catalog (catalog.* methods), so the core links the
+# catalog library. Both libraries bundle the same platform sources; the linker
+# only pulls one copy of each object.
+target_link_libraries(kantoku_core PUBLIC kantoku_catalog_core)
+
+# Dedicated catalog loader program for RitOnchain/awesome-free-ai-apis.
+# Links the catalog core only; never the GUI.
+add_library(awesome_free_ai_apis_adapter STATIC
+  tools/awesome-free-ai-apis/adapter.cpp
+)
+target_include_directories(awesome_free_ai_apis_adapter PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/tools/awesome-free-ai-apis"
+)
+target_link_libraries(awesome_free_ai_apis_adapter PUBLIC kantoku_catalog_core)
+
+add_executable(awesome-free-ai-apis
+  tools/awesome-free-ai-apis/main.cpp
+)
+target_link_libraries(awesome-free-ai-apis PRIVATE awesome_free_ai_apis_adapter)
 
 add_executable(kantoku-cli
   src/cli/main.cpp
@@ -280,7 +324,9 @@ add_executable(kantoku_rpc_tests
 target_link_libraries(kantoku_rpc_tests PRIVATE kantoku_core)
 target_compile_definitions(kantoku_rpc_tests PRIVATE
   KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/rpc-test-tmp"
+  KANTOKU_FAKE_LOADER_EXE="$<TARGET_FILE:kantoku_catalog_fake_loader>"
 )
+add_dependencies(kantoku_rpc_tests kantoku_catalog_fake_loader)
 add_test(NAME kantoku_rpc_tests COMMAND kantoku_rpc_tests)
 
 add_executable(kantoku_mcp_mock_server
@@ -350,3 +396,26 @@ target_compile_definitions(kantoku_tui_tests PRIVATE
   KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/tui-test-tmp"
 )
 add_test(NAME kantoku_tui_tests COMMAND kantoku_tui_tests)
+
+add_executable(kantoku_catalog_fake_loader
+  tests/catalog_fake_loader.cpp
+)
+
+add_executable(kantoku_catalog_core_tests
+  tests/test_catalog_core.cpp
+)
+target_link_libraries(kantoku_catalog_core_tests PRIVATE
+  kantoku_catalog_core
+  awesome_free_ai_apis_adapter
+)
+target_compile_definitions(kantoku_catalog_core_tests PRIVATE
+  KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/catalog-core-test-tmp"
+  KANTOKU_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  KANTOKU_FAKE_LOADER_EXE="$<TARGET_FILE:kantoku_catalog_fake_loader>"
+  KANTOKU_AWESOME_LOADER_EXE="$<TARGET_FILE:awesome-free-ai-apis>"
+)
+add_dependencies(kantoku_catalog_core_tests
+  kantoku_catalog_fake_loader
+  awesome-free-ai-apis
+)
+add_test(NAME kantoku_catalog_core_tests COMMAND kantoku_catalog_core_tests)

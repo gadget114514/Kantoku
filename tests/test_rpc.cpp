@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -640,6 +641,83 @@ void test_approvals_and_mcp(rpc::RpcDispatcher& dispatcher,
   CHECK(error_code(client.call("mcp.list")) == -32003);
 }
 
+void test_catalog_rpc() {
+#ifdef KANTOKU_FAKE_LOADER_EXE
+  Workspace ws = make_workspace("catalog");
+  rpc::RpcDispatcherOptions options = dispatcher_options(ws);
+  options.catalog_config_dir = ws.root / "config";
+  rpc::RpcDispatcher dispatcher(options);
+  RpcClient client(dispatcher);
+
+  const fs::path config_dir = ws.root / "config";
+  std::error_code code;
+  fs::create_directories(config_dir, code);
+  const fs::path loaders_path = config_dir / "catalog_loaders.json";
+  json defs = {{"schema_version", 1},
+               {"loaders", json::array({{{"name", "fake"},
+                                          {"program", KANTOKU_FAKE_LOADER_EXE},
+                                          {"args", {"--mode", "success"}},
+                                          {"enabled", true}}})}};
+  {
+    std::ofstream out(loaders_path, std::ios::binary | std::ios::trunc);
+    out << defs.dump(2) << "\n";
+  }
+
+  const json listed = result_of(client.call("catalog.list_loaders"));
+  CHECK(listed.value("ok", false));
+  CHECK(listed.at("loaders").size() == 1);
+  CHECK(listed.at("loaders").front().value("name", std::string()) == "fake");
+  CHECK(listed.at("loaders").front().value("providerCount", -1) == 0);
+
+  const json loaded = result_of(client.call("catalog.load", {{"names", {"fake"}}}));
+  CHECK(loaded.value("ok", false));
+  CHECK(loaded.at("results").size() == 1);
+  const json& first = loaded.at("results").front();
+  CHECK(first.value("ok", false));
+  CHECK(first.value("staged", false));
+  CHECK(first.at("diff").at("added").size() == 1);
+  CHECK(first.value("providerCount", -1) == 1);
+  CHECK(has_event(client.events(), "catalog.progress"));
+
+  const json committed =
+      result_of(client.call("catalog.commit", {{"names", {"fake"}}}));
+  CHECK(committed.value("ok", false));
+  CHECK(committed.at("committed").size() == 1);
+  CHECK(committed.value("providerCount", -1) == 1);
+
+  const json after_commit = result_of(client.call("catalog.list_loaders"));
+  CHECK(after_commit.value("providerCount", -1) == 1);
+  CHECK(after_commit.at("loaders").front().value("providerCount", -1) == 1);
+  CHECK(!after_commit.at("loaders").front().at("lastUpdated").is_null());
+
+  // Loading the unchanged catalog again yields an empty diff; discard drops
+  // the staged file without touching the live catalog.
+  const json again = result_of(client.call("catalog.load", {{"all", true}}));
+  CHECK(again.at("results").front().at("diff").at("added").empty());
+  const json discarded =
+      result_of(client.call("catalog.discard", {{"names", {"fake"}}}));
+  CHECK(discarded.at("discarded").size() == 1);
+
+  // A failing loader reports its stderr tail and keeps the old catalog.
+  defs["loaders"][0]["args"] = {"--mode", "fail"};
+  {
+    std::ofstream out(loaders_path, std::ios::binary | std::ios::trunc);
+    out << defs.dump(2) << "\n";
+  }
+  const json failed = result_of(client.call("catalog.load", {{"names", {"fake"}}}));
+  CHECK(!failed.value("ok", true));
+  CHECK(!failed.at("results").front().value("ok", true));
+  CHECK(failed.at("results")
+            .front()
+            .value("stderrTail", std::string())
+            .find("fake loader failure") != std::string::npos);
+
+  const json reloaded = result_of(client.call("catalog.reload"));
+  CHECK(reloaded.value("ok", false));
+  CHECK(reloaded.value("providerCount", -1) == 1);
+#endif
+}
+
 void test_event_pump() {
   Workspace ws = make_workspace("events");
   rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
@@ -765,6 +843,7 @@ int main() {
 
   test_full_jsonl_run();
   test_event_pump();
+  test_catalog_rpc();
 
   const int failures = kantoku_test::failures();
   if (failures != 0) {

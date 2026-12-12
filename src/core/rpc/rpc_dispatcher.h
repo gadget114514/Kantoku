@@ -41,10 +41,14 @@ namespace kantoku::rpc {
 using RpcNotificationSink = std::function<void(const nlohmann::json&)>;
 
 class RpcPtyService;
+class CatalogRpcService;
 
 struct RpcDispatcherOptions {
   std::filesystem::path workspace;
   std::filesystem::path data_dir;
+  // Directory holding catalog_loaders.json / catalog/ / providers.override.json.
+  // Empty selects the platform config dir (the normal GUI/CLI behavior).
+  std::filesystem::path catalog_config_dir;
   // Default session used when a request omits sessionId.
   std::string session_id;
   std::string model;
@@ -200,6 +204,13 @@ class RpcDispatcher {
 
   nlohmann::json usage_get(const nlohmann::json& params);
 
+  nlohmann::json catalog_list_loaders(const nlohmann::json& params);
+  nlohmann::json catalog_load(const nlohmann::json& params);
+  nlohmann::json catalog_commit(const nlohmann::json& params);
+  nlohmann::json catalog_discard(const nlohmann::json& params);
+  nlohmann::json catalog_open_definition(const nlohmann::json& params);
+  nlohmann::json catalog_reload(const nlohmann::json& params);
+
   nlohmann::json approval_list(const nlohmann::json& params);
   nlohmann::json approval_decide(const nlohmann::json& params);
 
@@ -229,6 +240,7 @@ class RpcDispatcher {
   recall::RecallService* recall_ = nullptr;
   IAgentService* agent_ = nullptr;
   std::unique_ptr<RpcPtyService> pty_;
+  std::unique_ptr<CatalogRpcService> catalog_;
 
   std::map<std::string, Handler> methods_;
   std::string default_session_id_;

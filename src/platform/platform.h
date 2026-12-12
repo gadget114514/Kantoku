@@ -25,6 +25,10 @@ Path resolve_data_dir(const Path& workspace);
 bool ensure_directory(const Path& path);
 bool path_exists(const Path& path);
 
+// Opens `path` with the OS default application (editor, file manager, ...).
+// Returns false and fills `error` when the request could not be started.
+bool open_in_default_app(const Path& path, std::string* error = nullptr);
+
 std::string os_name();
 
 class FileLock {

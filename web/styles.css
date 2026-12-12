@@ -3149,6 +3149,142 @@ button.solid.danger:hover:not(:disabled) {
   min-height: 340px;
 }
 
+.catalog-toolbar {
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.catalog-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 170px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  padding: 6px;
+}
+
+.catalog-loader-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 4px;
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+.catalog-loader-row:hover {
+  background: var(--panel-2);
+}
+
+.catalog-loader-name {
+  font-weight: 600;
+}
+
+.catalog-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.catalog-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 8px;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.catalog-progress-row.running {
+  color: var(--muted);
+}
+
+.catalog-progress-row.ok {
+  color: var(--ok);
+}
+
+.catalog-progress-row.failed {
+  color: var(--bad);
+}
+
+.catalog-results {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  max-height: 190px;
+  overflow-y: auto;
+}
+
+.catalog-result {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  padding: 6px 8px;
+  font-size: 12px;
+}
+
+.catalog-result.failed {
+  border-color: color-mix(in srgb, var(--bad) 50%, var(--border));
+}
+
+.catalog-result-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.catalog-result-actions {
+  display: flex;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.catalog-diff-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 6px;
+}
+
+.catalog-diff-title {
+  font-weight: 600;
+}
+
+.catalog-diff.added .catalog-diff-title {
+  color: var(--ok);
+}
+
+.catalog-diff.removed .catalog-diff-title {
+  color: var(--bad);
+}
+
+.catalog-diff.changed .catalog-diff-title {
+  color: var(--warn);
+}
+
+.catalog-diff-items {
+  color: var(--muted);
+  word-break: break-word;
+}
+
+.catalog-stderr {
+  margin: 6px 0 0;
+  padding: 6px;
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  max-height: 120px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
 .perm-tree {
   max-height: 340px;
   overflow-y: auto;

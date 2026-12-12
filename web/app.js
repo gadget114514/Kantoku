@@ -2013,7 +2013,14 @@ async function openSettingsDialog() {
     "aria-selected": "false",
     text: t("settings.tab.permissions", "Global File Permissions"),
   });
-  tabBar.append(providerTabBtn, autoTabBtn, permTabBtn);
+  const catalogTabBtn = h("button", {
+    type: "button",
+    class: "modal-tab",
+    role: "tab",
+    "aria-selected": "false",
+    text: t("settings.tab.catalog", "Catalog"),
+  });
+  tabBar.append(providerTabBtn, autoTabBtn, permTabBtn, catalogTabBtn);
 
   const providerSelect = h(
     "select",
@@ -2155,6 +2162,337 @@ async function openSettingsDialog() {
   });
   const permPanel = h("div", { class: "modal-form", hidden: true }, globalPermEditor.node);
 
+  // --- Catalog tab -------------------------------------------------------
+  const catalogList = h("div", { class: "catalog-list" });
+  const catalogProgress = h("div", { class: "catalog-progress", hidden: true });
+  const catalogResults = h("div", { class: "catalog-results" });
+  const catalogStatus = h("div", { class: "field-hint", text: "" });
+  const progressRows = new Map();
+  let catalogBusy = false;
+  const catalogButtons = [];
+  const catalogButton = (label, onClick) => {
+    const button = h("button", { type: "button", class: "ghost small", text: label, onClick });
+    catalogButtons.push(button);
+    return button;
+  };
+  const setCatalogBusy = (busy) => {
+    catalogBusy = busy;
+    for (const button of catalogButtons) button.disabled = busy;
+  };
+  const selectedCatalogNames = () =>
+    [...catalogList.querySelectorAll("input[type=checkbox][data-name]")]
+      .filter((input) => input.checked)
+      .map((input) => input.dataset.name);
+
+  const renderCatalogList = (data) => {
+    catalogList.replaceChildren();
+    const loaders = Array.isArray(data?.loaders) ? data.loaders : [];
+    if (loaders.length === 0) {
+      catalogList.append(
+        h("div", {
+          class: "field-hint",
+          text: t(
+            "settings.catalog.empty",
+            'No catalog loaders defined. Use "Open definition file" to add one.',
+          ),
+        }),
+      );
+    }
+    for (const loader of loaders) {
+      const last = loader.lastResult;
+      const badges = h(
+        "span",
+        { class: "catalog-badges" },
+        h("span", {
+          class: `badge${loader.enabled === false ? " muted" : ""}`,
+          text:
+            loader.enabled === false
+              ? t("settings.catalog.disabled", "disabled")
+              : t("settings.catalog.enabled", "enabled"),
+        }),
+        h("span", {
+          class: "badge",
+          text: `${loader.providerCount || 0} ${t("settings.catalog.providers", "providers")}`,
+        }),
+        loader.lastUpdated
+          ? h("span", {
+              class: "badge muted",
+              title: String(loader.lastUpdated),
+              text: relativeTime(loader.lastUpdated),
+            })
+          : h("span", {
+              class: "badge muted",
+              text: t("settings.catalog.never", "never loaded"),
+            }),
+        last
+          ? h("span", {
+              class: `badge${last.ok ? "" : " attention"}`,
+              title: last.error || "",
+              text: last.ok
+                ? t("settings.catalog.lastOk", "last: OK")
+                : t("settings.catalog.lastFailed", "last: failed"),
+            })
+          : null,
+      );
+      catalogList.append(
+        h(
+          "div",
+          { class: "catalog-loader-row" },
+          h("input", {
+            type: "checkbox",
+            checked: loader.enabled !== false,
+            dataset: { name: loader.name },
+          }),
+          h("span", { class: "catalog-loader-name", text: loader.name }),
+          badges,
+        ),
+      );
+    }
+    if (Array.isArray(data?.errors) && data.errors.length > 0) {
+      catalogList.append(
+        h("pre", { class: "catalog-stderr", text: data.errors.join("\n") }),
+      );
+    }
+    catalogStatus.textContent = `${data?.providerCount || 0} ${t(
+      "settings.catalog.mergedProviders",
+      "merged providers",
+    )} · ${data?.path || ""}`;
+  };
+
+  const refreshCatalog = async () => {
+    try {
+      renderCatalogList(await call("catalog.list_loaders"));
+    } catch (error) {
+      catalogStatus.textContent = describeError(error);
+    }
+  };
+
+  const diffBlock = (title, items, kind) => {
+    if (!Array.isArray(items) || items.length === 0) return null;
+    return h(
+      "div",
+      { class: `catalog-diff ${kind}` },
+      h("div", { class: "catalog-diff-title", text: `${title} (${items.length})` }),
+      h("div", { class: "catalog-diff-items", text: items.join(", ") }),
+    );
+  };
+
+  const removeCatalogResult = async (name, card, discard) => {
+    try {
+      const response = await call(
+        discard ? "catalog.discard" : "catalog.commit",
+        { names: [name] },
+      );
+      if (discard || response?.ok) {
+        card.remove();
+        showToast(
+          discard
+            ? `${t("settings.catalog.discarded", "Discarded")}: ${name}`
+            : `${t("settings.catalog.applied", "Applied")}: ${name}`,
+        );
+      } else {
+        showToast(
+          response?.failed?.[0]?.error || response?.reloadError || "Commit failed",
+          { kind: "error" },
+        );
+      }
+      await refreshCatalog();
+    } catch (error) {
+      showToast(describeError(error), { kind: "error" });
+    }
+  };
+
+  const renderCatalogResults = (response) => {
+    catalogResults.replaceChildren();
+    const results = Array.isArray(response?.results) ? response.results : [];
+    for (const result of results) {
+      const actions = h("span", { class: "catalog-result-actions" });
+      if (result.ok && result.staged) {
+        actions.append(
+          h("button", {
+            type: "button",
+            class: "primary small",
+            text: t("settings.catalog.apply", "Apply"),
+            onClick: () => removeCatalogResult(result.name, card, false),
+          }),
+          h("button", {
+            type: "button",
+            class: "ghost small",
+            text: t("settings.catalog.discard", "Discard"),
+            onClick: () => removeCatalogResult(result.name, card, true),
+          }),
+        );
+      }
+      const card = h(
+        "div",
+        { class: `catalog-result ${result.ok ? "ok" : "failed"}` },
+        h(
+          "div",
+          { class: "catalog-result-head" },
+          h("span", { class: "catalog-loader-name", text: result.name }),
+          h("span", {
+            class: `badge${result.ok ? "" : " attention"}`,
+            text: result.ok
+              ? `${result.providerCount || 0} ${t("settings.catalog.providers", "providers")}`
+              : t("settings.catalog.failed", "failed"),
+          }),
+          actions,
+        ),
+        result.ok
+          ? h(
+              "div",
+              { class: "catalog-diff-list" },
+              diffBlock(t("settings.catalog.diff.added", "Added"), result.diff?.added, "added") ||
+                null,
+              diffBlock(t("settings.catalog.diff.removed", "Removed"), result.diff?.removed, "removed") ||
+                null,
+              diffBlock(
+                t("settings.catalog.diff.changed", "Changed limits"),
+                result.diff?.changedLimits,
+                "changed",
+              ) ||
+                null,
+              (result.diff?.added || []).length === 0 &&
+                (result.diff?.removed || []).length === 0 &&
+                (result.diff?.changedLimits || []).length === 0
+                ? h("div", {
+                    class: "field-hint",
+                    text: t("settings.catalog.noChanges", "No changes"),
+                  })
+                : null,
+            )
+          : h(
+              "div",
+              { class: "catalog-failure" },
+              h("div", { text: result.error || t("settings.catalog.failed", "failed") }),
+              result.stderrTail
+                ? h("pre", {
+                    class: "catalog-stderr",
+                    text: t("settings.catalog.stderr", "stderr (tail)") + "\n" + result.stderrTail,
+                  })
+                : null,
+            ),
+      );
+      catalogResults.append(card);
+    }
+  };
+
+  const runCatalogLoad = async (all) => {
+    if (catalogBusy) return;
+    const names = selectedCatalogNames();
+    if (!all && names.length === 0) {
+      showToast(t("settings.catalog.selectFirst", "Select at least one loader"));
+      return;
+    }
+    setCatalogBusy(true);
+    progressRows.clear();
+    catalogProgress.replaceChildren();
+    catalogProgress.hidden = false;
+    catalogResults.replaceChildren();
+    try {
+      const response = await call(
+        "catalog.load",
+        all ? { all: true } : { names },
+      );
+      renderCatalogResults(response);
+      if (Array.isArray(response?.unknown) && response.unknown.length > 0) {
+        showToast(
+          `${t("settings.catalog.unknown", "Unknown loader")}: ${response.unknown.join(", ")}`,
+          { kind: "error" },
+        );
+      }
+    } catch (error) {
+      showToast(describeError(error), { kind: "error" });
+    } finally {
+      setCatalogBusy(false);
+      await refreshCatalog();
+    }
+  };
+
+  const handleCatalogProgress = (params) => {
+    const name = String(params?.name || "");
+    if (!name) return;
+    catalogProgress.hidden = false;
+    let row = progressRows.get(name);
+    if (!row) {
+      row = h("div", { class: "catalog-progress-row" });
+      progressRows.set(name, row);
+      catalogProgress.append(row);
+    }
+    const index = Number(params.index) || 0;
+    const total = Number(params.total) || 0;
+    if (params.state === "running") {
+      row.className = "catalog-progress-row running";
+      row.textContent = `${name}: ${t("settings.catalog.loading", "loading…")} (${index}/${total})`;
+    } else {
+      row.className = `catalog-progress-row ${params.ok ? "ok" : "failed"}`;
+      row.textContent = `${name}: ${
+        params.ok
+          ? t("settings.catalog.done", "done")
+          : params.error || t("settings.catalog.failed", "failed")
+      }`;
+    }
+  };
+  const unsubscribeCatalogProgress = rpc.on("catalog.progress", handleCatalogProgress);
+
+  const catalogToolbar = h(
+    "div",
+    { class: "field-row catalog-toolbar" },
+    catalogButton(
+      t("settings.catalog.loadSelected", "Load selected"),
+      () => runCatalogLoad(false),
+    ),
+    catalogButton(
+      t("settings.catalog.loadAll", "Load all"),
+      () => runCatalogLoad(true),
+    ),
+    catalogButton(
+      t("settings.catalog.openDefinition", "Open definition file"),
+      async () => {
+        try {
+          const response = await call("catalog.open_definition");
+          showToast(
+            response?.ok
+              ? `${t("settings.catalog.opened", "Opened")}: ${response.path}`
+              : response?.error || "Failed to open definition file",
+            { kind: response?.ok ? "info" : "error" },
+          );
+        } catch (error) {
+          showToast(describeError(error), { kind: "error" });
+        }
+      },
+    ),
+    catalogButton(t("settings.catalog.reload", "Reload"), async () => {
+      try {
+        const response = await call("catalog.reload");
+        if (!response?.ok) {
+          showToast(response?.error || "Reload failed", { kind: "error" });
+        }
+        await refreshCatalog();
+      } catch (error) {
+        showToast(describeError(error), { kind: "error" });
+      }
+    }),
+  );
+
+  const catalogPanel = h(
+    "div",
+    { class: "modal-form", hidden: true },
+    h("div", {
+      class: "field-hint",
+      text: t(
+        "settings.catalog.hint",
+        "Catalog loaders fetch and normalize provider lists. Loading only stages a diff; Apply commits it and reloads the merged catalog.",
+      ),
+    }),
+    catalogToolbar,
+    catalogList,
+    catalogProgress,
+    catalogResults,
+    catalogStatus,
+  );
+
+
   const setActiveTab = (which) => {
     providerTabBtn.classList.toggle("active", which === "provider");
     providerTabBtn.setAttribute("aria-selected", String(which === "provider"));
@@ -2162,15 +2500,22 @@ async function openSettingsDialog() {
     autoTabBtn.setAttribute("aria-selected", String(which === "auto"));
     permTabBtn.classList.toggle("active", which === "perm");
     permTabBtn.setAttribute("aria-selected", String(which === "perm"));
+    catalogTabBtn.classList.toggle("active", which === "catalog");
+    catalogTabBtn.setAttribute("aria-selected", String(which === "catalog"));
     providerPanel.hidden = which !== "provider";
     autoPanel.hidden = which !== "auto";
     permPanel.hidden = which !== "perm";
+    catalogPanel.hidden = which !== "catalog";
   };
   providerTabBtn.addEventListener("click", () => setActiveTab("provider"));
   autoTabBtn.addEventListener("click", () => setActiveTab("auto"));
   permTabBtn.addEventListener("click", () => setActiveTab("perm"));
+  catalogTabBtn.addEventListener("click", () => {
+    setActiveTab("catalog");
+    refreshCatalog();
+  });
 
-  const body = h("div", {}, tabBar, providerPanel, autoPanel, permPanel);
+  const body = h("div", {}, tabBar, providerPanel, autoPanel, permPanel, catalogPanel);
   const modal = openModal({
     title: "Global Settings",
     subtitle: current.apiKeyResolved
@@ -2179,6 +2524,7 @@ async function openSettingsDialog() {
     width: "min(740px, 92vw)",
     className: "settings-modal",
     body,
+    onClose: () => unsubscribeCatalogProgress(),
     actions: [
       { label: "Cancel", className: "ghost small", onSelect: () => modal.close("cancel") },
       {

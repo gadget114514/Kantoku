@@ -1,6 +1,7 @@
 #include "platform/platform.h"
 
 #include <windows.h>
+#include <shellapi.h>
 #include <wincred.h>
 #include <winhttp.h>
 
@@ -340,6 +341,20 @@ bool ensure_directory(const Path& path) {
 bool path_exists(const Path& path) {
   std::error_code ec;
   return std::filesystem::exists(path, ec);
+}
+
+bool open_in_default_app(const Path& path, std::string* error) {
+  const HINSTANCE result = ShellExecuteW(nullptr, L"open", path.c_str(),
+                                         nullptr, nullptr, SW_SHOWNORMAL);
+  const auto code = reinterpret_cast<INT_PTR>(result);
+  if (code > 32) {
+    return true;
+  }
+  if (error != nullptr) {
+    *error = "failed to open " + path_to_utf8(path) + " (ShellExecute error " +
+             std::to_string(code) + ")";
+  }
+  return false;
 }
 
 std::string os_name() { return "windows"; }

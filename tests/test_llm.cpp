@@ -6,6 +6,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "core/llm/message_codec.h"
 #include "core/llm/model_catalog.h"
 #include "core/llm/provider.h"
 #include "core/llm/sse.h"
@@ -14,15 +15,22 @@
 namespace {
 
 using kantoku::llm::AbortPredicate;
+using kantoku::llm::CodecOptions;
+using kantoku::llm::ContentBlock;
+using kantoku::llm::ContentBlockType;
 using kantoku::llm::EventCallback;
 using kantoku::llm::LlmEvent;
 using kantoku::llm::LlmEventType;
+using kantoku::llm::LlmMessage;
 using kantoku::llm::LlmRequest;
 using kantoku::llm::ProviderConfig;
 using kantoku::llm::ProviderKind;
 using kantoku::llm::StreamStatus;
 using kantoku::llm::ToolCall;
 using kantoku::llm::Usage;
+using kantoku::llm::normalize_tool_id;
+using kantoku::llm::to_anthropic_messages;
+using kantoku::llm::to_openai_messages;
 using kantoku::platform::HttpRequest;
 using kantoku::platform::HttpResponse;
 
@@ -114,6 +122,40 @@ LlmRequest basic_request() {
   request.system = "You are a test.";
   request.messages.push_back({"user", "hello", {}, {}});
   return request;
+}
+
+ContentBlock text_block(std::string text) {
+  ContentBlock block;
+  block.type = ContentBlockType::Text;
+  block.text = std::move(text);
+  return block;
+}
+
+ContentBlock tool_use_block(std::string id, std::string name,
+                            nlohmann::json input) {
+  ContentBlock block;
+  block.type = ContentBlockType::ToolUse;
+  block.id = std::move(id);
+  block.name = std::move(name);
+  block.input = std::move(input);
+  return block;
+}
+
+ContentBlock tool_result_block(std::string tool_use_id, std::string content,
+                               bool is_error = false) {
+  ContentBlock block;
+  block.type = ContentBlockType::ToolResult;
+  block.tool_use_id = std::move(tool_use_id);
+  block.text = std::move(content);
+  block.is_error = is_error;
+  return block;
+}
+
+LlmMessage block_message(std::string role, std::vector<ContentBlock> blocks) {
+  LlmMessage message;
+  message.role = std::move(role);
+  message.blocks = std::move(blocks);
+  return message;
 }
 
 struct Collected {
@@ -552,6 +594,260 @@ void test_opencode_api_key_and_model_prefix() {
   kantoku_test::set_env("OPENCODE_API_KEY", "");
 }
 
+void test_codec_openai_tool_roundtrip() {
+  std::vector<LlmMessage> messages;
+  messages.push_back({"user", "hi", "", "", {}});
+  messages.push_back(block_message(
+      "assistant", {text_block("calling"),
+                    tool_use_block("call_1", "lookup", {{"q", "tokyo"}})}));
+  messages.push_back(
+      block_message("tool", {tool_result_block("call_1", "found it")}));
+
+  const nlohmann::json out =
+      to_openai_messages("sys", messages, CodecOptions{});
+  CHECK_EQ(out.size(), std::size_t{4});
+  if (out.size() != 4) {
+    return;
+  }
+  CHECK_EQ(out[0].at("role").get<std::string>(), std::string("system"));
+  CHECK_EQ(out[0].at("content").get<std::string>(), std::string("sys"));
+  CHECK_EQ(out[1].at("role").get<std::string>(), std::string("user"));
+  CHECK_EQ(out[1].at("content").get<std::string>(), std::string("hi"));
+  CHECK_EQ(out[2].at("role").get<std::string>(), std::string("assistant"));
+  CHECK_EQ(out[2].at("content").get<std::string>(), std::string("calling"));
+  CHECK_EQ(out[2].at("tool_calls").size(), std::size_t{1});
+  if (out[2].at("tool_calls").size() == 1) {
+    const auto& call = out[2].at("tool_calls")[0];
+    CHECK_EQ(call.at("id").get<std::string>(), std::string("call_1"));
+    CHECK_EQ(call.at("type").get<std::string>(), std::string("function"));
+    CHECK_EQ(call.at("function").at("name").get<std::string>(),
+             std::string("lookup"));
+    CHECK_EQ(call.at("function").at("arguments").get<std::string>(),
+             std::string("{\"q\":\"tokyo\"}"));
+  }
+  CHECK_EQ(out[3].at("role").get<std::string>(), std::string("tool"));
+  CHECK_EQ(out[3].at("tool_call_id").get<std::string>(), std::string("call_1"));
+  CHECK_EQ(out[3].at("content").get<std::string>(), std::string("found it"));
+}
+
+void test_codec_anthropic_tool_result_and_merge() {
+  std::vector<LlmMessage> messages;
+  messages.push_back({"user", "hi", "", "", {}});
+  messages.push_back(block_message(
+      "assistant", {text_block("checking"),
+                    tool_use_block("toolu_1", "search", {{"q", "x"}})}));
+  messages.push_back(
+      block_message("tool", {tool_result_block("toolu_1", "result")}));
+  messages.push_back({"user", "thanks", "", "", {}});
+
+  const nlohmann::json out = to_anthropic_messages(messages, CodecOptions{});
+  CHECK_EQ(out.size(), std::size_t{3});
+  if (out.size() != 3) {
+    return;
+  }
+  CHECK_EQ(out[0].at("role").get<std::string>(), std::string("user"));
+  CHECK_EQ(out[0].at("content").get<std::string>(), std::string("hi"));
+  CHECK_EQ(out[1].at("role").get<std::string>(), std::string("assistant"));
+  CHECK_EQ(out[1].at("content").size(), std::size_t{2});
+  if (out[1].at("content").size() == 2) {
+    CHECK_EQ(out[1].at("content")[0].at("type").get<std::string>(),
+             std::string("text"));
+    CHECK_EQ(out[1].at("content")[1].at("type").get<std::string>(),
+             std::string("tool_use"));
+    CHECK_EQ(out[1].at("content")[1].at("id").get<std::string>(),
+             std::string("toolu_1"));
+  }
+  CHECK_EQ(out[2].at("role").get<std::string>(), std::string("user"));
+  CHECK_EQ(out[2].at("content").size(), std::size_t{2});
+  if (out[2].at("content").size() == 2) {
+    CHECK_EQ(out[2].at("content")[0].at("type").get<std::string>(),
+             std::string("tool_result"));
+    CHECK_EQ(out[2].at("content")[0].at("tool_use_id").get<std::string>(),
+             std::string("toolu_1"));
+    CHECK_EQ(out[2].at("content")[1].at("type").get<std::string>(),
+             std::string("text"));
+    CHECK_EQ(out[2].at("content")[1].at("text").get<std::string>(),
+             std::string("thanks"));
+  }
+}
+
+void test_codec_orphan_tool_use_repair() {
+  std::vector<LlmMessage> messages;
+  messages.push_back({"user", "go", "", "", {}});
+  messages.push_back(
+      block_message("assistant", {tool_use_block("call_9", "do", {})}));
+
+  const nlohmann::json openai =
+      to_openai_messages("", messages, CodecOptions{});
+  CHECK_EQ(openai.size(), std::size_t{3});
+  if (openai.size() == 3) {
+    CHECK_EQ(openai[2].at("role").get<std::string>(), std::string("tool"));
+    CHECK_EQ(openai[2].at("tool_call_id").get<std::string>(),
+             std::string("call_9"));
+    CHECK_EQ(openai[2].at("content").get<std::string>(),
+             std::string("(no result: interrupted)"));
+  }
+
+  const nlohmann::json anthropic =
+      to_anthropic_messages(messages, CodecOptions{});
+  CHECK_EQ(anthropic.size(), std::size_t{3});
+  if (anthropic.size() == 3) {
+    CHECK_EQ(anthropic[2].at("role").get<std::string>(), std::string("user"));
+    const auto& block = anthropic[2].at("content")[0];
+    CHECK_EQ(block.at("type").get<std::string>(), std::string("tool_result"));
+    CHECK_EQ(block.at("is_error").get<bool>(), true);
+    CHECK_EQ(block.at("content").get<std::string>(),
+             std::string("(no result: interrupted)"));
+  }
+
+  messages.push_back(
+      block_message("tool", {tool_result_block("call_9", "done")}));
+  const nlohmann::json repaired =
+      to_openai_messages("", messages, CodecOptions{});
+  CHECK_EQ(repaired.size(), std::size_t{3});
+}
+
+void test_codec_flatten_tools() {
+  std::vector<LlmMessage> messages;
+  messages.push_back({"user", "go", "", "", {}});
+  messages.push_back(block_message(
+      "assistant", {tool_use_block("call_1", "lookup", {{"q", "tokyo"}})}));
+  messages.push_back(
+      block_message("tool", {tool_result_block("call_1", "done")}));
+
+  CodecOptions options;
+  options.flatten_tools = true;
+
+  const nlohmann::json openai = to_openai_messages("", messages, options);
+  CHECK_EQ(openai.size(), std::size_t{3});
+  if (openai.size() == 3) {
+    CHECK(!openai[1].contains("tool_calls"));
+    CHECK_EQ(openai[1].at("content").get<std::string>(),
+             std::string("[tool_call name=lookup id=call_1] {\"q\":\"tokyo\"}"));
+    CHECK_EQ(openai[2].at("role").get<std::string>(), std::string("user"));
+    CHECK_EQ(openai[2].at("content").get<std::string>(),
+             std::string("[tool_result id=call_1] done"));
+  }
+
+  const nlohmann::json anthropic = to_anthropic_messages(messages, options);
+  CHECK_EQ(anthropic.size(), std::size_t{3});
+  if (anthropic.size() == 3) {
+    CHECK_EQ(anthropic[1].at("content").get<std::string>(),
+             std::string("[tool_call name=lookup id=call_1] {\"q\":\"tokyo\"}"));
+    CHECK_EQ(anthropic[2].at("content").get<std::string>(),
+             std::string("[tool_result id=call_1] done"));
+  }
+}
+
+bool valid_tool_id(const std::string& id) {
+  if (id.empty() || id.size() > 64) {
+    return false;
+  }
+  return std::all_of(id.begin(), id.end(), [](char value) {
+    return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z') ||
+           (value >= '0' && value <= '9') || value == '_' || value == '-';
+  });
+}
+
+void test_codec_tool_id_normalization() {
+  CHECK_EQ(normalize_tool_id("abc_DEF-123"), std::string("abc_DEF-123"));
+
+  const std::string dotted = normalize_tool_id("call.1");
+  CHECK(valid_tool_id(dotted));
+  CHECK(dotted != std::string("call.1"));
+  CHECK_EQ(dotted, normalize_tool_id("call.1"));
+
+  const std::string long_id(100, 'a');
+  const std::string truncated = normalize_tool_id(long_id);
+  CHECK(valid_tool_id(truncated));
+  CHECK_EQ(truncated.size(), std::size_t{64});
+  CHECK_EQ(truncated.rfind(std::string(47, 'a'), 0), std::size_t{0});
+  CHECK(normalize_tool_id(long_id + "b") != truncated);
+
+  CHECK(valid_tool_id(normalize_tool_id("")));
+  CHECK(normalize_tool_id("a.b") != normalize_tool_id("a/b"));
+}
+
+void test_codec_legacy_messages_unchanged() {
+  const std::vector<LlmMessage> messages = {
+      {"user", "hello", "", "", {}},
+      {"assistant", "world", "", "", {}},
+  };
+
+  const nlohmann::json openai =
+      to_openai_messages("sys", messages, CodecOptions{});
+  const nlohmann::json expected_openai = nlohmann::json::array(
+      {{{"role", "system"}, {"content", "sys"}},
+       {{"role", "user"}, {"content", "hello"}},
+       {{"role", "assistant"}, {"content", "world"}}});
+  CHECK(openai == expected_openai);
+
+  const nlohmann::json anthropic =
+      to_anthropic_messages(messages, CodecOptions{});
+  const nlohmann::json expected_anthropic = nlohmann::json::array(
+      {{{"role", "user"}, {"content", "hello"}},
+       {{"role", "assistant"}, {"content", "world"}}});
+  CHECK(anthropic == expected_anthropic);
+
+  const std::vector<LlmMessage> legacy_tool = {{"tool", "42", "", "call_1", {}}};
+  const nlohmann::json tool_openai =
+      to_openai_messages("", legacy_tool, CodecOptions{});
+  CHECK_EQ(tool_openai.size(), std::size_t{1});
+  if (tool_openai.size() == 1) {
+    CHECK_EQ(tool_openai[0].at("role").get<std::string>(), std::string("tool"));
+    CHECK_EQ(tool_openai[0].at("tool_call_id").get<std::string>(),
+             std::string("call_1"));
+    CHECK_EQ(tool_openai[0].at("content").get<std::string>(),
+             std::string("42"));
+  }
+  const nlohmann::json tool_anthropic =
+      to_anthropic_messages(legacy_tool, CodecOptions{});
+  CHECK_EQ(tool_anthropic.size(), std::size_t{1});
+  if (tool_anthropic.size() == 1) {
+    CHECK_EQ(tool_anthropic[0].at("role").get<std::string>(),
+             std::string("user"));
+    CHECK_EQ(tool_anthropic[0].at("content")[0].at("type").get<std::string>(),
+             std::string("tool_result"));
+  }
+}
+
+void test_codec_image_and_thinking() {
+  ContentBlock image;
+  image.type = ContentBlockType::Image;
+  image.media_type = "image/png";
+  image.data = "aGVsbG8=";
+
+  ContentBlock thinking;
+  thinking.type = ContentBlockType::Thinking;
+  thinking.text = "hidden";
+
+  const LlmMessage message =
+      block_message("user", {text_block("see"), image, thinking});
+
+  const nlohmann::json openai =
+      to_openai_messages("", {message}, CodecOptions{});
+  CHECK_EQ(openai.size(), std::size_t{1});
+  if (openai.size() == 1) {
+    CHECK(openai[0].at("content").is_array());
+    CHECK_EQ(openai[0].at("content").size(), std::size_t{2});
+    if (openai[0].at("content").size() == 2) {
+      CHECK_EQ(openai[0].at("content")[1].at("image_url").at("url").get<std::string>(),
+               std::string("data:image/png;base64,aGVsbG8="));
+    }
+  }
+
+  const nlohmann::json anthropic =
+      to_anthropic_messages({message}, CodecOptions{});
+  CHECK_EQ(anthropic.size(), std::size_t{1});
+  if (anthropic.size() == 1) {
+    CHECK_EQ(anthropic[0].at("content").size(), std::size_t{2});
+    if (anthropic[0].at("content").size() == 2) {
+      CHECK_EQ(anthropic[0].at("content")[1].at("source").at("media_type").get<std::string>(),
+               std::string("image/png"));
+    }
+  }
+}
+
 }  // namespace
 
 int run_llm_tests() {
@@ -565,6 +861,13 @@ int run_llm_tests() {
   test_model_list_fetch();
   test_api_keys();
   test_opencode_api_key_and_model_prefix();
+  test_codec_openai_tool_roundtrip();
+  test_codec_anthropic_tool_result_and_merge();
+  test_codec_orphan_tool_use_repair();
+  test_codec_flatten_tools();
+  test_codec_tool_id_normalization();
+  test_codec_legacy_messages_unchanged();
+  test_codec_image_and_thinking();
   return kantoku_test::failures();
 }
 
