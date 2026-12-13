@@ -169,9 +169,9 @@
 
       <main class="pane pane-center" id="pane-center">
         <div class="pane-head chat-head">
-          <span class="tab active static">Chat</span>
           <span class="chat-title" id="chat-title">No session selected</span>
           <span class="chat-meta" id="chat-meta"></span>
+          <span class="chat-usage" id="chat-usage" hidden></span>
         </div>
         <div class="chat-timeline" id="chat-timeline" tabindex="0" aria-label="Conversation timeline"></div>
         <div class="composer">
@@ -179,6 +179,14 @@
           <div class="history-menu" id="history-menu" role="listbox" aria-label="Input history" hidden></div>
           <div class="composer-attachments" id="composer-attachments" hidden></div>
           <div class="composer-harness">
+            <button
+              type="button"
+              class="harness-pill mode-pill"
+              id="mode-pill"
+              title="Toggle Build/Plan mode (Tab)"
+            >
+              Build
+            </button>
             <button
               type="button"
               class="harness-pill"

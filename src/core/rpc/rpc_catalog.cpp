@@ -11,6 +11,8 @@
 #include <sstream>
 #include <utility>
 
+#include "core/catalog/builtin_providers.h"
+#include "core/catalog/default_catalog_loaders.h"
 #include "core/exec/process.h"
 #include "core/exec/text.h"
 #include "core/llm/model_catalog.h"
@@ -94,7 +96,9 @@ bool write_json_atomic(const std::filesystem::path& path,
       }
       return false;
     }
-    out << document.dump(2) << "\n";
+    out << document.dump(2, ' ', false,
+                         nlohmann::json::error_handler_t::replace)
+        << "\n";
   }
 #ifdef _WIN32
   if (MoveFileExW(temp.c_str(), path.c_str(),
@@ -427,57 +431,37 @@ bool matches_filter(const nlohmann::json& provider,
 // Merged provider list (built-in providers + imported catalog providers)
 // ---------------------------------------------------------------------------
 
-struct BuiltinProviderDef {
-  const char* id;
-  const char* label;
-  const char* kind;  // openai | anthropic
-  const char* base_url;
-  const char* api_key_spec;
-  std::vector<const char*> models;
-};
+const catalog::CatalogProvider* find_builtin_provider(
+    const std::vector<catalog::CatalogProvider>& providers,
+    std::string_view id) {
+  for (const auto& provider : providers) {
+    if (provider.id == id) {
+      return &provider;
+    }
+  }
+  return nullptr;
+}
 
-const std::vector<BuiltinProviderDef>& builtin_provider_defs() {
-  static const std::vector<BuiltinProviderDef> defs = {
-      {"opencode", "opencode", "openai", "https://opencode.ai/zen/v1",
-       "opencode:opencode",
-       {"subq-savant-1.4-free", "deepseek-v4.1-flash",
-        "iceman-contributor-free", "big-pickle", "mimo-v2.6-flash-free",
-        "deepseek-v4.1-flash-free"}},
-      {"opencode-go", "opencode-go", "openai",
-       "https://opencode.ai/zen/go/v1", "opencode:opencode-go",
-       {"deepseek-v4.1-flash", "iceman-contributor-free"}},
-      {"openai", "openai", "openai", "https://api.openai.com/v1",
-       "env:OPENAI_API_KEY", {"gpt-4o-mini", "gpt-4o"}},
-      {"anthropic", "anthropic", "anthropic", "https://api.anthropic.com",
-       "env:ANTHROPIC_API_KEY", {"claude-sonnet-4-5", "claude-opus-4-1"}},
-  };
-  return defs;
+// The JSON may omit api_key_spec; derive the equivalent reference from auth.
+std::string builtin_api_key_spec(const catalog::CatalogProvider& provider) {
+  if (!provider.api_key_spec.empty()) {
+    return provider.api_key_spec;
+  }
+  if (provider.auth.anonymous) {
+    return {};
+  }
+  if (!provider.auth.env.empty()) {
+    return "env:" + provider.auth.env;
+  }
+  return "key:" + provider.id;
 }
 
 std::optional<catalog::CatalogProvider> builtin_as_catalog_provider(
+    const std::vector<catalog::CatalogProvider>& providers,
     std::string_view id) {
-  for (const auto& def : builtin_provider_defs()) {
-    if (id != def.id) continue;
-    catalog::CatalogProvider p;
-    p.id = def.id;
-    p.name = def.label;
-    if (std::string_view(def.kind) == "anthropic") {
-      p.endpoints.anthropic = def.base_url;
-    } else {
-      p.endpoints.openai = def.base_url;
-    }
-    const std::string_view spec(def.api_key_spec);
-    if (spec.rfind("env:", 0) == 0) {
-      p.auth.env = std::string(spec.substr(4));
-    } else if (spec.rfind("opencode", 0) == 0) {
-      p.auth.env = "OPENCODE_API_KEY";
-    }
-    for (const char* m : def.models) {
-      catalog::CatalogModel cm;
-      cm.id = m;
-      p.models.push_back(std::move(cm));
-    }
-    return p;
+  if (const catalog::CatalogProvider* def =
+          find_builtin_provider(providers, id)) {
+    return *def;
   }
   return std::nullopt;
 }
@@ -557,7 +541,7 @@ nlohmann::json free_models_to_json(
   return list;
 }
 
-nlohmann::json builtin_entry_json(const BuiltinProviderDef& def,
+nlohmann::json builtin_entry_json(const catalog::CatalogProvider& def,
                                   const std::string& api_key_spec,
                                   bool resolved,
                                   const std::string& configured_model) {
@@ -580,15 +564,31 @@ nlohmann::json builtin_entry_json(const BuiltinProviderDef& def,
                       {"free", "unknown"},
                       {"pricing", nullptr}});
   };
+  const auto push_model_entry = [&models](const catalog::CatalogModel& model) {
+    for (const auto& existing : models) {
+      if (existing.value("id", std::string()) == model.id) {
+        return;
+      }
+    }
+    models.push_back(
+        {{"id", model.id},
+         {"context", model.ctx},
+         {"tools", model.tools},
+         {"vision", model.vision},
+         {"free", model.free.empty()
+                      ? std::string("unknown")
+                      : model.free},
+         {"pricing", pricing_json(model.pricing)}});
+  };
   push_model(configured_model);
-  for (const char* model : def.models) {
-    push_model(model);
+  for (const auto& model : def.models) {
+    push_model_entry(model);
   }
   return {
       {"id", def.id},
-      {"label", def.label},
-      {"kind", def.kind},
-      {"baseUrl", def.base_url},
+      {"label", def.name.empty() ? def.id : def.name},
+      {"kind", provider_kind(def)},
+      {"baseUrl", provider_endpoint(def)},
       {"models", std::move(models)},
       {"apiKeySpec", api_key_spec},
       {"origin", "builtin"},
@@ -596,6 +596,7 @@ nlohmann::json builtin_entry_json(const BuiltinProviderDef& def,
       {"auth",
        {{"kind", auth_kind},
         {"status", status},
+        {"keyUrl", def.auth.key_url},
         {"setupHint", auth_setup_hint(auth_kind, api_key_spec)}}},
       {"free", "unknown"},
       {"usable", resolved},
@@ -812,40 +813,46 @@ nlohmann::json tool_definition(const std::string& kind) {
 }
 
 std::vector<std::pair<std::string, std::string>> request_headers(
-    const std::string& kind, const std::string& key) {
+    const std::string& kind, const std::string& key,
+    const catalog::CatalogProvider* provider = nullptr,
+    std::string_view session_id = {}) {
   std::vector<std::pair<std::string, std::string>> headers;
   headers.emplace_back("Content-Type", "application/json");
-  if (key.empty()) {
-    return headers;
-  }
   if (kind == "anthropic") {
-    headers.emplace_back("x-api-key", key);
+    if (!key.empty()) {
+      headers.emplace_back("x-api-key", key);
+    }
     headers.emplace_back("anthropic-version", "2023-06-01");
-  } else {
+  } else if (!key.empty()) {
     headers.emplace_back("Authorization", "Bearer " + key);
+  }
+  if (provider != nullptr) {
+    for (const auto& [name, value] : provider->headers) {
+      headers.emplace_back(
+          name, llm::resolve_header_template(value, session_id,
+                                             "kantoku-default"));
+    }
   }
   return headers;
 }
 
 }  // namespace
 
-bool is_builtin_provider_id(std::string_view id) {
-  for (const auto& def : builtin_provider_defs()) {
-    if (id == def.id) {
-      return true;
-    }
-  }
-  return false;
-}
-
 CatalogRpcService::CatalogRpcService(CatalogRpcOptions options)
     : options_(std::move(options)) {
+  std::vector<std::string> warnings;
+  builtin_providers_ =
+      catalog::load_builtin_providers(options_.config_dir, &warnings);
   if (options_.http != nullptr) {
     http_ = options_.http;
   } else {
     owned_http_ = platform::make_http_client();
     http_ = owned_http_.get();
   }
+}
+
+bool CatalogRpcService::is_builtin_provider_id(std::string_view id) const {
+  return find_builtin_provider(builtin_providers_, id) != nullptr;
 }
 
 CatalogRpcService::~CatalogRpcService() {
@@ -864,6 +871,19 @@ void CatalogRpcService::set_event_sink(EventSink sink) {
 
 std::filesystem::path CatalogRpcService::loaders_path() const {
   return catalog::loaders_file_for(options_.config_dir);
+}
+
+void CatalogRpcService::ensure_default_loader_defs() {
+  const std::filesystem::path path = loaders_path();
+  std::error_code ec;
+  if (std::filesystem::exists(path, ec) && !ec) {
+    return;
+  }
+  std::filesystem::create_directories(path.parent_path(), ec);
+  std::string error;
+  platform::write_file_atomic(
+      path, std::string(catalog::default_catalog_loaders_json()), &error,
+      false);
 }
 
 std::filesystem::path CatalogRpcService::catalog_dir() const {
@@ -981,6 +1001,7 @@ bool CatalogRpcService::env_detected(
 platform::IHttpClient* CatalogRpcService::http_client() { return http_; }
 
 nlohmann::json CatalogRpcService::list_loaders() {
+  ensure_default_loader_defs();
   const catalog::LoaderDefsResult defs =
       catalog::load_loader_defs(loaders_path());
 
@@ -1062,6 +1083,7 @@ nlohmann::json CatalogRpcService::load(const nlohmann::json& params) {
             {"results", nlohmann::json::array()}};
   }
 
+  ensure_default_loader_defs();
   std::lock_guard<std::mutex> load_guard(load_mutex_);
   const catalog::LoaderDefsResult defs =
       catalog::load_loader_defs(loaders_path());
@@ -1209,19 +1231,8 @@ nlohmann::json CatalogRpcService::discard(const nlohmann::json& params) {
 }
 
 nlohmann::json CatalogRpcService::open_definition() {
+  ensure_default_loader_defs();
   const std::filesystem::path path = loaders_path();
-  std::error_code ec;
-  if (!std::filesystem::exists(path, ec)) {
-    std::filesystem::create_directories(path.parent_path(), ec);
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-      return {{"ok", false},
-              {"path", platform::path_to_utf8(path)},
-              {"error", "cannot create catalog_loaders.json"}};
-    }
-    out << catalog::loader_defs_to_json({}).dump(2) << "\n";
-    out.close();
-  }
   std::string error;
   const bool opened = platform::open_in_default_app(path, &error);
   return {{"ok", opened},
@@ -1230,6 +1241,7 @@ nlohmann::json CatalogRpcService::open_definition() {
 }
 
 nlohmann::json CatalogRpcService::reload() {
+  ensure_default_loader_defs();
   const catalog::LoaderDefsResult defs =
       catalog::load_loader_defs(loaders_path());
   std::string reload_error;
@@ -1348,11 +1360,11 @@ nlohmann::json CatalogRpcService::provider_list(
     };
     const std::string configured_base =
         trim_slash(config_provider.value("baseUrl", std::string()));
-    for (const auto& def : builtin_provider_defs()) {
-      std::string spec = def.api_key_spec;
+    for (const auto& def : builtin_providers_) {
+      std::string spec = builtin_api_key_spec(def);
       std::string configured_model;
       if (!configured_base.empty() &&
-          configured_base == trim_slash(def.base_url)) {
+          configured_base == trim_slash(provider_endpoint(def))) {
         const std::string configured_spec =
             config_provider.value("apiKeySpec", std::string());
         if (!configured_spec.empty()) {
@@ -1566,6 +1578,10 @@ nlohmann::json CatalogRpcService::resolve_provider(
   const std::string base_url = provider->endpoints.openai.empty()
                                   ? provider->endpoints.anthropic
                                   : provider->endpoints.openai;
+  nlohmann::json headers = nlohmann::json::object();
+  for (const auto& [name, value] : provider->headers) {
+    headers[name] = value;
+  }
   return {{"ok", true},
           {"providerId", provider->id},
           {"entryId", entry_id},
@@ -1573,6 +1589,7 @@ nlohmann::json CatalogRpcService::resolve_provider(
           {"baseUrl", base_url},
           {"apiKeySpec", api_key_spec},
           {"anonymous", anonymous},
+          {"headers", std::move(headers)},
           {"models", std::move(models)},
           {"model", model}};
 }
@@ -1593,12 +1610,21 @@ nlohmann::json CatalogRpcService::open_key_page(
     std::lock_guard<std::mutex> guard(store_mutex_);
     const catalog::CatalogProvider* provider =
         store_ ? store_->find(provider_id) : nullptr;
-    if (provider == nullptr) {
+    bool known = provider != nullptr;
+    if (provider != nullptr) {
+      key_url = provider->auth.key_url;
+    }
+    if (key_url.empty()) {
+      if (auto builtin = builtin_as_catalog_provider(builtin_providers_, provider_id)) {
+        known = true;
+        key_url = builtin->auth.key_url;
+      }
+    }
+    if (!known) {
       return {{"ok", false},
               {"providerId", provider_id},
               {"error", "unknown provider: " + provider_id}};
     }
-    key_url = provider->auth.key_url;
   }
   if (key_url.empty()) {
     return {{"ok", false},
@@ -1669,7 +1695,7 @@ nlohmann::json CatalogRpcService::models(const nlohmann::json& params) {
         store_ ? store_->find(provider_id) : nullptr;
     if (found != nullptr) {
       provider = *found;
-    } else if (auto builtin = builtin_as_catalog_provider(provider_id)) {
+    } else if (auto builtin = builtin_as_catalog_provider(builtin_providers_, provider_id)) {
       provider = std::move(*builtin);
     } else {
       return {{"ok", false},
@@ -1722,7 +1748,7 @@ nlohmann::json CatalogRpcService::models(const nlohmann::json& params) {
   platform::HttpRequest request;
   request.method = "GET";
   request.url = join_url(base_url, "models");
-  request.headers = request_headers(kind, key);
+  request.headers = request_headers(kind, key, &provider, "kantoku-models");
   request.timeout_ms = kProbeTimeoutMs;
   const platform::HttpResponse response = http->send(request);
   if (!response.error.empty()) {
@@ -1773,7 +1799,7 @@ nlohmann::json CatalogRpcService::set_key(const nlohmann::json& params) {
       store_ ? store_->find(provider_id) : nullptr;
   if (found != nullptr) {
     provider = *found;
-  } else if (auto builtin = builtin_as_catalog_provider(provider_id)) {
+  } else if (auto builtin = builtin_as_catalog_provider(builtin_providers_, provider_id)) {
     provider = std::move(*builtin);
   } else {
     return {{"ok", false},
@@ -1809,7 +1835,7 @@ nlohmann::json CatalogRpcService::delete_key(const nlohmann::json& params) {
       store_ ? store_->find(provider_id) : nullptr;
   if (found != nullptr) {
     provider = *found;
-  } else if (auto builtin = builtin_as_catalog_provider(provider_id)) {
+  } else if (auto builtin = builtin_as_catalog_provider(builtin_providers_, provider_id)) {
     provider = std::move(*builtin);
   } else {
     return {{"ok", false},
@@ -1845,7 +1871,7 @@ nlohmann::json CatalogRpcService::probe(const nlohmann::json& params) {
         store_ ? store_->find(provider_id) : nullptr;
     if (found != nullptr) {
       provider = *found;
-    } else if (auto builtin = builtin_as_catalog_provider(provider_id)) {
+    } else if (auto builtin = builtin_as_catalog_provider(builtin_providers_, provider_id)) {
       provider = std::move(*builtin);
     } else {
       return {{"ok", false},
@@ -1901,7 +1927,7 @@ nlohmann::json CatalogRpcService::probe(const nlohmann::json& params) {
             {"error", "HTTP client is not available"}};
   }
 
-  const auto headers = request_headers(kind, key);
+  const auto headers = request_headers(kind, key, &provider, "kantoku-probe");
   nlohmann::json checks = nlohmann::json::object();
 
   // 1. GET /models
@@ -1936,10 +1962,10 @@ nlohmann::json CatalogRpcService::probe(const nlohmann::json& params) {
   const std::string chat_suffix =
       kind == "anthropic" ? "messages" : "chat/completions";
 
-  // 2. one-token reply
+  // 2. one-shot reply
   {
     nlohmann::json body = {{"model", model},
-                           {"max_tokens", 1},
+                           {"max_tokens", 64},
                            {"messages",
                             nlohmann::json::array(
                                 {{{"role", "user"},
@@ -2085,7 +2111,7 @@ nlohmann::json CatalogRpcService::use(const nlohmann::json& params) {
         store_ ? store_->find(provider_id) : nullptr;
     if (found != nullptr) {
       provider = *found;
-    } else if (auto builtin = builtin_as_catalog_provider(provider_id)) {
+    } else if (auto builtin = builtin_as_catalog_provider(builtin_providers_, provider_id)) {
       provider = std::move(*builtin);
     } else {
       return {{"ok", false},
@@ -2148,6 +2174,15 @@ nlohmann::json CatalogRpcService::use(const nlohmann::json& params) {
     provider_node["kind"] = kind;
     provider_node["baseUrl"] = base_url;
     provider_node["model"] = model;
+    if (!provider.headers.empty()) {
+      nlohmann::json headers = nlohmann::json::object();
+      for (const auto& [name, value] : provider.headers) {
+        headers[name] = value;
+      }
+      provider_node["headers"] = std::move(headers);
+    } else {
+      provider_node.erase("headers");
+    }
     if (api_key_spec.empty()) {
       provider_node.erase("apiKeySpec");
     } else {

@@ -117,6 +117,11 @@ void gui_log(const std::filesystem::path& data_dir, std::string_view tag,
   out << stamp << " [" << tag << "] " << text << "\n";
 }
 
+std::string dump_json_safe(const nlohmann::json& value) {
+  return value.dump(-1, ' ', false,
+                    nlohmann::json::error_handler_t::replace);
+}
+
 bool should_log_rpc_message(std::string_view text) {
   return text.find("\"agent.") != std::string_view::npos ||
          text.find("\"session.") != std::string_view::npos ||
@@ -277,7 +282,7 @@ std::optional<std::string> handle_gui_async_message(
     nlohmann::json response = {{"jsonrpc", "2.0"}, {"id", id}};
     const auto reply_error = [&](int code, const std::string& text) {
       response["error"] = {{"code", code}, {"message", text}};
-      host.post_message(response.dump());
+      host.post_message(dump_json_safe(response));
     };
     const std::string session_id = params.value("sessionId", "");
     const std::string target_id =
@@ -324,7 +329,7 @@ std::optional<std::string> handle_gui_async_message(
                           {"sessionId", session_id},
                           {"targetId", target_id},
                           {"entryId", entry_id}};
-    host.post_message(response.dump());
+    host.post_message(dump_json_safe(response));
     return reply;
   }
 
@@ -346,7 +351,7 @@ std::optional<std::string> handle_gui_async_message(
           {"apiKeySpec", cfg.provider.provider.api_key_spec},
           {"autoTitle", cfg.auto_title},
           {"apiKeyResolved", resolved.has_value() && !resolved->empty()}}}};
-    host.post_message(response.dump());
+    host.post_message(dump_json_safe(response));
     return reply;
   }
 
@@ -355,7 +360,7 @@ std::optional<std::string> handle_gui_async_message(
     nlohmann::json response = {{"jsonrpc", "2.0"}, {"id", id}};
     const auto reply_error = [&](int code, const std::string& text) {
       response["error"] = {{"code", code}, {"message", text}};
-      host.post_message(response.dump());
+      host.post_message(dump_json_safe(response));
     };
     const std::string kind = params.value("providerKind", "opencode");
     const std::string base_url = params.value("baseUrl", "");
@@ -448,7 +453,7 @@ std::optional<std::string> handle_gui_async_message(
         {"apiKeySpec", reloaded.config.provider.provider.api_key_spec},
         {"autoTitle", reloaded.config.auto_title},
         {"apiKeyResolved", resolved.has_value() && !resolved->empty()}};
-    host.post_message(response.dump());
+    host.post_message(dump_json_safe(response));
     return reply;
   }
 
@@ -501,7 +506,7 @@ std::optional<std::string> handle_gui_async_message(
          {{"ok", true},
           {"path", kantoku::platform::path_to_utf8(state_path)},
           {"state", std::move(doc)}}}};
-    host.post_message(response.dump());
+    host.post_message(dump_json_safe(response));
     return reply;
   }
 
@@ -544,12 +549,12 @@ std::optional<std::string> handle_gui_async_message(
                            {"message", write_err.empty()
                                            ? "failed to write gui-state.json"
                                            : write_err}};
-      host.post_message(response.dump());
+      host.post_message(dump_json_safe(response));
       return reply;
     }
     response["result"] = {{"ok", true},
                           {"path", kantoku::platform::path_to_utf8(state_path)}};
-    host.post_message(response.dump());
+    host.post_message(dump_json_safe(response));
     return reply;
   }
 
@@ -569,7 +574,7 @@ std::optional<std::string> handle_gui_async_message(
            {{"ok", false},
             {"error", "path is in the private secrets folder"},
             {"dirs", nlohmann::json::array()}}}};
-      host.post_message(denied.dump());
+      host.post_message(dump_json_safe(denied));
       return reply;
     }
     nlohmann::json dirs = nlohmann::json::array();
@@ -619,7 +624,7 @@ std::optional<std::string> handle_gui_async_message(
          {{"ok", true},
           {"path", kantoku::platform::path_to_utf8(target)},
           {"dirs", std::move(dirs)}}}};
-    host.post_message(response.dump());
+    host.post_message(dump_json_safe(response));
     return reply;
   }
 
@@ -697,7 +702,7 @@ std::optional<std::string> handle_gui_async_message(
       response["result"] = {{"ok", false},
                             {"models", nlohmann::json::array()},
                             {"error", "HTTP client unavailable"}};
-      host.post_message(response.dump());
+      host.post_message(dump_json_safe(response));
       return reply;
     }
     const auto listed = kantoku::llm::fetch_models(
@@ -707,7 +712,7 @@ std::optional<std::string> handle_gui_async_message(
                           {"model", cfg.provider.model},
                           {"models", listed.models},
                           {"error", listed.error}};
-    host.post_message(response.dump());
+    host.post_message(dump_json_safe(response));
     return reply;
   }
 
@@ -729,7 +734,7 @@ std::optional<std::string> handle_gui_async_message(
            {{"ok", false},
             {"found", false},
             {"error", "path is in the private secrets folder"}}}};
-      host.post_message(response.dump());
+      host.post_message(dump_json_safe(response));
       return reply;
     }
     const bool in_workspace =
@@ -745,7 +750,7 @@ std::optional<std::string> handle_gui_async_message(
            {{"ok", false},
             {"found", false},
             {"error", "path escapes the workspace boundary"}}}};
-      host.post_message(response.dump());
+      host.post_message(dump_json_safe(response));
       return reply;
     }
     std::error_code io_err;
@@ -772,7 +777,7 @@ std::optional<std::string> handle_gui_async_message(
           {"found", found},
           {"path", kantoku::platform::path_to_utf8(claude_path)},
           {"content", std::move(content)}}}};
-    host.post_message(response.dump());
+    host.post_message(dump_json_safe(response));
     return reply;
   }
 
@@ -821,7 +826,7 @@ bool handle_gui_dialog_message(const std::string& message, HWND hwnd,
       }
       response["result"] = {{"ok", true}, {"paths", std::move(paths)}};
     }
-    host.post_message(response.dump());
+    host.post_message(dump_json_safe(response));
     return true;
   }
 
@@ -844,7 +849,7 @@ bool handle_gui_dialog_message(const std::string& message, HWND hwnd,
       response["result"] = {{"ok", true},
                             {"path", kantoku::platform::path_to_utf8(chosen)}};
     }
-    host.post_message(response.dump());
+    host.post_message(dump_json_safe(response));
     return true;
   }
 
@@ -862,7 +867,7 @@ bool handle_gui_dialog_message(const std::string& message, HWND hwnd,
   nlohmann::json response = {{"jsonrpc", "2.0"}, {"id", id}};
   if (chosen.empty()) {
     response["result"] = {{"opened", false}};
-    host.post_message(response.dump());
+    host.post_message(dump_json_safe(response));
     return true;
   }
 
@@ -891,7 +896,7 @@ bool handle_gui_dialog_message(const std::string& message, HWND hwnd,
   }
   response["result"] = {{"opened", started != FALSE},
                         {"path", kantoku::platform::path_to_utf8(chosen)}};
-  host.post_message(response.dump());
+  host.post_message(dump_json_safe(response));
   if (started) {
     PostMessageW(hwnd, WM_CLOSE, 0, 0);
   }

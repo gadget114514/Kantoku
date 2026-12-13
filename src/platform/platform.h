@@ -22,6 +22,9 @@ std::string path_to_utf8(const Path& path);
 Path path_from_utf8(std::string_view utf8);
 
 Path resolve_config_dir();
+// Directory that contains the running executable. Empty when it cannot be
+// resolved. Used to locate bundled helper programs (catalog loaders).
+Path executable_dir();
 Path resolve_data_dir(const Path& workspace);
 // Folder that holds this user's secrets (API keys, auth tokens):
 // %USERPROFILE%\.kantoku\private on Windows, $HOME/.kantoku/private elsewhere.

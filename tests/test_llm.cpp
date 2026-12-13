@@ -296,6 +296,45 @@ void test_openai_stream() {
   CHECK(http.last_request.body.find("\"stream\":true") != std::string::npos);
 }
 
+void test_provider_header_template() {
+  ScriptedHttpClient http;
+  ScriptedAttempt attempt;
+  attempt.body = "data: [DONE]\n\n";
+  http.attempts = {attempt, attempt};
+
+  ProviderConfig config = base_config(ProviderKind::OpenAi);
+  config.base_url = "https://opencode.ai/zen/v1";
+  config.extra_headers.emplace_back("x-opencode-session", "{session_id}");
+  auto provider = kantoku::llm::make_provider(config, http);
+  CHECK(provider != nullptr);
+  if (!provider) {
+    return;
+  }
+
+  LlmRequest request = basic_request();
+  request.session_id = "sess-123";
+  Collected collected;
+  provider->stream(request, collected.callback(), {});
+  std::string session_header;
+  for (const auto& header : http.last_request.headers) {
+    if (header.first == "x-opencode-session") {
+      session_header = header.second;
+    }
+  }
+  CHECK_EQ(session_header, std::string("sess-123"));
+
+  // An empty session id falls back to the stable default.
+  LlmRequest fallback = basic_request();
+  provider->stream(fallback, collected.callback(), {});
+  session_header.clear();
+  for (const auto& header : http.last_request.headers) {
+    if (header.first == "x-opencode-session") {
+      session_header = header.second;
+    }
+  }
+  CHECK_EQ(session_header, std::string("kantoku-default"));
+}
+
 void test_anthropic_stream() {
   ScriptedHttpClient http;
   ScriptedAttempt attempt;
@@ -853,6 +892,7 @@ void test_codec_image_and_thinking() {
 int run_llm_tests() {
   test_sse_parser();
   test_openai_stream();
+  test_provider_header_template();
   test_anthropic_stream();
   test_cancellation();
   test_retry();

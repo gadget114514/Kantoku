@@ -29,6 +29,13 @@ constexpr std::string_view kTypeTaskLink = "task_link";
 constexpr std::string_view kTypeUsage = "usage";
 constexpr std::string_view kTypeLabel = "label";
 
+// Session files must always be valid UTF-8 even when a tool captured output
+// in the Windows ANSI codepage. Invalid bytes are replaced, never thrown.
+std::string dump_json_line(const nlohmann::json& value) {
+  return value.dump(-1, ' ', false,
+                    nlohmann::json::error_handler_t::replace);
+}
+
 std::string string_field(const nlohmann::json& value, const char* key) {
   if (!value.is_object()) {
     return {};
@@ -371,9 +378,9 @@ bool Session::save(std::string* error) {
     return false;
   }
   std::ostringstream buffer;
-  buffer << header_.to_json().dump() << '\n';
+  buffer << dump_json_line(header_.to_json()) << '\n';
   for (const auto& entry : entries_) {
-    buffer << entry.value.dump() << '\n';
+    buffer << dump_json_line(entry.value) << '\n';
   }
   return platform::write_file_atomic(path_, buffer.str(), error);
 }
@@ -392,7 +399,7 @@ bool Session::append_to_file(const std::filesystem::path& path,
     }
     return false;
   }
-  stream << entry.value.dump() << '\n';
+  stream << dump_json_line(entry.value) << '\n';
   if (!stream) {
     if (error) {
       *error = "failed to append session entry";

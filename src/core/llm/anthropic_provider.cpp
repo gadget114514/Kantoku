@@ -3,6 +3,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/exec/json_utf8.h"
 #include "core/llm/message_codec.h"
 #include "core/llm/provider_internal.h"
 
@@ -51,9 +52,21 @@ class AnthropicProvider final : public ILlmProvider {
       http_request.headers.emplace_back("x-api-key", api_key_);
     }
     for (const auto& header : config_.extra_headers) {
-      http_request.headers.push_back(header);
+      http_request.headers.emplace_back(
+          header.first, resolve_header_template(header.second,
+                                                request.session_id,
+                                                "kantoku-default"));
     }
-    http_request.body = build_body(request).dump();
+    std::string body_warning;
+    http_request.body = exec::dump_json_with_diagnostics(
+        build_body(request), "Anthropic request body", &body_warning);
+    if (!body_warning.empty()) {
+      StreamResult result;
+      result.status = StreamStatus::Failed;
+      result.error = body_warning;
+      result.error_class = "invalid_utf8";
+      return result;
+    }
 
     Usage usage;
     bool usage_seen = false;

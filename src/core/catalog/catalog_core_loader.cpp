@@ -391,8 +391,34 @@ LoadResult run_loader(const CatalogLoaderDef& def, const Path& catalog_dir,
 
   std::vector<std::string> argv;
   argv.reserve(def.args.size() + 4);
-  argv.push_back(def.program);
-  argv.insert(argv.end(), def.args.begin(), def.args.end());
+  const std::string app_dir =
+      platform::path_to_utf8(platform::executable_dir());
+  const auto expand_app_dir = [&app_dir](std::string value) {
+    constexpr std::string_view kToken = "{app_dir}";
+    std::size_t token = value.find(kToken);
+    while (token != std::string::npos) {
+      value.replace(token, kToken.size(), app_dir);
+      token = value.find(kToken, token + app_dir.size());
+    }
+    return value;
+  };
+  std::string program = expand_app_dir(def.program);
+#ifdef _WIN32
+  // Loader definitions are platform-neutral (no .exe suffix in the JSON).
+  if (!program.empty() && std::filesystem::path(program).extension().empty()) {
+    std::error_code extension_ec;
+    const std::string with_exe = program + ".exe";
+    if (std::filesystem::exists(platform::path_from_utf8(with_exe),
+                                extension_ec) &&
+        !extension_ec) {
+      program = with_exe;
+    }
+  }
+#endif
+  argv.push_back(program);
+  for (const auto& arg : def.args) {
+    argv.push_back(expand_app_dir(arg));
+  }
   argv.push_back("--out");
   argv.push_back(platform::path_to_utf8(staged));
 

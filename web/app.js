@@ -56,8 +56,71 @@ const WORKSPACE_STORAGE_KEY = "kantoku.workspaces.v1";
 const COLLAPSE_STORAGE_KEY = "kantoku.collapse.v1";
 const THEME_STORAGE_KEY = "kantoku.theme.v1";
 const POLL_INTERVAL_MS = 30000;
+const CHAT_FONT_SIZE_KEY = "kantoku.chat.fontSize.v1";
+const CHAT_LINE_HEIGHT_KEY = "kantoku.chat.lineHeight.v1";
+const DEFAULT_CHAT_FONT_SIZE = 13;
+const DEFAULT_CHAT_LINE_HEIGHT = 1.3;
+const MAX_TURNS_KEY = "kantoku.agent.maxTurns.v1";
 
 const $ = (id) => document.getElementById(id);
+
+function clampNumber(value, min, max, fallback) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  return Math.min(max, Math.max(min, number));
+}
+
+function loadChatDisplaySettings() {
+  let fontSize = DEFAULT_CHAT_FONT_SIZE;
+  let lineHeight = DEFAULT_CHAT_LINE_HEIGHT;
+  try {
+    const storedSize = Number(localStorage.getItem(CHAT_FONT_SIZE_KEY));
+    if (Number.isFinite(storedSize) && storedSize > 0) {
+      fontSize = clampNumber(storedSize, 10, 24, DEFAULT_CHAT_FONT_SIZE);
+    }
+    const storedLine = Number(localStorage.getItem(CHAT_LINE_HEIGHT_KEY));
+    if (Number.isFinite(storedLine) && storedLine > 0) {
+      lineHeight = clampNumber(storedLine, 1, 2.5, DEFAULT_CHAT_LINE_HEIGHT);
+    }
+  } catch {
+    // Storage unavailable; keep defaults.
+  }
+  return { fontSize, lineHeight };
+}
+
+function applyChatDisplaySettings(settings) {
+  const root = document.documentElement;
+  root.style.setProperty("--chat-font-size", `${settings.fontSize}px`);
+  root.style.setProperty("--chat-line-height", String(settings.lineHeight));
+}
+
+function saveChatDisplaySettings(settings) {
+  try {
+    localStorage.setItem(CHAT_FONT_SIZE_KEY, String(settings.fontSize));
+    localStorage.setItem(CHAT_LINE_HEIGHT_KEY, String(settings.lineHeight));
+  } catch {
+    // Storage unavailable; the setting still applies for this session.
+  }
+}
+
+applyChatDisplaySettings(loadChatDisplaySettings());
+
+function loadMaxTurns() {
+  try {
+    const value = Math.floor(Number(localStorage.getItem(MAX_TURNS_KEY)));
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function saveMaxTurns(value) {
+  try {
+    localStorage.setItem(MAX_TURNS_KEY, String(Math.max(0, value)));
+  } catch {
+    // Storage unavailable; the value still applies for this session.
+  }
+}
 
 // Development preview: `?demo=1` installs an in-memory transport only when the
 // real WebView2 bridge is absent.
@@ -929,10 +992,17 @@ async function selectSession(id, { seen = true } = {}) {
 
 async function reloadActiveSessionEntries() {
   if (!state.activeSessionId) return;
-  const read = await attempt("session.read", {
-    sessionId: state.activeSessionId,
-    limit: 300,
-  });
+  const [read, detail] = await Promise.all([
+    attempt("session.read", {
+      sessionId: state.activeSessionId,
+      limit: 300,
+    }),
+    attempt("session.get", { sessionId: state.activeSessionId }),
+  ]);
+  if (detail.ok) {
+    state.activeSession = detail.value;
+    renderHeader();
+  }
   if (!read.ok) return;
   const entries = read.value.entries || [];
   chat.loadSession({
@@ -949,6 +1019,16 @@ async function reloadActiveSessionEntries() {
       state.activeSession?.path || "",
     );
   }
+}
+
+async function refreshActiveSessionUsage() {
+  if (!state.activeSessionId) return;
+  const detail = await attempt("session.get", {
+    sessionId: state.activeSessionId,
+  });
+  if (!detail.ok) return;
+  state.activeSession = detail.value;
+  renderHeader();
 }
 
 const refreshSessionsNow = async () => {
@@ -1228,6 +1308,23 @@ function renderHeader() {
       folders.length ? folders.map((f) => `- ${f}`).join("\n") : "- –"
     }\nHarness: ${sessionHarnessLabel()}\nProvider: ${sessionProviderLabel()}\nModel: ${sessionModelLabel()}`;
   }
+  const chatUsageEl = $("chat-usage");
+  if (chatUsageEl) {
+    const sessionUsage = state.activeSession?.usage;
+    const total = sessionUsage ? Number(sessionUsage.totalTokens) || 0 : 0;
+    chatUsageEl.hidden = !state.activeSessionId || total <= 0;
+    if (!chatUsageEl.hidden) {
+      chatUsageEl.textContent = `${formatTokens(total)} tokens`;
+      chatUsageEl.title =
+        `Session tokens: total ${formatTokens(total)}` +
+        ` · in ${formatTokens(sessionUsage.inputTokens || 0)}` +
+        ` · out ${formatTokens(sessionUsage.outputTokens || 0)}` +
+        ` · cache read ${formatTokens(sessionUsage.cacheReadTokens || 0)}` +
+        ` · cache write ${formatTokens(sessionUsage.cacheWriteTokens || 0)}`;
+    } else {
+      chatUsageEl.title = "";
+    }
+  }
 
   const totals = state.usage?.totals || null;
   $("header-usage").textContent = totals ? formatTokens(totals.totalTokens) : "–";
@@ -1303,6 +1400,14 @@ function renderHarnessPill() {
       "The harness switch applies from the next turn",
     );
   }
+  const modePill = $("mode-pill");
+  if (modePill) {
+    const mode = sessionMode();
+    modePill.textContent = t(`mode.${mode}`, mode);
+    modePill.dataset.mode = mode;
+    modePill.disabled = !state.activeSessionId;
+    modePill.title = t("mode.toggle", "Cycle Build/Plan/Readonly (Tab)");
+  }
 }
 
 async function refreshActiveHarness(sessionId = state.activeSessionId) {
@@ -1374,6 +1479,29 @@ async function setHarness(harnessId, { reason = "user" } = {}) {
   );
 }
 
+function sessionMode() {
+  const pref = currentSessionPref() || {};
+  const mode = String(pref.mode || "build").toLowerCase();
+  return ["build", "plan", "readonly"].includes(mode) ? mode : "build";
+}
+
+function cycleSessionMode() {
+  if (!state.activeSessionId) {
+    showToast(t("harness.selectSession", "Select a session first"), {
+      kind: "info",
+    });
+    return;
+  }
+  const order = ["build", "plan", "readonly"];
+  const next = order[(order.indexOf(sessionMode()) + 1) % order.length];
+  saveSessionPref(state.activeSessionId, {
+    ...(currentSessionPref() || {}),
+    mode: next,
+  });
+  renderHarnessPill();
+  showToast(`${t("mode.label", "Mode")}: ${t(`mode.${next}`, next)}`);
+}
+
 function cycleHarness() {
   if (!state.activeSessionId) {
     showToast(t("harness.selectSession", "Select a session first"), {
@@ -1382,6 +1510,11 @@ function cycleHarness() {
     return;
   }
   setHarness(cycleHarnessId(state.harnesses, sessionHarnessId()));
+}
+
+// Build / Plan / Readonly are independent from the harness.
+function toggleBuildPlanMode() {
+  cycleSessionMode();
 }
 
 function openHarnessMenu() {
@@ -1482,6 +1615,15 @@ function renderBadges() {
 
 function updateComposerHint() {
   const hint = $("composer-hint");
+  const input = $("composer-input");
+  if (input) {
+    input.placeholder = state.activeSessionId
+      ? t(
+          "composer.placeholder",
+          "Message the supervisor or type / for commands…  Enter to send, Shift+Enter for a newline",
+        )
+      : t("composer.placeholder.noSession", "No session");
+  }
   if (!rpc.available) hint.textContent = "Native bridge unavailable";
   else if (!state.activeSessionId) hint.textContent = "Select a session";
   else if (sending) hint.textContent = "Running… use Steer to inject";
@@ -1907,7 +2049,7 @@ async function createSession({
         cwd: primaryCwd,
         folders: cleanFolders.length > 0 ? cleanFolders : primaryCwd ? [primaryCwd] : [],
         harness: harnessId,
-        writableDir: harnessId === "design" ? writableDir : "",
+        writableDir: writableDir,
         provider: provider || "opencode",
         model: model || sessionModelLabel(),
         apiKeySpec: apiKeySpec || "",
@@ -3065,7 +3207,10 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       }),
     ),
   );
-  langSelect.addEventListener("change", () => setLocale(langSelect.value));
+  langSelect.addEventListener("change", () => {
+    setLocale(langSelect.value);
+    renderBadges();
+  });
 
   const builtinProviderList = h("div", { class: "catalog-provider-list" });
   const providerLoaderMount = h("div", { class: "modal-form" });
@@ -3079,35 +3224,6 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       { class: "field" },
       h("label", { class: "field-label", text: t("provider.group.builtin", "Built-in Providers") }),
       builtinProviderList,
-    ),
-    h(
-      "details",
-      { class: "fold" },
-      h("summary", {}, h("span", { class: "fold-icon", text: "▸" }), h("span", { class: "fold-title", text: "Manual / Advanced Provider Config" })),
-      h(
-        "div",
-        { class: "fold-body modal-form" },
-        h("div", { class: "field" }, h("label", { class: "field-label", text: "Provider" }), providerSelect),
-        h("div", { class: "field" }, h("label", { class: "field-label", text: "Base URL" }), baseUrlInput),
-        h(
-          "div",
-          { class: "field" },
-          h("label", { class: "field-label", text: "Default Model" }),
-          h("div", { class: "field-row" }, modelSelect, modelInput, fetchModelsBtn),
-          modelDatalist,
-        ),
-        h(
-          "div",
-          { class: "field" },
-          h("label", { class: "field-label", text: "API Key or Reference" }),
-          keyInput,
-          keyDatalist,
-          h("div", {
-            class: "field-hint",
-            text: "Paste a raw key to save it in api_keys.json (the private folder, always denied to agent tools), or use env:VAR / key:PROVIDER / opencode:opencode.",
-          }),
-        ),
-      ),
     ),
   );
 
@@ -3145,9 +3261,39 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     text: autoCfg.customText || "",
   });
 
+  const maxTurnsInput = h("input", {
+    type: "number",
+    class: "text-input",
+    min: "0",
+    step: "1",
+    value: String(loadMaxTurns()),
+  });
+  const applyMaxTurns = () => {
+    const value = Math.max(0, Math.floor(Number(maxTurnsInput.value) || 0));
+    maxTurnsInput.value = String(value);
+    saveMaxTurns(value);
+  };
+  maxTurnsInput.addEventListener("change", applyMaxTurns);
+
   const autoPanel = h(
     "div",
     { class: "modal-form", hidden: true },
+    h(
+      "div",
+      { class: "field" },
+      h("label", {
+        class: "field-label",
+        text: t("settings.maxTurns", "Max turns per run (0 = unlimited)"),
+      }),
+      maxTurnsInput,
+      h("div", {
+        class: "field-hint",
+        text: t(
+          "settings.maxTurns.hint",
+          "0 means no limit. A positive value stops the agent loop after that many LLM turns.",
+        ),
+      }),
+    ),
     h("div", {
       class: "field-hint",
       text: "Choose which metadata/text blocks are automatically prepended when sending a prompt:",
@@ -3292,6 +3438,22 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     placeholder: t("settings.catalog.search", "Search providers…"),
     value: search,
   });
+  const providerSort = h(
+    "select",
+    { class: "select catalog-sort", title: t("settings.catalog.sort.title", "Sort providers") },
+    [
+      ["default", t("settings.catalog.sort.default", "Default order")],
+      ["name", t("settings.catalog.sort.name", "Name (A–Z)")],
+      ["name-desc", t("settings.catalog.sort.nameDesc", "Name (Z–A)")],
+      ["models", t("settings.catalog.sort.models", "Most models")],
+      ["free", t("settings.catalog.sort.free", "Free first")],
+      ["key", t("settings.catalog.sort.key", "Key ready first")],
+      ["source", t("settings.catalog.sort.source", "Source")],
+    ].map(([value, label]) =>
+      h("option", { value, text: label, selected: value === "default" }),
+    ),
+  );
+  providerSort.addEventListener("change", () => renderProviders());
   const providerFilterBox = (labelText, key) => {
     const input = h("input", { type: "checkbox", dataset: { filter: key } });
     input.addEventListener("change", () => renderProviders());
@@ -3624,6 +3786,13 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
         }
       },
     );
+    const setKeyBtn = providerActionButton(
+      t("settings.catalog.setKey", "Set key"),
+      () => {
+        keyArea.hidden = false;
+        keyInput.focus();
+      },
+    );
 
     keyArea.append(
       keyInput,
@@ -3662,9 +3831,10 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
           true,
         ),
         getKeyBtn,
+        setKeyBtn,
       );
     } else if (status === "missing") {
-      actions.append(getKeyBtn);
+      actions.append(getKeyBtn, setKeyBtn);
     } else {
       actions.append(
         providerActionButton(
@@ -3680,6 +3850,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
           () => fetchRowModels(),
         ),
         getKeyBtn,
+        setKeyBtn,
       );
       if (provider.hasKey) {
         actions.append(
@@ -3792,6 +3963,77 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     );
   };
 
+  const providerSortLabel = (provider) =>
+    String(provider.name || provider.id || "").toLowerCase();
+  const providerFreeRank = (provider) => {
+    switch (String(provider.free || "unknown")) {
+      case "full":
+        return 0;
+      case "trial":
+        return 1;
+      case "limited":
+        return 2;
+      default:
+        return 3;
+    }
+  };
+  const providerKeyRank = (provider) => {
+    switch (providerKeyStatus(provider)) {
+      case "not-needed":
+        return 0;
+      case "saved":
+        return 1;
+      case "env":
+        return 2;
+      default:
+        return 3;
+    }
+  };
+  const sortProviders = (list) => {
+    const mode = providerSort.value || "default";
+    const sorted = [...list];
+    switch (mode) {
+      case "name":
+        sorted.sort((a, b) => providerSortLabel(a).localeCompare(providerSortLabel(b)));
+        break;
+      case "name-desc":
+        sorted.sort((a, b) => providerSortLabel(b).localeCompare(providerSortLabel(a)));
+        break;
+      case "models":
+        sorted.sort(
+          (a, b) =>
+            (Array.isArray(b.models) ? b.models.length : 0) -
+              (Array.isArray(a.models) ? a.models.length : 0) ||
+            providerSortLabel(a).localeCompare(providerSortLabel(b)),
+        );
+        break;
+      case "free":
+        sorted.sort(
+          (a, b) =>
+            providerFreeRank(a) - providerFreeRank(b) ||
+            providerSortLabel(a).localeCompare(providerSortLabel(b)),
+        );
+        break;
+      case "key":
+        sorted.sort(
+          (a, b) =>
+            providerKeyRank(a) - providerKeyRank(b) ||
+            providerSortLabel(a).localeCompare(providerSortLabel(b)),
+        );
+        break;
+      case "source":
+        sorted.sort(
+          (a, b) =>
+            String(a.source || "").localeCompare(String(b.source || "")) ||
+            providerSortLabel(a).localeCompare(providerSortLabel(b)),
+        );
+        break;
+      default:
+        break;
+    }
+    return sorted;
+  };
+
   const renderProviders = () => {
     providerList.replaceChildren();
     const filter = currentProviderFilter();
@@ -3799,6 +4041,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     if (filter.noCardPhone) {
       visible = visible.filter((p) => !p.auth?.card && !p.auth?.phone);
     }
+    visible = sortProviders(visible);
     if (visible.length === 0) {
       providerList.append(
         h("div", {
@@ -3853,14 +4096,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
         auth: {
           anonymous: entry.id === "opencode" && entry.auth?.kind === "opencode",
           env: entry.auth?.env || (entry.id === "opencode-go" ? "OPENCODE_GO_API_KEY" : ""),
-          keyUrl:
-            entry.id === "opencode" || entry.id === "opencode-go"
-              ? "https://opencode.ai/console/account"
-              : entry.id === "openai"
-                ? "https://platform.openai.com/api-keys"
-                : entry.id === "anthropic"
-                  ? "https://console.anthropic.com/settings/keys"
-                  : "",
+          keyUrl: entry.auth?.keyUrl || "",
         },
         models: Array.isArray(entry.models) ? entry.models : [],
         hasKey: Boolean(entry.hasKey),
@@ -3877,6 +4113,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     "div",
     { class: "catalog-provider-toolbar" },
     providerSearch,
+    providerSort,
     filterOpenai.node,
     filterNoKey.node,
     filterHasKey.node,
@@ -4412,10 +4649,76 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     proxyStatsLine,
   );
 
+  const chatDisplay = loadChatDisplaySettings();
+  const chatFontSizeInput = h("input", {
+    type: "number",
+    class: "text-input",
+    min: "10",
+    max: "24",
+    step: "1",
+    value: String(chatDisplay.fontSize),
+  });
+  const chatLineHeightInput = h("input", {
+    type: "number",
+    class: "text-input",
+    min: "1",
+    max: "2.5",
+    step: "0.05",
+    value: String(chatDisplay.lineHeight),
+  });
+  const applyChatDisplayFromInputs = () => {
+    const fontSize = clampNumber(
+      chatFontSizeInput.value,
+      10,
+      24,
+      DEFAULT_CHAT_FONT_SIZE,
+    );
+    const lineHeight = clampNumber(
+      chatLineHeightInput.value,
+      1,
+      2.5,
+      DEFAULT_CHAT_LINE_HEIGHT,
+    );
+    const settings = { fontSize, lineHeight };
+    applyChatDisplaySettings(settings);
+    saveChatDisplaySettings(settings);
+  };
+  chatFontSizeInput.addEventListener("input", applyChatDisplayFromInputs);
+  chatLineHeightInput.addEventListener("input", applyChatDisplayFromInputs);
+  const resetChatDisplay = () => {
+    chatFontSizeInput.value = String(DEFAULT_CHAT_FONT_SIZE);
+    chatLineHeightInput.value = String(DEFAULT_CHAT_LINE_HEIGHT);
+    applyChatDisplayFromInputs();
+  };
+  const resetChatDisplayBtn = h("button", {
+    type: "button",
+    class: "ghost small",
+    text: t("settings.chat.reset", "Reset"),
+    onClick: resetChatDisplay,
+  });
+
   const displayPanel = h(
     "div",
     { class: "modal-form", hidden: true },
     h("div", { class: "field" }, h("label", { class: "field-label", text: t("settings.language", "UI Language") }), langSelect),
+    h(
+      "div",
+      { class: "field" },
+      h("label", {
+        class: "field-label",
+        text: t("settings.chat.fontSize", "Chat font size (px)"),
+      }),
+      h("div", { class: "field-row" }, chatFontSizeInput, resetChatDisplayBtn),
+    ),
+    h(
+      "div",
+      { class: "field" },
+      h("label", {
+        class: "field-label",
+        text: t("settings.chat.lineHeight", "Chat line spacing"),
+      }),
+      chatLineHeightInput,
+    ),
   );
 
   let currentSettingsTab = tab;
@@ -5619,6 +5922,10 @@ async function submitComposer(steer = false) {
     contextBlocks.push(
       `[Session harness]\nharness: ${harness}${writable ? `\nwritableDir: ${writable}` : ""}`,
     );
+    const mode = sessionMode();
+    if (mode !== "build") {
+      contextBlocks.push(`[Session mode]\nmode: ${mode}`);
+    }
   }
   if (autoCfg.includeWorkspaceFolders && folders.length > 0) {
     contextBlocks.push(`[Session folders]\n${folders.map((f) => `- ${f}`).join("\n")}`);
@@ -5662,6 +5969,7 @@ async function submitComposer(steer = false) {
 
   chat.appendModel({
     kind: "message",
+    category: "prompt",
     role: "user",
     roleLabel: "User",
     blocks: [{ type: "text", text: displayText }],
@@ -5684,6 +5992,16 @@ async function submitComposer(steer = false) {
   let topicShiftProposal = null;
   try {
     const promptParams = { prompt: promptBody, sessionId };
+    const maxTurns = loadMaxTurns();
+    if (maxTurns > 0) promptParams.maxTurns = maxTurns;
+    const mode = sessionMode();
+    if (mode !== "build") promptParams.mode = mode;
+    if (mode === "plan") {
+      const planDir =
+        (currentSessionPref() || {}).writableDir ||
+        `${state.workspace?.workspace || ""}/doc`;
+      if (planDir) promptParams.planDir = planDir;
+    }
     const pref = currentSessionPref();
     const allowedDirs = [...folders];
     if (pref?.harness === "design" && pref?.writableDir) {
@@ -5958,6 +6276,7 @@ function handleAgentEvent(params) {
     case "agent.done":
       chat.endStream(params);
       refreshUsageDebounced();
+      refreshActiveSessionUsage();
       refreshTasksDebounced();
       refreshActiveHarness();
       break;
@@ -6243,6 +6562,7 @@ function setupShortcuts() {
     .add("Ctrl+N", "Create a session", () => createSession({ projectId: activeProjectId() }))
     .add("Ctrl+G", "Show the session graph", () => rightTabs.activate("graph"))
     .add("Ctrl+Shift+H", "Cycle the session harness", () => cycleHarness())
+    .add("Tab", "Cycle Build/Plan/Readonly mode", () => cycleSessionMode())
     .add("Ctrl+B", "Toggle the navigation pane", () => panes.left.toggle())
     .add("Ctrl+Shift+B", "Toggle the resources pane", () => panes.right.toggle())
     .add("?", "Show the shortcut list", () => openShortcutHelp(), { allowInInput: false })
@@ -6421,6 +6741,7 @@ async function boot() {
   $("permissions-button")?.addEventListener("click", () => openPermissionsDialog());
   $("attach-button")?.addEventListener("click", () => pickAttachments());
   $("harness-pill")?.addEventListener("click", () => openHarnessMenu());
+  $("mode-pill")?.addEventListener("click", () => toggleBuildPlanMode());
   $("composer-provider-pill")?.addEventListener("click", () => {
     if ($("pane-left")?.classList.contains("collapsed")) panes?.left?.toggle();
     leftTabs?.activate("providers");

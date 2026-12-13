@@ -81,7 +81,7 @@ constexpr const char* kDesignJson = R"json({
     "summary_focus": "decisions"
   },
   "loop": {
-    "max_turns": 12,
+    "max_turns": 0,
     "one_action_per_turn": false,
     "max_consecutive_same_action": 0
   },
@@ -116,7 +116,7 @@ constexpr const char* kCodingJson = R"json({
     "summary_focus": "code_changes"
   },
   "loop": {
-    "max_turns": 12,
+    "max_turns": 0,
     "one_action_per_turn": false,
     "max_consecutive_same_action": 0
   },

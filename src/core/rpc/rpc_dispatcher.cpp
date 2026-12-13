@@ -9,6 +9,7 @@
 #include <thread>
 #include <utility>
 
+#include "core/exec/json_utf8.h"
 #include "core/mcp/mcp_manager.h"
 #include "core/recall/recall.h"
 #include "core/rpc/rpc_catalog.h"
@@ -674,7 +675,7 @@ RpcDispatcher::RpcDispatcher(RpcDispatcherOptions options)
           for (const auto& existing : targets) {
             if (existing.provider_id == pid) return;
           }
-          if (is_builtin_provider_id(pid)) {
+          if (catalog_->is_builtin_provider_id(pid)) {
             agent::AgentConfig builtin_cfg =
                 agent::default_agent_config(options_.data_dir);
             agent::apply_provider_override(builtin_cfg, pid, false, false,
@@ -1118,9 +1119,16 @@ std::optional<nlohmann::json> RpcDispatcher::handle(
     if (!request.has_id) {
       return std::nullopt;
     }
+    std::string message = error.what();
+    if (!request.method.empty()) {
+      message = request.method + ": " + message;
+    }
+    if (auto issue = exec::find_invalid_utf8(request.params, "params")) {
+      message += " [" + exec::describe_utf8_issue(*issue) + "]";
+    }
     return make_error_response(
         request.id, RpcError{error_code_value(ErrorCode::InternalError),
-                             error.what()});
+                             std::move(message)});
   }
 }
 
@@ -2205,16 +2213,26 @@ nlohmann::json RpcDispatcher::agent_prompt(const nlohmann::json& params) {
   request.harness = param_string(params, "harness");
   request.provider = param_string(params, "provider");
   request.api_key_spec = param_string(params, "apiKeySpec");
+  request.mode = param_string(params, "mode");
+  request.plan_dir = param_string(params, "planDir");
   // A provider.list entry id from the New Session dialog: built-ins are
   // handled by apply_provider_override; catalog ids resolve to their
   // kind/baseUrl/key here.
-  if (!request.provider.empty() && !is_builtin_provider_id(request.provider)) {
+  if (!request.provider.empty() && !catalog_->is_builtin_provider_id(request.provider)) {
     const nlohmann::json resolved =
         catalog_->resolve_provider({{"providerId", request.provider},
                                     {"model", request.model}});
     if (resolved.value("ok", false)) {
       request.provider_kind = resolved.value("kind", std::string());
       request.provider_base_url = resolved.value("baseUrl", std::string());
+      if (resolved.contains("headers") && resolved.at("headers").is_object()) {
+        for (const auto& [name, value] : resolved.at("headers").items()) {
+          if (value.is_string()) {
+            request.provider_headers.emplace_back(
+                name, value.get<std::string>());
+          }
+        }
+      }
       if (request.api_key_spec.empty()) {
         request.api_key_spec = resolved.value("apiKeySpec", std::string());
       }

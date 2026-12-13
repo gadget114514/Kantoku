@@ -79,7 +79,9 @@ ModelListResult fetch_models(ProviderKind kind, const ProviderConfig& config,
     request.headers.emplace_back("Authorization", "Bearer " + key.key);
   }
   for (const auto& header : config.extra_headers) {
-    request.headers.push_back(header);
+    request.headers.emplace_back(
+        header.first,
+        resolve_header_template(header.second, {}, "kantoku-models"));
   }
 
   const int attempts = std::max(1, config.retry.max_attempts);

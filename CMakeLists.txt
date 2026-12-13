@@ -74,6 +74,7 @@ endif()
 add_library(kantoku_core STATIC
   ${KANTOKU_PLATFORM_SOURCES}
   src/core/exec/json_transfer.cpp
+  src/core/exec/json_utf8.cpp
   src/core/exec/log_store.cpp
   src/core/exec/projection.cpp
   src/core/exec/sandbox.cpp
@@ -189,14 +190,52 @@ if(KANTOKU_ENABLE_PTY)
   endif()
 endif()
 
+# Built-in provider definitions live in config/builtin-providers.json. Embed
+# the file at build time so the definitions are JSON-driven and always
+# available to the binaries; a copy in the user config dir can override it.
+set(KANTOKU_BUILTIN_PROVIDERS_JSON
+    "${CMAKE_CURRENT_SOURCE_DIR}/config/builtin-providers.json")
+set(KANTOKU_BUILTIN_PROVIDERS_CPP
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/builtin_providers_json.cpp")
+add_custom_command(
+  OUTPUT "${KANTOKU_BUILTIN_PROVIDERS_CPP}"
+  COMMAND ${CMAKE_COMMAND}
+          -DINPUT=${KANTOKU_BUILTIN_PROVIDERS_JSON}
+          -DOUTPUT=${KANTOKU_BUILTIN_PROVIDERS_CPP}
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/src/core/catalog/embed_builtin_providers.cmake"
+  DEPENDS "${KANTOKU_BUILTIN_PROVIDERS_JSON}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/core/catalog/embed_builtin_providers.cmake"
+  COMMENT "Embedding built-in provider definitions"
+  VERBATIM)
+
+set(KANTOKU_CATALOG_LOADERS_JSON
+    "${CMAKE_CURRENT_SOURCE_DIR}/config/catalog-loaders.json")
+set(KANTOKU_CATALOG_LOADERS_CPP
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/default_catalog_loaders_json.cpp")
+add_custom_command(
+  OUTPUT "${KANTOKU_CATALOG_LOADERS_CPP}"
+  COMMAND ${CMAKE_COMMAND}
+          -DINPUT=${KANTOKU_CATALOG_LOADERS_JSON}
+          -DOUTPUT=${KANTOKU_CATALOG_LOADERS_CPP}
+          -DINCLUDE=core/catalog/default_catalog_loaders.h
+          -DFUNCTION=default_catalog_loaders_json
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/src/core/catalog/embed_builtin_providers.cmake"
+  DEPENDS "${KANTOKU_CATALOG_LOADERS_JSON}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/core/catalog/embed_builtin_providers.cmake"
+  COMMENT "Embedding default catalog loader definitions"
+  VERBATIM)
+
 # Catalog core is built as its own static library (with the platform layer it
 # needs) so it stays independent from concurrent work on kantoku_core.
 add_library(kantoku_catalog_core STATIC
   ${KANTOKU_PLATFORM_SOURCES}
   src/core/exec/text.cpp
+  src/core/catalog/builtin_providers.cpp
   src/core/catalog/catalog_schema.cpp
   src/core/catalog/catalog_core_loader.cpp
   src/core/catalog/catalog_core_store.cpp
+  "${KANTOKU_BUILTIN_PROVIDERS_CPP}"
+  "${KANTOKU_CATALOG_LOADERS_CPP}"
 )
 target_include_directories(kantoku_catalog_core PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -231,6 +270,20 @@ add_executable(awesome-free-ai-apis
 )
 target_link_libraries(awesome-free-ai-apis PRIVATE awesome_free_ai_apis_adapter)
 
+# Dedicated catalog loader program for nejib1/Free-LLM.
+add_library(free_llm_list_adapter STATIC
+  tools/free-llm-list/free_llm_adapter.cpp
+)
+target_include_directories(free_llm_list_adapter PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/tools/free-llm-list"
+)
+target_link_libraries(free_llm_list_adapter PUBLIC kantoku_catalog_core)
+
+add_executable(free-llm-list
+  tools/free-llm-list/main.cpp
+)
+target_link_libraries(free-llm-list PRIVATE free_llm_list_adapter)
+
 add_executable(predefined-ai-apis
   tools/predefined-ai-apis/main.cpp
 )
@@ -251,6 +304,14 @@ add_executable(ktk
 )
 target_compile_definitions(ktk PRIVATE KANTOKU_CLI_DEFAULT_TUI=1)
 target_link_libraries(ktk PRIVATE kantoku_tui)
+
+# The builtin-providers catalog loader reads this file from {app_dir}.
+foreach(_loader_host kantoku-cli ktk)
+  add_custom_command(TARGET ${_loader_host} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/config/builtin-providers.json"
+            "$<TARGET_FILE_DIR:${_loader_host}>")
+endforeach()
 
 if(KANTOKU_ENABLE_GUI)
   add_subdirectory(src/gui)
@@ -455,6 +516,7 @@ add_executable(kantoku_catalog_core_tests
 target_link_libraries(kantoku_catalog_core_tests PRIVATE
   kantoku_catalog_core
   awesome_free_ai_apis_adapter
+  free_llm_list_adapter
 )
 target_compile_definitions(kantoku_catalog_core_tests PRIVATE
   KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/catalog-core-test-tmp"

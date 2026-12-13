@@ -134,6 +134,13 @@ struct ApiKeyResolution {
 
 ApiKeyResolution resolve_api_key(std::string_view spec);
 
+// Replaces the {session_id} placeholder in a provider header value. Providers
+// with their own session routing (for example OpenCode) declare the header in
+// the catalog JSON; the session id is supplied per request.
+std::string resolve_header_template(std::string_view value,
+                                    std::string_view session_id,
+                                    std::string_view fallback);
+
 std::unique_ptr<ILlmProvider> make_provider(const ProviderConfig& config,
                                             platform::IHttpClient& http);
 

@@ -77,7 +77,7 @@ struct AgentConfig {
   // When true, an untitled session gets an LLM-generated title from its
   // first prompt. config.json: "autoTitle": true. Off by default.
   bool auto_title = false;
-  int max_turns = 12;
+  int max_turns = 0;
 };
 
 struct ConfigLoadResult {

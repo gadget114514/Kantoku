@@ -100,6 +100,10 @@ Source: "kantoku.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "kantoku-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "ktk.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "kantoku-replay.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "free-llm-list.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "awesome-free-ai-apis.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "predefined-ai-apis.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "builtin-providers.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

@@ -100,6 +100,15 @@ export function roleLabel(role) {
   }
 }
 
+function isToolMarkerText(text) {
+  const value = String(text || "").trimStart();
+  return (
+    /^\[tool calls?:/i.test(value) ||
+    /^\[tool call[\s:]/i.test(value) ||
+    /^\[tool result[\s:]/i.test(value)
+  );
+}
+
 function messageModel(entry) {
   const role = String(entry.role || "assistant");
   const blocks = normalizeContent(entry.content);
@@ -108,8 +117,29 @@ function messageModel(entry) {
     rawModel && entry.provider && !String(rawModel).includes("/")
       ? `${entry.provider}/${rawModel}`
       : rawModel;
+  const hasText = blocks.some(
+    (block) => block.type === "text" && String(block.text || "").trim(),
+  );
+  const hasToolBlocks = blocks.some(
+    (block) => block.type === "tool" || block.type === "tool_result",
+  );
+  const toolMarker = isToolMarkerText(
+    blocks
+      .filter((block) => block.type === "text")
+      .map((block) => block.text)
+      .join("\n"),
+  );
+  const category =
+    toolMarker || (!hasText && hasToolBlocks)
+      ? "activity"
+      : role === "user"
+        ? "prompt"
+        : role === "assistant" && hasText
+          ? "chat"
+          : "activity";
   return {
     kind: "message",
+    category,
     id: entry.id || "",
     role,
     roleLabel: roleLabel(role),

@@ -136,7 +136,11 @@ nlohmann::json make_event(std::string type, nlohmann::json params,
 }
 
 std::string encode_line(const nlohmann::json& message) {
-  std::string line = message.dump();
+  // Tool output can contain bytes from the Windows ANSI codepage; never let
+  // the JSON encoder throw on them (replace with U+FFFD instead).
+  std::string line =
+      message.dump(-1, ' ', false,
+                   nlohmann::json::error_handler_t::replace);
   // JSON strings encode embedded newlines as \n, so one document is one line.
   std::replace(line.begin(), line.end(), '\n', ' ');
   line.push_back('\n');

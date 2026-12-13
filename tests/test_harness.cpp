@@ -494,7 +494,7 @@ void test_builtin_tool_sets() {
   CHECK(coding.permissions.write == WritePermission::Session);
   CHECK(coding.permissions.exec == ExecPermission::Full);
   CHECK_EQ(coding.summary_focus, std::string("code_changes"));
-  CHECK_EQ(coding.loop.max_turns, 12);
+  CHECK_EQ(coding.loop.max_turns, 0);
   CHECK_EQ(coding.compaction.trigger_ratio, 0.75);
   CHECK_EQ(coding.compaction.keep_recent_messages, std::size_t(6));
 

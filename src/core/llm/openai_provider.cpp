@@ -4,6 +4,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/exec/json_utf8.h"
 #include "core/llm/message_codec.h"
 #include "core/llm/provider_internal.h"
 
@@ -53,31 +54,22 @@ class OpenAiProvider final : public ILlmProvider {
       http_request.headers.emplace_back("Authorization", "Bearer " + api_key_);
     }
     for (const auto& header : config_.extra_headers) {
-      http_request.headers.push_back(header);
+      http_request.headers.emplace_back(
+          header.first, resolve_header_template(header.second,
+                                                request.session_id,
+                                                "kantoku-default"));
     }
-    if (config_.base_url.find("opencode.ai") != std::string_view::npos) {
-      auto has_session_header = [&]() {
-        for (const auto& header : http_request.headers) {
-          if (header.first.size() == 18) {
-            std::string lower = header.first;
-            for (char& ch : lower) {
-              ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            }
-            if (lower == "x-opencode-session") {
-              return true;
-            }
-          }
-        }
-        return false;
-      };
-      if (!has_session_header()) {
-        http_request.headers.emplace_back(
-            "x-opencode-session",
-            request.session_id.empty() ? "kantoku-default"
-                                       : request.session_id);
-      }
+    std::string body_warning;
+    http_request.body = exec::dump_json_with_diagnostics(
+        build_body(request, config_.base_url), "OpenAI request body",
+        &body_warning);
+    if (!body_warning.empty()) {
+      StreamResult result;
+      result.status = StreamStatus::Failed;
+      result.error = body_warning;
+      result.error_class = "invalid_utf8";
+      return result;
     }
-    http_request.body = build_body(request, config_.base_url).dump();
 
     std::map<int, ToolCall> tool_calls;
     bool done = false;

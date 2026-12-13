@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "loaders": [
+    {
+      "name": "builtin-providers",
+      "program": "{app_dir}/predefined-ai-apis",
+      "args": [
+        "kantoku-normalize",
+        "--in",
+        "{app_dir}/builtin-providers.json"
+      ],
+      "timeout_sec": 60,
+      "enabled": true
+    },
+    {
+      "name": "free-llm",
+      "program": "{app_dir}/free-llm-list",
+      "args": [
+        "fetch",
+        "--url",
+        "https://raw.githubusercontent.com/nejib1/Free-LLM/main/data/providers.json"
+      ],
+      "timeout_sec": 180,
+      "enabled": true
+    },
+    {
+      "name": "awesome-free-ai-apis",
+      "program": "{app_dir}/awesome-free-ai-apis",
+      "args": [
+        "fetch",
+        "--url",
+        "https://raw.githubusercontent.com/RitOnchain/awesome-free-ai-apis/main/data/providers.json"
+      ],
+      "timeout_sec": 180,
+      "enabled": true
+    }
+  ]
+}

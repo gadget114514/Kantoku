@@ -12,7 +12,9 @@
 
 #include "adapter.h"
 #include "core/catalog/catalog.h"
+#include "core/catalog/default_catalog_loaders.h"
 #include "core/exec/process.h"
+#include "free_llm_adapter.h"
 #include "platform/platform.h"
 #include "test_support.h"
 
@@ -317,6 +319,7 @@ void test_free_classification() {
       {"name", "Priced"},
       {"endpoints", {{"openai", "https://priced.example/v1"}}},
       {"auth", {{"key_prefix", "pk-"}}},
+      {"headers", {{"x-opencode-session", "{session_id}"}}},
       {"pricing", {{"input", 0.5}, {"output", 1.5}, {"free_tier", true},
                    {"raw", "$0.5 / $1.5 per 1M"}}},
       {"free", "full"},
@@ -325,6 +328,12 @@ void test_free_classification() {
   };
   const CatalogProvider parsed = kantoku::catalog::parse_provider(document);
   CHECK_EQ(parsed.auth.key_prefix, std::string("pk-"));
+  CHECK_EQ(parsed.headers.size(), std::size_t{1});
+  if (!parsed.headers.empty()) {
+    CHECK_EQ(parsed.headers.at(0).first,
+             std::string("x-opencode-session"));
+    CHECK_EQ(parsed.headers.at(0).second, std::string("{session_id}"));
+  }
   CHECK(parsed.pricing.has_pricing);
   CHECK_EQ(parsed.pricing.input_per_mtok, 0.5);
   CHECK_EQ(parsed.free, std::string("full"));
@@ -334,12 +343,108 @@ void test_free_classification() {
       kantoku::catalog::provider_to_json(parsed);
   CHECK_EQ(round_trip["auth"]["key_prefix"].get<std::string>(),
            std::string("pk-"));
+  CHECK_EQ(round_trip["headers"]["x-opencode-session"].get<std::string>(),
+           std::string("{session_id}"));
   CHECK_EQ(round_trip["free"].get<std::string>(), std::string("full"));
   CHECK_EQ(round_trip["models"][0]["free"].get<std::string>(),
            std::string("trial"));
   CHECK_EQ(kantoku::catalog::classify_free(parsed), std::string("full"));
   CHECK_EQ(kantoku::catalog::classify_free(parsed, &parsed.models.at(0)),
            std::string("trial"));
+}
+
+void test_free_llm_adapter() {
+  const nlohmann::json source = {
+      {"providers",
+       nlohmann::json::array(
+           {{{"slug", "groq"},
+             {"name", "Groq"},
+             {"type", "API"},
+             {"openai_compatible", true},
+             {"openai_base_url", "https://api.groq.com/openai/v1"},
+             {"signup_requirement", "registration"},
+             {"free_tier", "truly_free"},
+             {"category", "permanent"},
+             {"verified", true},
+             {"rate_limit", "30 RPM"},
+             {"daily_limit", "1000 requests/day"},
+             {"key_help_url", "https://console.groq.com/keys"},
+             {"needs", nlohmann::json::array()},
+             {"models",
+              nlohmann::json::array(
+                  {{{"id", "llama"}, {"name", "Llama"}, {"context", "128k"},
+                    {"context_tokens", 131072}, {"kind", "chat"},
+                    {"vision", false}},
+                   {{"id", "embed"}, {"kind", "embedding"}}})}},
+            {{"slug", "ollama"},
+             {"name", "Ollama"},
+             {"type", "Local"},
+             {"openai_compatible", true},
+             {"openai_base_url", "http://localhost:11434/v1"},
+             {"models", nlohmann::json::array()}},
+            {{"slug", "phone-provider"},
+             {"name", "Phone Provider"},
+             {"type", "API"},
+             {"openai_compatible", true},
+             {"openai_base_url", "https://api.example.com/{account_id}/v1"},
+             {"signup_requirement", "phone_verification"},
+             {"free_tier", "trial_credits"},
+             {"needs", nlohmann::json::array({"account_id"})},
+             {"models",
+              nlohmann::json::array(
+                  {{{"id", "m1"}, {"kind", "chat"},
+                    {"context_tokens", 8192}}})}}})}};
+
+  const free_llm_list::ConvertResult converted =
+      free_llm_list::convert_document(source);
+  CHECK(converted.ok());
+  CHECK_EQ(converted.warnings.size(), std::size_t{1});
+  CHECK_EQ(converted.document.at("providers").size(), std::size_t{2});
+  if (converted.document.at("providers").size() != 2) {
+    return;
+  }
+  const nlohmann::json& groq = converted.document.at("providers").at(0);
+  CHECK_EQ(groq.value("id", std::string()), std::string("groq"));
+  CHECK_EQ(groq.at("endpoints").value("openai", std::string()),
+           std::string("https://api.groq.com/openai/v1"));
+  CHECK_EQ(groq.at("auth").value("env", std::string()),
+           std::string("GROQ_API_KEY"));
+  CHECK_EQ(groq.at("auth").value("key_url", std::string()),
+           std::string("https://console.groq.com/keys"));
+  CHECK_EQ(groq.value("free", std::string()), std::string("full"));
+  CHECK_EQ(groq.at("models").size(), std::size_t{1});
+  if (!groq.at("models").empty()) {
+    CHECK_EQ(groq.at("models").at(0).value("id", std::string()),
+             std::string("llama"));
+    CHECK_EQ(groq.at("models").at(0).value("ctx", 0), 131072);
+    CHECK(groq.at("models").at(0).value("tools", false));
+  }
+  const nlohmann::json& phone = converted.document.at("providers").at(1);
+  CHECK_EQ(phone.value("id", std::string()), std::string("phone-provider"));
+  CHECK(phone.at("auth").value("phone", false));
+  CHECK_EQ(phone.value("free", std::string()), std::string("trial"));
+  CHECK(std::find(phone.at("url_params").begin(), phone.at("url_params").end(),
+                  "account_id") != phone.at("url_params").end());
+}
+
+void test_default_catalog_loaders_json() {
+  const nlohmann::json document = nlohmann::json::parse(
+      std::string(kantoku::catalog::default_catalog_loaders_json()), nullptr,
+      false);
+  CHECK(!document.is_discarded());
+  const LoaderDefsResult parsed = parse_loader_defs(document);
+  CHECK(parsed.ok());
+  CHECK_EQ(parsed.loaders.size(), std::size_t{3});
+  if (parsed.loaders.size() == 3) {
+    CHECK_EQ(parsed.loaders[0].name, std::string("builtin-providers"));
+    CHECK_EQ(parsed.loaders[0].program,
+             std::string("{app_dir}/predefined-ai-apis"));
+    CHECK_EQ(parsed.loaders[1].name, std::string("free-llm"));
+    CHECK_EQ(parsed.loaders[1].program,
+             std::string("{app_dir}/free-llm-list"));
+    CHECK(parsed.loaders[1].enabled);
+    CHECK_EQ(parsed.loaders[2].name, std::string("awesome-free-ai-apis"));
+  }
 }
 
 void test_run_loader_success() {
@@ -705,6 +810,8 @@ int main() {
   test_diff();
   test_store_merge_and_overrides();
   test_adapter_convert();
+  test_free_llm_adapter();
+  test_default_catalog_loaders_json();
   test_awesome_loader_end_to_end();
 
   const int failures = kantoku_test::failures();

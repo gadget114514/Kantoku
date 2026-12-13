@@ -316,6 +316,17 @@ Path resolve_config_dir() {
   return Path(base) / L"Kantoku";
 }
 
+Path executable_dir() {
+  std::wstring buffer(32768, L'\0');
+  const DWORD length =
+      GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+  if (length == 0 || length >= buffer.size()) {
+    return Path();
+  }
+  buffer.resize(length);
+  return Path(buffer).parent_path();
+}
+
 Path resolve_data_dir(const Path& workspace) {
   Path base = workspace;
   if (base.empty()) {

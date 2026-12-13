@@ -94,6 +94,24 @@ target_compile_definitions(kantoku PRIVATE
   NOMINMAX)
 target_compile_features(kantoku PRIVATE cxx_std_20)
 
+# Catalog loaders are external programs. Staging them next to kantoku.exe lets
+# the seeded loader definitions (which use the {app_dir} placeholder) work in
+# both development builds and installed copies.
+if(TARGET free-llm-list AND TARGET awesome-free-ai-apis AND TARGET predefined-ai-apis)
+  add_dependencies(kantoku free-llm-list awesome-free-ai-apis predefined-ai-apis)
+  add_custom_command(TARGET kantoku POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:free-llm-list>" "$<TARGET_FILE_DIR:kantoku>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:awesome-free-ai-apis>" "$<TARGET_FILE_DIR:kantoku>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:predefined-ai-apis>" "$<TARGET_FILE_DIR:kantoku>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/config/builtin-providers.json"
+            "$<TARGET_FILE_DIR:kantoku>"
+    COMMENT "Staging catalog loader executables and builtin-providers.json next to kantoku.exe")
+endif()
+
 # The PTY tab is backed by the optional kantoku_pty module.  When the module is
 # not built the pty.* RPC methods stay registered but answer Unsupported.
 if(TARGET kantoku_pty)

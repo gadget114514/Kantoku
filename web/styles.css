@@ -21,6 +21,8 @@
   --unread: #58a6ff;
   --bad: #ff6b6b;
   --mono: "Cascadia Mono", Consolas, "SFMono-Regular", monospace;
+  --chat-font-size: 13px;
+  --chat-line-height: 1.3;
   --left-width: 280px;
   --right-width: 330px;
 }
@@ -1087,9 +1089,9 @@ button.tiny:hover {
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 11px;
+  gap: 4px;
   min-height: 0;
-  padding: 14px 18px 10px;
+  padding: 6px 12px 4px;
   overflow-y: auto;
   overflow-wrap: anywhere;
 }
@@ -1115,16 +1117,19 @@ button.tiny:hover {
 }
 
 .message {
-  padding-left: 10px;
+  padding: 3px 6px 3px 6px;
   border-left: 2px solid transparent;
+  border-radius: 5px;
 }
 
 .message.role-user {
   border-left-color: var(--accent);
+  background: rgb(110 168 254 / 6%);
 }
 
 .message.role-assistant {
   border-left-color: var(--ok);
+  background: rgb(61 220 151 / 5%);
 }
 
 .message.role-tool {
@@ -1138,17 +1143,31 @@ button.tiny:hover {
 .message-head {
   display: flex;
   align-items: center;
-  gap: 7px;
-  min-height: 18px;
-  margin-bottom: 3px;
+  gap: 4px;
+  min-height: 14px;
+  margin-bottom: 0;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 10px;
 }
 
 .role {
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
+}
+
+.role-icon {
+  flex: none;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.kind-label {
+  flex: none;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.02em;
 }
 
 .role-user .role {
@@ -1189,7 +1208,7 @@ button.tiny:hover {
 .message-body {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 1px;
 }
 
 .stream-caret {
@@ -1253,7 +1272,8 @@ button.tiny:hover {
 
 .md {
   color: var(--text-2);
-  line-height: 1.55;
+  font-size: var(--chat-font-size);
+  line-height: var(--chat-line-height);
 }
 
 .md > *:first-child {
@@ -1265,7 +1285,7 @@ button.tiny:hover {
 }
 
 .md p {
-  margin: 0 0 8px;
+  margin: 0 0 2px;
 }
 
 .md h1,
@@ -1274,7 +1294,7 @@ button.tiny:hover {
 .md h4,
 .md h5,
 .md h6 {
-  margin: 12px 0 6px;
+  margin: 6px 0 3px;
   color: var(--text);
   line-height: 1.3;
 }
@@ -1313,8 +1333,8 @@ button.tiny:hover {
 
 .md ul,
 .md ol {
-  margin: 4px 0 8px;
-  padding-left: 20px;
+  margin: 2px 0 4px;
+  padding-left: 18px;
 }
 
 .md li {
@@ -1334,7 +1354,7 @@ button.tiny:hover {
 }
 
 .md blockquote {
-  margin: 8px 0;
+  margin: 4px 0;
   padding: 2px 10px;
   border-left: 3px solid var(--border-strong);
   color: var(--muted);
@@ -1430,7 +1450,7 @@ button.tiny:hover {
 /* ------------------------------------------------------------------- folds */
 
 .fold {
-  margin: 4px 0;
+  margin: 1px 0;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--panel);
@@ -1440,11 +1460,15 @@ button.tiny:hover {
 .fold summary {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 8px;
+  gap: 4px;
+  padding: 1px 5px;
+  line-height: 1.2;
   color: var(--text-2);
   cursor: pointer;
   list-style: none;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
 }
 
 .fold summary::-webkit-details-marker {
@@ -1467,12 +1491,16 @@ button.tiny:hover {
 }
 
 .fold-title {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
   font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .fold-hint {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   color: var(--faint);
@@ -1482,8 +1510,13 @@ button.tiny:hover {
   white-space: nowrap;
 }
 
+/* When a fold is open the body shows the same text as the preview hint. */
+.fold[open] > summary .fold-hint {
+  display: none;
+}
+
 .fold-body {
-  padding: 6px 8px;
+  padding: 3px 5px;
 }
 
 .fold.tool {
@@ -1823,6 +1856,20 @@ pre.json {
 
 .harness-pill[data-color="amber"] {
   --harness-color: #f5b74e;
+}
+
+.mode-pill[data-mode="plan"] {
+  --harness-color: #f5b74e;
+  color: var(--warn);
+}
+
+.mode-pill[data-mode="build"] {
+  --harness-color: #3ddc97;
+}
+
+.mode-pill[data-mode="readonly"] {
+  --harness-color: #8590a1;
+  color: var(--muted);
 }
 
 .harness-pill[data-color="violet"] {
@@ -3118,6 +3165,29 @@ button.solid.danger:hover:not(:disabled) {
   white-space: nowrap;
 }
 
+.chat-usage {
+  flex: none;
+  padding: 2px 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.msg-collapse {
+  flex: none;
+  min-width: 18px;
+  padding: 0 4px;
+  line-height: 1;
+}
+
+.message-collapsed .message-head {
+  border-bottom: none;
+}
+
 .pending-response {
   border-style: dashed;
   opacity: 0.92;
@@ -3323,6 +3393,14 @@ button.solid.danger:hover:not(:disabled) {
 
 :root[data-theme="light"] .md code {
   color: #1f2a37;
+}
+
+:root[data-theme="light"] .message.role-user {
+  background: rgb(110 168 254 / 8%);
+}
+
+:root[data-theme="light"] .message.role-assistant {
+  background: rgb(61 220 151 / 7%);
 }
 
 :root[data-theme="light"] .fold.thinking {
@@ -3573,8 +3651,10 @@ button.solid.danger:hover:not(:disabled) {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 170px;
+  min-height: 96px;
+  max-height: 60vh;
   overflow-y: auto;
+  resize: vertical;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg);
@@ -3721,6 +3801,11 @@ button.solid.danger:hover:not(:disabled) {
   min-width: 140px;
 }
 
+.catalog-sort {
+  flex: 0 0 auto;
+  max-width: 220px;
+}
+
 .catalog-filter {
   display: flex;
   align-items: center;
@@ -3734,8 +3819,10 @@ button.solid.danger:hover:not(:disabled) {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 260px;
+  min-height: 140px;
+  max-height: 70vh;
   overflow-y: auto;
+  resize: vertical;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg);

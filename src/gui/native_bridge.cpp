@@ -32,7 +32,10 @@ void NativeBridge::start() {
   }
   stop_ = false;
   dispatcher_.set_event_sink(
-      [this](const nlohmann::json& event) { post(event.dump()); });
+      [this](const nlohmann::json& event) {
+        post(event.dump(-1, ' ', false,
+                        nlohmann::json::error_handler_t::replace));
+      });
   for (std::size_t i = 0; i < kWorkerCount; ++i) {
     workers_.emplace_back([this] { run(); });
   }
@@ -97,7 +100,8 @@ void NativeBridge::run() {
 
     const auto response = dispatcher_.handle_line(message);
     if (response.has_value()) {
-      post(response->dump());
+      post(response->dump(-1, ' ', false,
+                          nlohmann::json::error_handler_t::replace));
     }
   }
 }

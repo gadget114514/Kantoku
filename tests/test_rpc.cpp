@@ -1568,6 +1568,15 @@ void test_catalog_onboarding_rpc() {
   CHECK(opened.value("ok", false));
   CHECK(opened_urls.size() == 1 &&
         opened_urls.front() == "https://alpha.example/keys");
+  // Built-in providers resolve through builtin-providers.json instead of the
+  // catalog store.
+  const json builtin_opened =
+      service.open_key_page({{"providerId", "openai"}});
+  CHECK(builtin_opened.value("ok", false));
+  CHECK_EQ(builtin_opened.value("url", std::string()),
+           std::string("https://platform.openai.com/api-keys"));
+  CHECK(opened_urls.size() == 2 &&
+        opened_urls.back() == "https://platform.openai.com/api-keys");
   CHECK(!service.open_key_page({{"providerId", "gamma"}}).value("ok", true));
   CHECK(!service.open_key_page({{"providerId", "beta"}}).value("ok", true));
   CHECK(!service.open_key_page({{"providerId", "nope"}}).value("ok", true));

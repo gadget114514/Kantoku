@@ -8,7 +8,7 @@ import {
   scrollToBottom,
   showToast,
 } from "./dom.js";
-import { renderMarkdown, markdownToText } from "./markdown.js";
+import { escapeHtml, renderMarkdown, markdownToText } from "./markdown.js";
 import {
   entryToModel,
   summarizeToolInput,
@@ -27,19 +27,32 @@ function jsonBlock(value) {
   return h("pre", { class: "json" }, h("code", { text: text ?? "" }));
 }
 
-function fold({ className = "", title, hint = "", body, open = false, icon = "▸" }) {
+function fold({ className = "", title, hint = "", body, open = false, icon = "▸", tooltip = "" }) {
   return h(
     "details",
     { class: `fold ${className}`.trim(), open },
     h(
       "summary",
-      {},
+      tooltip ? { title: tooltip } : {},
       h("span", { class: "fold-icon", text: icon, "aria-hidden": "true" }),
       h("span", { class: "fold-title", text: title }),
       hint ? h("span", { class: "fold-hint", text: hint }) : null,
     ),
     h("div", { class: "fold-body" }, body),
   );
+}
+
+function looksLikeDiff(text) {
+  const value = String(text || "");
+  if (/^diff --git /m.test(value)) return true;
+  return (
+    /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/m.test(value) &&
+    /^(---|\+\+\+) /m.test(value)
+  );
+}
+
+function diffBlock(text) {
+  return h("pre", { class: "json diff" }, h("code", { text: String(text || "") }));
 }
 
 const CONTEXT_TAG_RE =
@@ -106,7 +119,8 @@ function renderUrlFold(source) {
   );
   return fold({
     className: "url-fold",
-    title: urls.length === 1 ? "URL" : `URLs (${urls.length})`,
+    title: "🔗",
+    tooltip: urls.length === 1 ? "URL" : `URLs (${urls.length})`,
     hint: urls[0],
     body: h("div", { class: "url-fold-list" }, ...rows),
     open: false,
@@ -118,7 +132,8 @@ function renderContextFolds(contexts) {
   const buildFold = (ctx) =>
     fold({
       className: "context-fold",
-      title: ctx.title,
+      title: "📎",
+      tooltip: ctx.title,
       hint: markdownToText(ctx.body, 80),
       body: h("div", { class: "md", html: renderMarkdown(ctx.body) }),
       open: false,
@@ -128,7 +143,8 @@ function renderContextFolds(contexts) {
   }
   return fold({
     className: "context-fold context-group",
-    title: `Context (${contexts.length})`,
+    title: "📎",
+    tooltip: `Context (${contexts.length})`,
     hint: contexts.map((ctx) => ctx.title).join(", "),
     body: h("div", { class: "tool-group-body" }, ...contexts.map(buildFold)),
     open: false,
@@ -161,6 +177,13 @@ export class ChatView {
     this.sessionId = "";
     this.header = null;
     this.stream = null;
+    this.pendingToolNodes = [];
+    this.virtualParent = null;
+    this.virtualParentBody = null;
+    this.virtualParentLabels = [];
+    this.virtualParentCount = 0;
+    this.virtualParentAllTools = true;
+    this.lastChatNode = null;
     this.escalationIds = new Set();
     this.approvalIds = new Set();
     this.topicProposalIds = new Set();
@@ -233,6 +256,9 @@ export class ChatView {
   clear() {
     this.clearPending();
     this.stream = null;
+    this.resetVirtualParent();
+    this.pendingToolNodes = [];
+    this.lastChatNode = null;
     this.timeline.replaceChildren();
     this.escalationIds.clear();
     this.approvalIds.clear();
@@ -251,28 +277,6 @@ export class ChatView {
         "Send a message below to start the session.",
       );
     }
-    let activityGroup = null;
-    const flushActivityGroup = () => {
-      if (!activityGroup) return;
-      const summary = [...new Set(activityGroup.labels)].slice(0, 4).join(", ");
-      if (activityGroup.count === 1 && !activityGroup.hasTools) {
-        this.timeline.append(activityGroup.nodes[0]);
-      } else {
-        const title = activityGroup.allTools
-          ? `Tools (${activityGroup.count})`
-          : `Activity (${activityGroup.count})`;
-        this.timeline.append(
-          fold({
-            className: "tool-group activity-group",
-            title,
-            hint: summary || "non-conversation activity",
-            body: h("div", { class: "tool-group-body" }, ...activityGroup.nodes),
-            open: false,
-          }),
-        );
-      }
-      activityGroup = null;
-    };
     const isToolEntry = (model) => {
       if (!model || model.kind !== "message") return false;
       if (model.role === "tool") return true;
@@ -286,44 +290,36 @@ export class ChatView {
       const trimmed = String(model.text || "").trimStart();
       return (
         trimmed.startsWith("[TOOL CALL ") ||
-        trimmed.startsWith("[TOOL RESULT ")
+        trimmed.startsWith("[TOOL RESULT ") ||
+        /^\[tool calls?:/i.test(trimmed)
       );
     };
     const isNonConversationEntry = (model) => {
       if (!model) return false;
       if (isToolEntry(model)) return true;
       if (model.kind === "message") {
-        return model.role === "system" || model.role === "developer";
+        return model.category === "activity";
       }
       return model.kind !== "harness";
     };
+    this.resetVirtualParent();
+    this.lastChatNode = null;
     for (const entry of entries) {
       const model = entryToModel(entry);
       if (!model) continue;
       if (isNonConversationEntry(model)) {
-        const tool = isToolEntry(model);
-        if (!activityGroup) {
-          activityGroup = { count: 0, labels: [], nodes: [], allTools: true, hasTools: false };
-        }
-        activityGroup.count += 1;
-        if (tool) activityGroup.hasTools = true;
-        else activityGroup.allTools = false;
-        for (const block of model.blocks || []) {
-          if (block.name) activityGroup.labels.push(block.name);
-        }
-        const match = String(model.text || "").match(/^\[TOOL (?:CALL|RESULT)\s+([^\]]+)\]/);
-        if (match && match[1]) activityGroup.labels.push(match[1]);
-        if (!tool && (model.title || model.roleLabel)) {
-          activityGroup.labels.push(model.title || model.roleLabel);
-        }
         const node = this.buildModelNode(model);
-        if (node) activityGroup.nodes.push(node);
+        if (!node) continue;
+        let label = model.title || model.roleLabel || model.type || "";
+        if (isToolEntry(model)) {
+          const named = (model.blocks || []).find((b) => b && b.name);
+          label = named ? named.name : "tool";
+        }
+        this.appendToVirtualParent(node, label, 1, isToolEntry(model));
       } else {
-        flushActivityGroup();
         this.appendModel(model);
       }
     }
-    flushActivityGroup();
     this.decorateEntries(entries);
     for (const escalation of escalations) this.addEscalation(escalation);
     for (const approval of approvals) this.addApproval(approval);
@@ -433,23 +429,235 @@ export class ChatView {
       default:
         return fold({
           className: "raw",
-          title: model.title || model.type || "Entry",
+          title: "📄",
+          tooltip: model.title || model.type || "Entry",
           hint: model.ts ? formatClock(model.ts) : "",
           body: jsonBlock(model.value),
         });
     }
   }
 
+  resetVirtualParent() {
+    this.virtualParent = null;
+    this.virtualParentBody = null;
+    this.virtualParentLabels = [];
+    this.virtualParentCount = 0;
+    this.virtualParentAllTools = true;
+  }
+
+  ensureVirtualParent() {
+    if (this.virtualParent) return this.virtualParent;
+    const body = h("div", { class: "tool-group-body virtual-parent-body" });
+    const parent = fold({
+      className: "tool-group virtual-parent",
+      title: "[TOOL] (0)",
+      tooltip: "Activity",
+      hint: "",
+      body,
+      open: false,
+    });
+    this.virtualParent = parent;
+    this.virtualParentBody = body;
+    let anchor = this.lastChatNode;
+    while (anchor && anchor.parentElement !== this.timeline) {
+      anchor = anchor.parentElement;
+    }
+    if (anchor) {
+      anchor.after(parent);
+    } else {
+      this.timeline.append(parent);
+    }
+    return parent;
+  }
+
+  appendToVirtualParent(node, label = "", count = 1, isTool = true) {
+    if (!node) return null;
+    const parent = this.ensureVirtualParent();
+    this.virtualParentBody.append(node);
+    this.virtualParentCount += Math.max(1, Number(count) || 1);
+    if (!isTool) this.virtualParentAllTools = false;
+    if (label) this.virtualParentLabels.push(label);
+    const title = parent.querySelector(".fold-title");
+    if (title) {
+      title.textContent = `[${this.virtualParentAllTools ? "TOOL" : "ACTIVITY"}] (${this.virtualParentCount})`;
+    }
+    const hint = parent.querySelector(".fold-hint");
+    if (hint) {
+      hint.textContent = [...new Set(this.virtualParentLabels)]
+        .slice(0, 4)
+        .join(", ");
+    }
+    return parent;
+  }
+
+  moveToolGroupsToVirtualParent(article) {
+    if (!article) return;
+    for (const group of article.querySelectorAll(
+      ":scope > .message-body > .tool-group",
+    )) {
+      const count = group.querySelectorAll(".tool-group-body > .fold").length || 1;
+      group.open = true;
+      this.appendToVirtualParent(group, "tools", count, true);
+    }
+  }
+
   appendModel(model) {
     const node = this.buildModelNode(model);
-    if (node) this.timeline.append(node);
+    if (!node) return null;
+    if (model.kind === "harness") {
+      this.resetVirtualParent();
+      this.timeline.append(node);
+      this.lastChatNode = node;
+      return node;
+    }
+    const hasTextBlocks =
+      Array.isArray(model.blocks) &&
+      model.blocks.some(
+        (block) => block.type === "text" && String(block.text || "").trim(),
+      );
+    const isChat =
+      model.kind === "message" &&
+      (model.category === "chat" ||
+        model.category === "prompt" ||
+        ((model.role === "user" || model.role === "assistant") && hasTextBlocks));
+    if (isChat) {
+      this.resetVirtualParent();
+      this.timeline.append(node);
+      this.lastChatNode = node;
+      if (model.role === "assistant") {
+        this.maybeGroupAssistant(node);
+      }
+      this.moveToolGroupsToVirtualParent(node);
+    } else {
+      const isTool =
+        model.kind === "message" &&
+        Array.isArray(model.blocks) &&
+        model.blocks.length > 0 &&
+        model.blocks.every(
+          (block) => block.type === "tool" || block.type === "tool_result",
+        );
+      this.appendToVirtualParent(
+        node,
+        model.roleLabel || model.title || model.type || "",
+        1,
+        isTool,
+      );
+    }
     return node;
   }
 
-  renderBlock(block) {
+  // Consecutive assistant replies are folded into one collapsible run so a
+  // burst of supervisor/agent output does not flood the timeline.
+  maybeGroupAssistant(node, reveal = false) {
+    if (!node?.matches?.("article.message.role-assistant")) return null;
+    if (
+      node.classList.contains("streaming") ||
+      node.classList.contains("pending-response")
+    ) {
+      return null;
+    }
+    const isAssistant = (el) =>
+      el?.matches?.("article.message.role-assistant") &&
+      !el.classList.contains("streaming") &&
+      !el.classList.contains("pending-response");
+    const isRun = (el) => el?.matches?.("details.assistant-run");
+    const countOf = (run) =>
+      run?.querySelectorAll?.(".assistant-run-body > article.message").length ||
+      0;
+
+    const prev = node.previousElementSibling;
+    if (isRun(prev)) {
+      const body = prev.querySelector(".assistant-run-body");
+      if (!body) return prev;
+      body.append(node);
+      prev.open = true;
+      const title = prev.querySelector(".fold-title");
+      if (title) title.textContent = `[Chat] (${countOf(prev)})`;
+      return prev;
+    }
+    if (!isAssistant(prev)) return null;
+
+    const body = h("div", { class: "assistant-run-body" });
+    const run = fold({
+      className: "assistant-run",
+      title: "[Chat] (2)",
+      tooltip: "Responses",
+      hint: "",
+      body,
+      open: reveal,
+    });
+    this.timeline.insertBefore(run, prev);
+    body.append(prev, node);
+    return run;
+  }
+
+  renderToolMarkerText(text, role = "") {
+    const value = String(text || "");
+    const actor = role === "user" ? "USER" : "SUPERVISOR";
+    const calls = value.match(/^\[tool calls?:\s*([^\]]*)\]\s*([\s\S]*)$/i);
+    if (calls) {
+      const names = calls[1]
+        .split(",")
+        .map((name) => name.trim())
+        .filter(Boolean);
+      const payload = calls[2].trim();
+      return fold({
+        className: "tool",
+        title: `[${actor}] 🔧 ${names.join(", ") || "tool"}`,
+        tooltip: `Tool calls (${actor})`,
+        hint: payload ? markdownToText(payload, 90) : names.join(", "),
+        body: payload
+          ? h("pre", { class: "json" }, h("code", { text: payload }))
+          : h("div", {
+              class: "field-hint",
+              text: "No tool arguments were recorded for this step.",
+            }),
+        open: true,
+      });
+    }
+    const call = value.match(/^\[TOOL CALL\s+([^\]]+)\]\s*([\s\S]*)$/i);
+    if (call) {
+      const name = call[1].trim();
+      const payload = call[2].trim();
+      return fold({
+        className: "tool",
+        title: `[${actor}] 🔧 ${name}`,
+        tooltip: `Tool: ${name} (${actor})`,
+        hint: markdownToText(payload, 90),
+        body: payload
+          ? h("pre", { class: "json" }, h("code", { text: payload }))
+          : h("div", {
+              class: "field-hint",
+              text: "No tool arguments were recorded for this step.",
+            }),
+        open: true,
+      });
+    }
+    const result = value.match(/^\[TOOL RESULT\s+([^\]]+)\]\s*([\s\S]*)$/i);
+    if (result) {
+      const name = result[1].trim();
+      const payload = result[2].trim();
+      return fold({
+        className: "tool-result",
+        title: `[${actor}] 📦 ${name}`,
+        tooltip: `Result: ${name} (${actor})`,
+        hint: markdownToText(payload, 90),
+        body: h("pre", { class: "json" }, h("code", { text: payload })),
+        open: true,
+      });
+    }
+    return null;
+  }
+
+  renderBlock(block, role = "") {
     switch (block.type) {
-      case "text":
-        return h("div", { class: "md", html: renderMarkdown(block.text) });
+      case "text": {
+        const marker = this.renderToolMarkerText(block.text, role);
+        if (marker) return marker;
+        return looksLikeDiff(block.text)
+          ? diffBlock(block.text)
+          : h("div", { class: "md", html: renderMarkdown(block.text) });
+      }
       case "tool": {
         const rawJson = typeof block.input === "string"
           ? block.input
@@ -461,7 +669,8 @@ export class ChatView {
               h("div", { class: "field-hint", text: summarizeToolInput(block.input) || "Arguments" }),
               fold({
                 className: "raw",
-                title: "Arguments JSON",
+                title: "🧾",
+                tooltip: "Arguments JSON",
                 hint: `${rawJson.length} chars`,
                 body: jsonBlock(block.input),
                 open: false,
@@ -470,9 +679,11 @@ export class ChatView {
           : jsonBlock(block.input);
         return fold({
           className: "tool",
-          title: `Tool: ${block.name}`,
+          title: `[${role === "user" ? "USER" : "SUPERVISOR"}] 🔧 ${block.name}`,
+          tooltip: `Tool: ${block.name}`,
           hint: summarizeToolInput(block.input),
           body,
+          open: true,
         });
       }
       case "tool_result": {
@@ -486,7 +697,8 @@ export class ChatView {
               h("pre", { class: "json fold-preview" }, h("code", { text: lines.slice(0, 4).join("\n").slice(0, 240) })),
               fold({
                 className: "raw",
-                title: "Full output",
+                title: "📄",
+                tooltip: "Full output",
                 hint: `${lines.length} lines · ${text.length} chars`,
                 body: h("pre", { class: "json" }, h("code", { text })),
                 open: false,
@@ -495,15 +707,18 @@ export class ChatView {
           : h("pre", { class: "json" }, h("code", { text }));
         return fold({
           className: `tool-result${block.error ? " error" : ""}`,
-          title: `Result: ${block.name}`,
+          title: `[${role === "user" ? "USER" : "SUPERVISOR"}] 📦 ${block.name}`,
+          tooltip: `Result: ${block.name}`,
           hint: markdownToText(text, 90),
           body,
+          open: true,
         });
       }
       case "thinking":
         return fold({
           className: "thinking",
-          title: "Reasoning",
+          title: "🧠",
+          tooltip: "Reasoning",
           hint: markdownToText(block.text, 90),
           body: h("div", { class: "md", html: renderMarkdown(block.text) }),
         });
@@ -512,13 +727,37 @@ export class ChatView {
       default:
         return fold({
           className: "raw",
-          title: "Raw block",
+          title: "🧱",
+          tooltip: "Raw block",
           body: jsonBlock(block.value),
         });
     }
   }
 
   renderMessage(model) {
+    if (
+      model.category === "activity" &&
+      model.role !== "system" &&
+      model.role !== "developer"
+    ) {
+      const wrapper = h("div", { class: "tool-message" });
+      for (const block of model.blocks) {
+        if (
+          block.type === "tool" ||
+          block.type === "tool_result" ||
+          block.type === "thinking"
+        ) {
+          wrapper.append(this.renderBlock(block, model.role));
+        } else if (block.type === "text") {
+          const marker = this.renderToolMarkerText(block.text, model.role);
+          wrapper.append(
+            marker ||
+              h("pre", { class: "json" }, h("code", { text: block.text })),
+          );
+        }
+      }
+      return wrapper;
+    }
     const article = h("article", {
       class: `message role-${model.role}`,
       dataset: { entryId: model.id || "" },
@@ -529,11 +768,34 @@ export class ChatView {
         ? String(this.providerLabel() || "")
         : "";
     const modelChip = rawModel ? (provider ? `${provider}/${rawModel}` : rawModel) : "";
+    const isPrompt = model.category === "prompt";
+    const canCollapse = model.role === "user" || model.role === "assistant";
+    const collapseBtn = canCollapse
+      ? h("button", {
+          type: "button",
+          class: "tiny msg-collapse",
+          text: "▾",
+          hidden: true,
+          title: "Collapse message",
+        })
+      : null;
+    const kindLabel = canCollapse
+      ? h("span", {
+          class: "kind-label",
+          text: isPrompt ? "[Prompt]" : "[Chat]",
+          title: isPrompt ? "Prompt" : "Chat reply",
+        })
+      : null;
+    const headerContext = h("span", { class: "message-context" });
+    const seenHeaderContext = new Set();
     article.append(
       h(
         "header",
         { class: "message-head" },
         h("span", { class: "role", text: model.roleLabel }),
+        collapseBtn,
+        kindLabel,
+        headerContext,
         modelChip ? h("span", { class: "chip", text: modelChip }) : null,
         model.ts ? h("time", { class: "time", text: formatClock(model.ts) }) : null,
         model.usage
@@ -591,30 +853,67 @@ export class ChatView {
     const body = h("div", { class: "message-body" });
     const toolNodes = [];
     const toolNames = [];
+    let hasReplyText = false;
     for (const block of model.blocks) {
       if (block.type === "tool" || block.type === "tool_result") {
         if (block.name) toolNames.push(block.name);
-        toolNodes.push(this.renderBlock(block));
+        toolNodes.push(this.renderBlock(block, model.role));
       } else if (block.type === "text" && (model.role === "user" || model.role === "assistant")) {
         const { contexts, mainText } = splitContextSections(block.text);
-        const contextFold = renderContextFolds(contexts);
+        const headerContexts = [];
+        const bodyContexts = [];
+        for (const ctx of contexts) {
+          if (ctx.title === "[Session folders]" || ctx.title === "[SESSION PURPOSE]") {
+            headerContexts.push(ctx);
+          } else {
+            bodyContexts.push(ctx);
+          }
+        }
+        for (const ctx of headerContexts) {
+          const key = `${ctx.title}|${ctx.body}`;
+          if (seenHeaderContext.has(key)) continue;
+          seenHeaderContext.add(key);
+          let icon = "📁";
+          let text = ctx.body.trim();
+          if (ctx.title === "[Session folders]") {
+            icon = "📁";
+            const first =
+              text
+                .split("\n")
+                .map((line) => line.replace(/^-\s*/, "").trim())
+                .filter(Boolean)[0] || text;
+            text = first.split(/[\\/]/).filter(Boolean).pop() || first;
+          } else if (ctx.title === "[SESSION PURPOSE]") {
+            icon = "🎯";
+            text = text.split("\n")[0] || "purpose";
+          }
+          headerContext.append(
+            h("span", {
+              class: "chip message-context-chip",
+              title: `${ctx.title}\n${ctx.body}`,
+              text: `${icon} ${text}`,
+            }),
+          );
+        }
+        const contextFold = renderContextFolds(bodyContexts);
         if (contextFold) body.append(contextFold);
         if (mainText) {
-          const mdNode = h("div", { class: "md", html: renderMarkdown(mainText) });
+          if (!isPrompt) hasReplyText = true;
+          // Prompts and replies render directly; the header collapse button
+          // and role label replace the old inner fold row. Diffs stay plain.
           body.append(
-            fold({
-              className: `message-fold ${model.role === "user" ? "user-prompt-fold" : "assistant-reply-fold"}`,
-              title: model.role === "user" ? "Prompt" : "Reply",
-              hint: markdownToText(mainText, 90),
-              body: mdNode,
-              open: true,
-            }),
+            looksLikeDiff(mainText)
+              ? diffBlock(mainText)
+              : h("div", {
+                  class: `md ${isPrompt ? "prompt-body" : "reply-body"}`,
+                  html: renderMarkdown(mainText),
+                }),
           );
           const urlFold = renderUrlFold(mainText);
           if (urlFold) body.append(urlFold);
         }
       } else {
-        body.append(this.renderBlock(block));
+        body.append(this.renderBlock(block, model.role));
         if (block.type === "text") {
           const urlFold = renderUrlFold(block.text);
           if (urlFold) body.append(urlFold);
@@ -625,18 +924,33 @@ export class ChatView {
       body.append(
         fold({
           className: "tool-group",
-          title: `Tools (${toolNodes.length})`,
+          title: `🛠️ (${toolNodes.length})`,
+          tooltip: "Tools",
           hint: [...new Set(toolNames)].join(", "),
           body: h("div", { class: "tool-group-body" }, ...toolNodes),
           open: false,
         }),
       );
     }
+    // Replies are collapsible from their header; replies that only contain
+    // tool calls start collapsed.
+    if (collapseBtn && body.children.length > 0) {
+      collapseBtn.hidden = false;
+      const setCollapsed = (collapsed) => {
+        body.hidden = collapsed;
+        collapseBtn.textContent = collapsed ? "▸" : "▾";
+        collapseBtn.title = collapsed ? "Expand message" : "Collapse message";
+        article.classList.toggle("message-collapsed", collapsed);
+      };
+      setCollapsed(false);
+      collapseBtn.addEventListener("click", () => setCollapsed(!body.hidden));
+    }
     if (model.role === "system" || model.role === "developer") {
       article.append(
         fold({
           className: "system-message",
-          title: model.roleLabel || "System",
+          title: "⚙️",
+          tooltip: model.roleLabel || "System",
           hint: markdownToText(model.text, 90),
           body,
           open: false,
@@ -663,7 +977,8 @@ export class ChatView {
       ),
       fold({
         className: "input-body",
-        title: "Input payload",
+        title: "📥",
+        tooltip: "Input payload",
         hint: markdownToText(model.text, 90),
         body: h("div", { class: "message-body md", html: renderMarkdown(model.text) }),
         open: false,
@@ -675,7 +990,8 @@ export class ChatView {
   renderOutput(model) {
     return fold({
       className: "output",
-      title: `Session output v${model.version}`,
+      title: "📤",
+      tooltip: `Session output v${model.version}`,
       hint: markdownToText(typeof model.output === "string" ? model.output : JSON.stringify(model.output), 90),
       body: jsonBlock(model.output),
     });
@@ -685,7 +1001,8 @@ export class ChatView {
     const body = model.text
       ? fold({
           className: "notice-text",
-          title: "Details",
+          title: "ℹ️",
+          tooltip: "Details",
           hint: markdownToText(model.text, 90),
           body: h("div", { class: "md", html: renderMarkdown(model.text) }),
           open: false,
@@ -840,23 +1157,48 @@ export class ChatView {
     });
     const body = h("div", { class: "md stream-body" });
     const extras = h("div", { class: "stream-extras" });
+    const collapseBtn = h("button", {
+      type: "button",
+      class: "tiny msg-collapse",
+      text: "▾",
+      title: "Collapse message",
+    });
+    const kindLabel = h("span", {
+      class: "kind-label",
+      text: "[Chat]",
+      title: "Chat reply",
+    });
+    const setCollapsed = (collapsed) => {
+      body.hidden = collapsed;
+      extras.hidden = collapsed;
+      collapseBtn.textContent = collapsed ? "▸" : "▾";
+      collapseBtn.title = collapsed ? "Expand message" : "Collapse message";
+      article.classList.toggle("message-collapsed", collapsed);
+    };
+    collapseBtn.addEventListener("click", () => setCollapsed(!body.hidden));
     article.append(
       h(
         "header",
         { class: "message-head" },
         h("span", { class: "role", text: "Supervisor" }),
+        collapseBtn,
+        kindLabel,
         h("span", { class: "chip streaming-chip", text: "streaming…" }),
       ),
       body,
       extras,
     );
     this.timeline.append(article);
+    this.resetVirtualParent();
+    this.lastChatNode = article;
     this.stream = {
       runId: params.runId || "",
       sessionId: params.sessionId || "",
       article,
       body,
       extras,
+      collapseBtn,
+      setCollapsed,
       buffer: "",
       frame: 0,
     };
@@ -883,7 +1225,9 @@ export class ChatView {
       // Only the tail message is repainted; the rest of the timeline is
       // untouched while tokens stream in.
       stream.body.innerHTML =
-        renderMarkdown(stream.buffer) +
+        (looksLikeDiff(stream.buffer)
+          ? `<pre class="json diff"><code>${escapeHtml(stream.buffer)}</code></pre>`
+          : renderMarkdown(stream.buffer)) +
         '<span class="stream-caret" aria-hidden="true"></span>';
       this.follow();
     });
@@ -898,16 +1242,13 @@ export class ChatView {
     if (stream.frame) window.cancelAnimationFrame(stream.frame);
     stream.frame = 0;
     stream.body.replaceChildren(
-      fold({
-        className: "message-fold assistant-reply-fold",
-        title: "Reply",
-        hint: markdownToText(stream.buffer, 90),
-        body: h("div", { class: "md", html: renderMarkdown(stream.buffer) }),
-        open: true,
-      }),
+      looksLikeDiff(stream.buffer)
+        ? diffBlock(stream.buffer)
+        : h("div", { class: "md reply-body", html: renderMarkdown(stream.buffer) }),
     );
     const urlFold = renderUrlFold(stream.buffer);
     if (urlFold) stream.extras.append(urlFold);
+    stream.setCollapsed(false);
     stream.article.classList.remove("streaming");
     const chip = stream.article.querySelector(".streaming-chip");
     if (chip) {
@@ -921,6 +1262,7 @@ export class ChatView {
       );
     }
     this.stream = null;
+    this.maybeGroupAssistant(stream.article, true);
     this.follow();
   }
 
@@ -930,7 +1272,8 @@ export class ChatView {
       const groupBody = h("div", { class: "tool-group-body" });
       const details = fold({
         className: "tool-group",
-        title: "Tools (0)",
+        title: "🛠️ (0)",
+        tooltip: "Tools",
         hint: "",
         body: groupBody,
         open: false,
@@ -950,38 +1293,32 @@ export class ChatView {
 
   appendToolCall(params) {
     if (!this.stream) this.beginStream(params);
-    const group = this.ensureStreamToolGroup();
     const toolName = params.tool || "tool";
-    group.count += 1;
-    if (!group.names.includes(toolName)) group.names.push(toolName);
-    if (group.titleEl) group.titleEl.textContent = `Tools (${group.count})`;
-    if (group.hintEl) group.hintEl.textContent = group.names.join(", ");
     const details = fold({
       className: "tool",
-      title: `Tool: ${toolName}`,
+      title: `[SUPERVISOR] 🔧 ${toolName}`,
+      tooltip: `Tool: ${toolName} (SUPERVISOR)`,
       hint: summarizeToolInput(params.arguments),
       body: jsonBlock(params.arguments),
+      open: true,
     });
-    group.body.append(details);
+    this.appendToVirtualParent(details, toolName);
     this.follow();
   }
 
   appendToolResult(params) {
     if (!this.stream) this.beginStream(params);
-    const group = this.ensureStreamToolGroup();
     const toolName = params.tool || "tool";
-    group.count += 1;
-    if (!group.names.includes(toolName)) group.names.push(toolName);
-    if (group.titleEl) group.titleEl.textContent = `Tools (${group.count})`;
-    if (group.hintEl) group.hintEl.textContent = group.names.join(", ");
     const text = String(params.text ?? params.detail ?? "");
     const details = fold({
       className: "tool-result",
-      title: `Result: ${toolName}`,
+      title: `[USER] 📦 ${toolName}`,
+      tooltip: `Result: ${toolName} (USER)`,
       hint: markdownToText(text, 90),
       body: h("pre", { class: "json" }, h("code", { text })),
+      open: true,
     });
-    group.body.append(details);
+    this.appendToVirtualParent(details, toolName);
     this.follow();
   }
 
@@ -1000,7 +1337,8 @@ export class ChatView {
           text
             ? fold({
                 className: "notice-text",
-                title: "Details",
+                title: "ℹ️",
+          tooltip: "Details",
                 hint: markdownToText(text, 90),
                 body: h("div", { class: "md", html: renderMarkdown(text) }),
                 open: false,
@@ -1043,7 +1381,8 @@ export class ChatView {
           detail
             ? fold({
                 className: "raw",
-                title: "Details",
+                title: "ℹ️",
+          tooltip: "Details",
                 body: jsonBlock(detail),
               })
             : null,
@@ -1119,7 +1458,8 @@ export class ChatView {
     sync();
 
     const context = escalation.context
-      ? fold({ className: "raw", title: "Context", body: jsonBlock(escalation.context) })
+      ? fold({ className: "raw", title: "🧷",
+            tooltip: "Context", body: jsonBlock(escalation.context) })
       : null;
     const card = h(
       "article",
@@ -1209,7 +1549,8 @@ export class ChatView {
       request.arguments
         ? fold({
             className: "raw",
-            title: "Arguments",
+            title: "🧾",
+            tooltip: "Arguments",
             body: jsonBlock(request.arguments),
           })
         : null,
@@ -1275,7 +1616,8 @@ export class ChatView {
       promptPreview.push(
         fold({
           className: "message-fold user-prompt-fold",
-          title: "Prompt",
+          title: "📝",
+          tooltip: "Prompt",
           hint: markdownToText(mainText, 90),
           body: h("div", { class: "md", html: renderMarkdown(mainText) }),
           open: false,

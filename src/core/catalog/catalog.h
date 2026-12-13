@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -127,6 +128,10 @@ struct CatalogProvider {
   std::string tier;
   CatalogEndpoint endpoints;
   CatalogAuth auth;
+  // Extra request headers sent to the provider. Values may contain the
+  // {session_id} placeholder (replaced per request), which lets providers
+  // with their own session routing declare it in catalog JSON.
+  std::vector<std::pair<std::string, std::string>> headers;
   std::vector<std::string> url_params;
   CatalogLimits limits;
   CatalogPricing pricing;

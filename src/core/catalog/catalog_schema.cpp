@@ -191,6 +191,14 @@ CatalogProvider parse_provider_node(const nlohmann::json& node) {
     provider.auth.anonymous = read_bool(auth, "anonymous", false);
   }
 
+  if (node.contains("headers") && node.at("headers").is_object()) {
+    for (const auto& [name, value] : node.at("headers").items()) {
+      if (value.is_string()) {
+        provider.headers.emplace_back(name, value.get<std::string>());
+      }
+    }
+  }
+
   provider.url_params = read_string_array(node, "url_params");
   provider.limits = parse_limits(
       node.contains("limits") ? node.at("limits") : nlohmann::json());
@@ -375,6 +383,18 @@ std::vector<std::string> validate_catalog(const nlohmann::json& document) {
     if (provider.contains("auth") && !provider.at("auth").is_object()) {
       errors.emplace_back(prefix + ": auth must be an object");
     }
+    if (provider.contains("headers")) {
+      if (!provider.at("headers").is_object()) {
+        errors.emplace_back(prefix + ": headers must be an object");
+      } else {
+        for (const auto& [name, value] : provider.at("headers").items()) {
+          if (!value.is_string()) {
+            errors.emplace_back(prefix + ": headers." + name +
+                                " must be a string");
+          }
+        }
+      }
+    }
     if (provider.contains("trust") && !provider.at("trust").is_object()) {
       errors.emplace_back(prefix + ": trust must be an object");
     }
@@ -448,6 +468,14 @@ nlohmann::json provider_to_json(const CatalogProvider& provider) {
   auth["phone"] = provider.auth.phone;
   auth["anonymous"] = provider.auth.anonymous;
   node["auth"] = std::move(auth);
+
+  if (!provider.headers.empty()) {
+    nlohmann::json headers = nlohmann::json::object();
+    for (const auto& [name, value] : provider.headers) {
+      headers[name] = value;
+    }
+    node["headers"] = std::move(headers);
+  }
 
   node["url_params"] = provider.url_params;
   node["limits"] = limits_to_json(provider.limits);

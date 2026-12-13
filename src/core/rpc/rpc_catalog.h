@@ -48,9 +48,9 @@ struct CatalogRpcOptions {
   std::function<bool(std::string* error)> apply_provider_config;
 };
 
-// True for the built-in provider ids (opencode, opencode-go, openai,
-// anthropic). Built-in ids always win over a catalog provider with the same id.
-bool is_builtin_provider_id(std::string_view id);
+// True for the built-in provider ids loaded from builtin-providers.json
+// (opencode, opencode-go, openai, anthropic by default). Built-in ids always
+// win over a catalog provider with the same id.
 
 // Backs the catalog.* RPC family used by the settings dialog "Catalog" tab:
 // listing catalog_loaders.json, running loaders into staged files with a diff,
@@ -103,10 +103,17 @@ class CatalogRpcService {
   // "hiddenProviders"; the catalog data itself is untouched.
   nlohmann::json set_hidden(const nlohmann::json& params);
 
+  // True when id names one of the built-in providers loaded at construction
+  // from builtin-providers.json.
+  bool is_builtin_provider_id(std::string_view id) const;
+
   const std::filesystem::path& config_dir() const { return options_.config_dir; }
 
  private:
   std::filesystem::path loaders_path() const;
+  // Writes catalog_loaders.json with the bundled default loader definitions
+  // when the file does not exist yet.
+  void ensure_default_loader_defs();
   std::filesystem::path catalog_dir() const;
   std::filesystem::path capability_cache_path() const;
   std::filesystem::path config_path() const;
@@ -132,6 +139,10 @@ class CatalogRpcService {
 
   CatalogRpcOptions options_;
   EventSink sink_;
+
+  // Built-in providers loaded from builtin-providers.json (embedded default
+  // plus an optional user override in the config dir).
+  std::vector<catalog::CatalogProvider> builtin_providers_;
 
   std::unique_ptr<platform::IHttpClient> owned_http_;
   platform::IHttpClient* http_ = nullptr;

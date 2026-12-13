@@ -12,6 +12,7 @@
 #include "core/exec/log_store.h"
 #include "core/exec/process.h"
 #include "core/exec/projection.h"
+#include "core/exec/text.h"
 #include "platform/platform.h"
 
 #if defined(_WIN32)
@@ -325,91 +326,6 @@ std::string clip_process_output(std::string text, std::size_t max_bytes = 16384)
   return text.substr(0, max_bytes) + "\n... [truncated]";
 }
 
-std::string sanitize_utf8_fallback(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  std::size_t i = 0;
-  while (i < text.size()) {
-    const unsigned char c = static_cast<unsigned char>(text[i]);
-    if (c < 0x80) {
-      out.push_back(static_cast<char>(c));
-      ++i;
-      continue;
-    }
-    std::size_t len = 0;
-    if ((c & 0xE0) == 0xC0 && c >= 0xC2) len = 2;
-    else if ((c & 0xF0) == 0xE0) len = 3;
-    else if ((c & 0xF8) == 0xF0 && c <= 0xF4) len = 4;
-    if (len > 0 && i + len <= text.size()) {
-      bool ok = true;
-      for (std::size_t k = 1; k < len; ++k) {
-        if ((static_cast<unsigned char>(text[i + k]) & 0xC0) != 0x80) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) {
-        out.append(text.data() + i, len);
-        i += len;
-        continue;
-      }
-    }
-    out.push_back('?');
-    ++i;
-  }
-  return out;
-}
-
-bool is_valid_utf8(std::string_view text) {
-  std::size_t i = 0;
-  while (i < text.size()) {
-    const unsigned char c = static_cast<unsigned char>(text[i]);
-    if (c < 0x80) {
-      ++i;
-      continue;
-    }
-    std::size_t len = 0;
-    if ((c & 0xE0) == 0xC0 && c >= 0xC2) len = 2;
-    else if ((c & 0xF0) == 0xE0) len = 3;
-    else if ((c & 0xF8) == 0xF0 && c <= 0xF4) len = 4;
-    else return false;
-    if (i + len > text.size()) return false;
-    for (std::size_t k = 1; k < len; ++k) {
-      if ((static_cast<unsigned char>(text[i + k]) & 0xC0) != 0x80) {
-        return false;
-      }
-    }
-    i += len;
-  }
-  return true;
-}
-
-std::string ensure_valid_utf8(std::string_view text) {
-  if (text.empty() || is_valid_utf8(text)) {
-    return std::string(text);
-  }
-#if defined(_WIN32)
-  const int wide_len = MultiByteToWideChar(
-      CP_ACP, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
-  if (wide_len > 0) {
-    std::wstring wide(static_cast<std::size_t>(wide_len), L'\0');
-    MultiByteToWideChar(CP_ACP, 0, text.data(), static_cast<int>(text.size()),
-                        wide.data(), wide_len);
-    const int utf8_len = WideCharToMultiByte(
-        CP_UTF8, 0, wide.data(), wide_len, nullptr, 0, nullptr, nullptr);
-    if (utf8_len > 0) {
-      std::string converted(static_cast<std::size_t>(utf8_len), '\0');
-      WideCharToMultiByte(CP_UTF8, 0, wide.data(), wide_len, converted.data(),
-                          utf8_len, nullptr, nullptr);
-      if (is_valid_utf8(converted)) {
-        return converted;
-      }
-    }
-  }
-#endif
-  return sanitize_utf8_fallback(text);
-}
-
 ToolResult write_tool(const nlohmann::json& arguments,
                       const ToolContext& context) {
   const std::string path_text = read_json_string(arguments, "path");
@@ -575,12 +491,12 @@ ToolResult bash_tool(const nlohmann::json& arguments,
   req.create_no_window = true;
 
   const exec::ProcessResult res = runner->run(req);
-  std::string combined = ensure_valid_utf8(res.std_out);
+  std::string combined = exec::ensure_valid_utf8(res.std_out);
   if (!res.std_err.empty()) {
     if (!combined.empty() && combined.back() != '\n') {
       combined.push_back('\n');
     }
-    combined += "--- stderr ---\n" + ensure_valid_utf8(res.std_err);
+    combined += "--- stderr ---\n" + exec::ensure_valid_utf8(res.std_err);
   }
 
   std::filesystem::path full_log_path;
@@ -643,7 +559,7 @@ ToolResult read_tool(const nlohmann::json& arguments,
 
   std::ostringstream buffer;
   buffer << stream.rdbuf();
-  const std::string raw = ensure_valid_utf8(buffer.str());
+  const std::string raw = exec::ensure_valid_utf8(buffer.str());
   if (raw.find('\0') != std::string::npos) {
     return ToolResult::failure("refusing to read binary file: " + path_text,
                                "binary_file");

@@ -86,6 +86,28 @@ std::string sanitize_error(std::string_view text, std::string_view secret) {
   return platform::redact_secrets(text, secrets);
 }
 
+std::string resolve_header_template(std::string_view value,
+                                    std::string_view session_id,
+                                    std::string_view fallback) {
+  static constexpr std::string_view kSessionPlaceholder = "{session_id}";
+  const std::string_view replacement =
+      session_id.empty() ? fallback : session_id;
+  std::string resolved;
+  resolved.reserve(value.size() + replacement.size());
+  std::size_t start = 0;
+  while (true) {
+    const std::size_t found = value.find(kSessionPlaceholder, start);
+    if (found == std::string_view::npos) {
+      resolved.append(value.substr(start));
+      break;
+    }
+    resolved.append(value.substr(start, found - start));
+    resolved.append(replacement);
+    start = found + kSessionPlaceholder.size();
+  }
+  return resolved;
+}
+
 std::unique_ptr<ILlmProvider> make_provider(const ProviderConfig& config,
                                             platform::IHttpClient& http) {
   const ApiKeyResolution key = resolve_api_key(config.api_key_spec);

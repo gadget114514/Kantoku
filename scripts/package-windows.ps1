@@ -144,6 +144,10 @@ New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
 Copy-Item -LiteralPath (Find-Artifact 'kantoku.exe') -Destination $StageDir
 Copy-Item -LiteralPath (Find-Artifact 'kantoku-cli.exe') -Destination $StageDir
 Copy-Item -LiteralPath (Find-Artifact 'ktk.exe') -Destination $StageDir
+foreach ($helper in @('free-llm-list.exe', 'awesome-free-ai-apis.exe', 'predefined-ai-apis.exe')) {
+    Copy-Item -LiteralPath (Find-Artifact $helper) -Destination $StageDir
+}
+Copy-Item -LiteralPath (Join-Path $RootDir 'config/builtin-providers.json') -Destination $StageDir
 $replay = @(
     (Join-Path $BuildDir "$Configuration\kantoku-replay.exe"),
     (Join-Path $BuildDir 'kantoku-replay.exe')

@@ -1,6 +1,89 @@
 #include "core/exec/text.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace kantoku::exec {
+namespace {
+
+bool is_valid_utf8(std::string_view text) {
+  std::size_t i = 0;
+  while (i < text.size()) {
+    const unsigned char c = static_cast<unsigned char>(text[i]);
+    if (c < 0x80) {
+      ++i;
+      continue;
+    }
+    std::size_t len = 0;
+    if ((c & 0xE0) == 0xC0 && c >= 0xC2) {
+      len = 2;
+    } else if ((c & 0xF0) == 0xE0) {
+      len = 3;
+    } else if ((c & 0xF8) == 0xF0 && c <= 0xF4) {
+      len = 4;
+    } else {
+      return false;
+    }
+    if (i + len > text.size()) {
+      return false;
+    }
+    for (std::size_t k = 1; k < len; ++k) {
+      if ((static_cast<unsigned char>(text[i + k]) & 0xC0) != 0x80) {
+        return false;
+      }
+    }
+    i += len;
+  }
+  return true;
+}
+
+std::string sanitize_utf8_fallback(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  std::size_t i = 0;
+  while (i < text.size()) {
+    const unsigned char c = static_cast<unsigned char>(text[i]);
+    if (c < 0x80) {
+      out.push_back(static_cast<char>(c));
+      ++i;
+      continue;
+    }
+    std::size_t len = 0;
+    if ((c & 0xE0) == 0xC0 && c >= 0xC2) {
+      len = 2;
+    } else if ((c & 0xF0) == 0xE0) {
+      len = 3;
+    } else if ((c & 0xF8) == 0xF0 && c <= 0xF4) {
+      len = 4;
+    }
+    if (len > 0 && i + len <= text.size()) {
+      bool ok = true;
+      for (std::size_t k = 1; k < len; ++k) {
+        if ((static_cast<unsigned char>(text[i + k]) & 0xC0) != 0x80) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        out.append(text.data() + i, len);
+        i += len;
+        continue;
+      }
+    }
+    out.push_back('?');
+    ++i;
+  }
+  return out;
+}
+
+}  // namespace
 
 std::string strip_utf8_bom(std::string_view input) {
   if (input.size() >= 3 && static_cast<unsigned char>(input[0]) == 0xEF &&
@@ -28,8 +111,34 @@ std::string normalize_newlines(std::string_view input) {
   return out;
 }
 
+std::string ensure_valid_utf8(std::string_view input) {
+  if (input.empty() || is_valid_utf8(input)) {
+    return std::string(input);
+  }
+#ifdef _WIN32
+  const int wide_len = MultiByteToWideChar(
+      CP_ACP, 0, input.data(), static_cast<int>(input.size()), nullptr, 0);
+  if (wide_len > 0) {
+    std::wstring wide(static_cast<std::size_t>(wide_len), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, input.data(), static_cast<int>(input.size()),
+                        wide.data(), wide_len);
+    const int utf8_len = WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), wide_len, nullptr, 0, nullptr, nullptr);
+    if (utf8_len > 0) {
+      std::string converted(static_cast<std::size_t>(utf8_len), '\0');
+      WideCharToMultiByte(CP_UTF8, 0, wide.data(), wide_len, converted.data(),
+                          utf8_len, nullptr, nullptr);
+      if (is_valid_utf8(converted)) {
+        return converted;
+      }
+    }
+  }
+#endif
+  return sanitize_utf8_fallback(input);
+}
+
 std::string normalize_utf8_output(std::string_view input) {
-  return normalize_newlines(strip_utf8_bom(input));
+  return normalize_newlines(ensure_valid_utf8(strip_utf8_bom(input)));
 }
 
 std::vector<std::string> split_lines(std::string_view input) {

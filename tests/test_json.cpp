@@ -2,6 +2,9 @@
 
 #include <nlohmann/json.hpp>
 
+#include "core/exec/json_utf8.h"
+#include "core/exec/text.h"
+#include "core/rpc/rpc_protocol.h"
 #include "test_support.h"
 
 int run_json_tests() {
@@ -26,6 +29,41 @@ int run_json_tests() {
   const nlohmann::json text_json = nlohmann::json::parse(from_text);
   CHECK_EQ(text_json.at("a").size(), std::size_t{3});
   CHECK_EQ(text_json.at("b").get<std::string>(), std::string("日本語"));
+
+  // Windows ANSI output (for example CP932) must never make JSON encoding
+  // throw with type_error.316.
+  std::string invalid = "before";
+  invalid.push_back(static_cast<char>(0x83));
+  invalid.push_back('.');
+  invalid += "after";
+  const std::string repaired = kantoku::exec::ensure_valid_utf8(invalid);
+  const nlohmann::json with_bad = {{"text", invalid}};
+  const std::string safe =
+      with_bad.dump(-1, ' ', false,
+                    nlohmann::json::error_handler_t::replace);
+  CHECK(!safe.empty());
+  const std::string line =
+      kantoku::rpc::encode_line({{"text", repaired}});
+  CHECK(line.find("text") != std::string::npos);
+  const std::string direct_line = kantoku::rpc::encode_line(with_bad);
+  CHECK(direct_line.find("text") != std::string::npos);
+
+  const nlohmann::json nested = {
+      {"messages",
+       nlohmann::json::array({{{"role", "user"}, {"content", invalid}}})}};
+  const auto issue = kantoku::exec::find_invalid_utf8(nested);
+  CHECK(issue.has_value());
+  if (issue.has_value()) {
+    CHECK_EQ(issue->path, std::string("$.messages[0].content"));
+    CHECK_EQ(issue->index, std::size_t{6});
+    CHECK_EQ(static_cast<unsigned int>(issue->byte), 0x83u);
+  }
+  std::string warning;
+  const std::string nested_dump = kantoku::exec::dump_json_with_diagnostics(
+      nested, "request body", &warning);
+  CHECK(!nested_dump.empty());
+  CHECK(warning.find("messages[0].content") != std::string::npos);
+  CHECK(warning.find("byte 6") != std::string::npos);
 
   return kantoku_test::failures();
 }

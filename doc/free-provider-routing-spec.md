@@ -129,8 +129,13 @@ GUI / RPC のプロバイダリストは `provider.list` 1 本に統合する（
 - 組み込み（`opencode` / `opencode-go` / `openai` / `anthropic`）とカタログ取り込みを
   同じ形のエントリで返す: `{id, label, kind: "openai"|"anthropic", baseUrl,
   models[], apiKeySpec, origin: "builtin"|"catalog:<name>", catalogId,
-  auth: {kind: "opencode"|"key"|"cred"|"env"|"anonymous", status, setupHint},
+  auth: {kind: "opencode"|"key"|"cred"|"env"|"anonymous", status, keyUrl, setupHint},
   free, usable, unusableReason?}`。
+- 組み込み provider の定義は C++ に直書きせず `config/builtin-providers.json`
+  から読み込む（ビルド時に埋め込み、`<config_dir>/builtin-providers.json` が
+  あればそちらを優先）。`headers` オブジェクトで provider 固有のリクエスト
+  ヘッダを宣言でき、値の `{session_id}` は送信時にセッション ID へ置換される
+  （OpenCode の `x-opencode-session` など）。
 - 組み込みの認証: `opencode` / `opencode-go` は既定で `opencode:` 仕様のまま。
   生キーを貼り付けた場合のみ `api_keys.json`（`key:<id>`）へ保存する。`openai` /
   `anthropic` も貼り付けキーは `key:<id>` へ保存し、`env:` / 旧 `cred:` は

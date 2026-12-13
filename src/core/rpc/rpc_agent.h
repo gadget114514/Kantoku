@@ -38,8 +38,15 @@ struct AgentPromptRequest {
   std::string api_key_spec;
   // Resolved catalog provider overrides (from provider.list entry ids):
   // applied after the built-in provider override.
+  // Independent session mode: "build" (default), "plan" (writes only in
+  // plan_dir), or "readonly" (write/edit tools removed).
+  std::string mode;
+  std::string plan_dir;
   std::string provider_kind;      // "openai" | "anthropic"
   std::string provider_base_url;
+  // Provider-specific request headers declared by the catalog
+  // (e.g. x-opencode-session). Values may contain {session_id}.
+  std::vector<std::pair<std::string, std::string>> provider_headers;
   bool clear_api_key = false;     // anonymous provider: send no Authorization
   int max_turns = 0;
   std::string run_id;

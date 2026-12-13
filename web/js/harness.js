@@ -55,17 +55,29 @@ export function cycleHarnessId(harnesses, current) {
   return ids[(index + 1) % ids.length];
 }
 
-// Old session prefs stored `mode: "build" | "plan"` plus `writableDir`.
-// The harness model replaces `mode`; the writable folder is kept for Design.
+// Build/Plan/Readonly mode is independent from the harness. Keep an existing
+// `mode`, normalize it, and only default the harness when it is missing.
 export function migrateSessionPref(pref) {
-  if (!pref || typeof pref !== "object" || !pref.mode) {
+  if (!pref || typeof pref !== "object") {
     return { pref: pref || {}, changed: false };
   }
   const next = { ...pref };
-  const mode = String(next.mode).toLowerCase();
-  delete next.mode;
-  if (!next.harness) next.harness = mode === "plan" ? "design" : "coding";
-  return { pref: next, changed: true };
+  let changed = false;
+  if (next.mode != null) {
+    const mode = String(next.mode).toLowerCase();
+    const normalized = ["build", "plan", "readonly"].includes(mode)
+      ? mode
+      : "build";
+    if (next.mode !== normalized) {
+      next.mode = normalized;
+      changed = true;
+    }
+  }
+  if (!next.harness) {
+    next.harness = "coding";
+    changed = true;
+  }
+  return { pref: next, changed };
 }
 
 export function migrateSessionPrefs(prefs) {

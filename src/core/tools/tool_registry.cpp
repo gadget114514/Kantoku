@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <utility>
 
+#include "core/exec/json_utf8.h"
+
 namespace kantoku::tools {
 
 void ToolRegistry::add(ToolDefinition definition) {
@@ -56,7 +58,12 @@ ToolResult ToolRegistry::invoke(const std::string& name,
   try {
     return tool->handler(arguments, context);
   } catch (const std::exception& exception) {
-    return ToolResult::failure(exception.what(), "tool_exception");
+    std::string message =
+        "tool '" + name + "' failed: " + exception.what();
+    if (auto issue = exec::find_invalid_utf8(arguments, "arguments")) {
+      message += " [" + exec::describe_utf8_issue(*issue) + "]";
+    }
+    return ToolResult::failure(std::move(message), "tool_exception");
   }
 }
 

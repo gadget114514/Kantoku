@@ -29,6 +29,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -1115,6 +1119,30 @@ Path resolve_config_dir() {
   return home_directory() / "Library" / "Application Support" / "Kantoku";
 #else
   return home_directory() / ".config" / "Kantoku";
+#endif
+}
+
+Path executable_dir() {
+#if defined(__APPLE__)
+  uint32_t size = 0;
+  _NSGetExecutablePath(nullptr, &size);
+  std::string buffer(size, '\0');
+  if (_NSGetExecutablePath(buffer.data(), &size) != 0) {
+    return Path();
+  }
+  buffer.resize(std::strlen(buffer.c_str()));
+  std::error_code ec;
+  const Path canonical = std::filesystem::weakly_canonical(buffer, ec);
+  return (ec ? Path(buffer) : canonical).parent_path();
+#else
+  std::string buffer(4096, '\0');
+  const ssize_t length =
+      readlink("/proc/self/exe", buffer.data(), buffer.size() - 1);
+  if (length <= 0) {
+    return Path();
+  }
+  buffer.resize(static_cast<std::size_t>(length));
+  return Path(buffer).parent_path();
 #endif
 }
 

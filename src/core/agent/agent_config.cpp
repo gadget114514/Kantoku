@@ -6,11 +6,29 @@
 #include <fstream>
 #include <sstream>
 
+#include "core/catalog/builtin_providers.h"
 #include "core/secrets/key_store.h"
 #include "platform/platform.h"
 
 namespace kantoku::agent {
 namespace {
+
+namespace catalog = kantoku::catalog;
+
+const std::vector<catalog::CatalogProvider>& builtin_provider_defs() {
+  static const std::vector<catalog::CatalogProvider> defs =
+      catalog::load_builtin_providers(catalog::default_config_dir());
+  return defs;
+}
+
+const catalog::CatalogProvider* find_builtin_provider(std::string_view id) {
+  for (const auto& provider : builtin_provider_defs()) {
+    if (provider.id == id) {
+      return &provider;
+    }
+  }
+  return nullptr;
+}
 
 std::string read_string(const nlohmann::json& object,
                         std::initializer_list<const char*> keys,
@@ -144,6 +162,15 @@ llm::ProviderConfig parse_provider_config(const nlohmann::json& node,
   const auto timeout = read_int(node, {"timeoutMs", "timeout_ms"}, 0);
   if (timeout > 0) {
     config.timeout_ms = static_cast<int>(timeout);
+  }
+  if (node.contains("headers") && node.at("headers").is_object()) {
+    std::vector<std::pair<std::string, std::string>> headers;
+    for (const auto& [name, value] : node.at("headers").items()) {
+      if (value.is_string()) {
+        headers.emplace_back(name, value.get<std::string>());
+      }
+    }
+    config.extra_headers = std::move(headers);
   }
   return config;
 }
@@ -333,6 +360,21 @@ void apply_provider_override(AgentConfig& config, std::string_view provider_name
       config.provider.provider.api_key_spec =
           key_store.has("openai") ? "key:openai" : "env:OPENAI_API_KEY";
     }
+  }
+
+  std::string builtin_id;
+  if (is_opencode_go_kind(lower)) {
+    builtin_id = "opencode-go";
+  } else if (is_opencode_kind(lower)) {
+    builtin_id = "opencode";
+  } else {
+    builtin_id = lower;
+  }
+  if (const catalog::CatalogProvider* builtin =
+          find_builtin_provider(builtin_id)) {
+    // Provider-specific request headers (for example OpenCode's session
+    // routing) are declared in builtin-providers.json.
+    config.provider.provider.extra_headers = builtin->headers;
   }
 
   auto sync_role = [&](std::string& role_model) {

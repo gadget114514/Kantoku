@@ -49,7 +49,7 @@ struct HarnessCompaction {
 };
 
 struct HarnessLoop {
-  int max_turns = 12;
+  int max_turns = 0;
   bool one_action_per_turn = false;
   int max_consecutive_same_action = 0;  // 0 disables the check
 };

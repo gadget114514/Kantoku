@@ -776,13 +776,14 @@ test("harness helpers order, label and cycle definitions", () => {
   assert.equal(cycleHarnessId([], "design"), "coding");
 });
 
-test("session prefs migrate from mode to harness", () => {
+test("session prefs keep mode independent from harness", () => {
   const plan = migrateSessionPref({ mode: "plan", writableDir: "D:/doc" });
   assert.equal(plan.changed, true);
-  assert.equal(plan.pref.harness, "design");
+  assert.equal(plan.pref.mode, "plan");
+  assert.equal(plan.pref.harness, "coding");
   assert.equal(plan.pref.writableDir, "D:/doc");
-  assert.equal("mode" in plan.pref, false);
   const build = migrateSessionPref({ mode: "build" });
+  assert.equal(build.pref.mode, "build");
   assert.equal(build.pref.harness, "coding");
   const untouched = migrateSessionPref({ harness: "design" });
   assert.equal(untouched.changed, false);
@@ -791,7 +792,8 @@ test("session prefs migrate from mode to harness", () => {
     b: { harness: "coding" },
   });
   assert.equal(all.changed, true);
-  assert.equal(all.prefs.a.harness, "design");
+  assert.equal(all.prefs.a.mode, "plan");
+  assert.equal(all.prefs.a.harness, "coding");
   assert.equal(all.prefs.b.harness, "coding");
 });
 

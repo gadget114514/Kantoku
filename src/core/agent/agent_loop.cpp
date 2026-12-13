@@ -43,17 +43,6 @@ std::string truncate_tail(std::string text, std::size_t max_bytes) {
   return "... [truncated, earlier content omitted] ...\n" + tail;
 }
 
-std::string tool_names(const std::vector<llm::ToolCall>& calls) {
-  std::ostringstream out;
-  for (std::size_t i = 0; i < calls.size(); ++i) {
-    if (i > 0) {
-      out << ", ";
-    }
-    out << calls[i].name;
-  }
-  return out.str();
-}
-
 }  // namespace
 
 AgentLoop::AgentLoop(session::Session& session,
@@ -273,7 +262,7 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
   while (true) {
     apply_steering(result, on_event);
 
-    if (steps >= max_turns) {
+    if (max_turns > 0 && steps >= max_turns) {
       result.status = AgentStatus::MaxTurns;
       result.error = "max turns reached";
       break;
@@ -367,9 +356,16 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
 
     if (!text.empty()) {
       session_.append_message("assistant", text, request.model);
-    } else if (!canceled && !calls.empty()) {
-      session_.append_message(
-          "assistant", "[tool calls: " + tool_names(calls) + "]", request.model);
+    }
+    if (!canceled && !calls.empty()) {
+      // Record each call with its arguments so the chat can show which
+      // command produced each tool result.
+      for (const auto& call : calls) {
+        session_.append_message(
+            "assistant",
+            "[TOOL CALL " + call.name + "]\n" + call.arguments,
+            request.model);
+      }
     }
     if (!text.empty()) {
       result.text = text;

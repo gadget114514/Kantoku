@@ -73,6 +73,19 @@ tools::ToolRegistry without_write_tools(const tools::ToolRegistry& source) {
   return filtered;
 }
 
+// Readonly mode: also drop shell tools that could modify files indirectly.
+tools::ToolRegistry without_mutating_tools(const tools::ToolRegistry& source) {
+  tools::ToolRegistry filtered;
+  for (const auto& tool : source.tools()) {
+    if (tool.name == "write" || tool.name == "edit" ||
+        tool.name == "bash" || tool.name == "exec") {
+      continue;
+    }
+    filtered.add(tool);
+  }
+  return filtered;
+}
+
 std::string entry_string(const session::SessionEntry& entry, const char* key) {
   const auto it = entry.value.find(key);
   if (it == entry.value.end() || !it->is_string()) {
@@ -204,6 +217,10 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
     if (!request.provider_base_url.empty()) {
       effective_config.provider.provider.base_url = request.provider_base_url;
     }
+    if (!request.provider_headers.empty()) {
+      effective_config.provider.provider.extra_headers =
+          request.provider_headers;
+    }
     if (!request.api_key_spec.empty()) {
       effective_config.provider.provider.api_key_spec = request.api_key_spec;
     } else if (request.clear_api_key) {
@@ -303,6 +320,11 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
     return nullptr;
   }
 
+  std::string session_mode;
+  for (const char ch : request.mode) {
+    session_mode.push_back(static_cast<char>(
+        std::tolower(static_cast<unsigned char>(ch))));
+  }
   tools::ToolRegistry run_tools = options_.tools;
   if (resolved.has_value()) {
     run_tools = resolved->tools;
@@ -311,6 +333,9 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
     if (resolved->permissions.write == harness::WritePermission::None ||
         resolved->permissions.write_scope_empty) {
       run_tools = without_write_tools(run_tools);
+    }
+    if (session_mode == "readonly") {
+      run_tools = without_mutating_tools(run_tools);
     }
     effective_config.compaction.trigger_ratio =
         resolved->compaction.trigger_ratio;
@@ -366,6 +391,19 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
     }
   }
   run_options.approve_outside_path = request.approve_outside_path;
+  if (session_mode == "plan") {
+    std::filesystem::path plan_dir =
+        request.plan_dir.empty()
+            ? std::filesystem::path()
+            : platform::path_from_utf8(request.plan_dir);
+    if (plan_dir.empty()) {
+      plan_dir = options_.workspace / "doc";
+    }
+    run_options.allowed_write_dirs = {plan_dir};
+    run_options.approve_outside_path =
+        [](const std::string&, const std::filesystem::path&,
+           const std::string&) { return false; };
+  }
   // The private secrets folder is always denied, harness or not.
   platform::append_private_dir_deny(&run_options.denied_dirs);
   if (resolved.has_value() &&
