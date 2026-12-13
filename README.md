@@ -2,7 +2,7 @@
 
 [English](README.md) | [日本語](README-ja.md)
 
-**Kantoku** is a native C++20 coding & supervisor agent harness with a zero-server Win32 + WebView2 three-pane desktop GUI (`kantoku.exe`) and a unified CLI / TUI / JSON-RPC / MCP server (`kantoku-cli.exe`).
+**Kantoku** is a native C++20 coding & supervisor agent harness with a Win32 + WebView2 three-pane desktop GUI (`kantoku.exe`) and a unified CLI / TUI / JSON-RPC / MCP server (`kantoku-cli.exe`).
 
 ## Features
 
