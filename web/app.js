@@ -1702,11 +1702,17 @@ function sessionMenu(session, anchor) {
       onSelect: () => moveSession(session.id, { projectId: project.id }),
     })),
   ];
+  // A child carries no projectId of its own; the RPC list reports the
+  // effective (inherited) one, so unparenting keeps the session in place.
+  const effectiveProject =
+    state.sessions.find((item) => item.sessionId === session.id)?.projectId ||
+    session.projectId ||
+    "";
   const parentChoices = [
     {
-      label: "Project root",
-      hint: "no parent",
-      onSelect: () => moveSession(session.id, { projectId: session.projectId || "" }),
+      label: "No parent (project root)",
+      hint: effectiveProject || "workspace root",
+      onSelect: () => moveSession(session.id, { projectId: effectiveProject }),
     },
     ...state.sessions
       .filter((item) => item.sessionId !== session.id)
@@ -1771,6 +1777,15 @@ function sessionMenu(session, anchor) {
       : []),
     "separator",
     { label: "Move to project…", icon: "▣", submenu: projectChoices },
+    ...(session.parentId || session.parentSessionId
+      ? [
+          {
+            label: "Remove from parent",
+            icon: "⇱",
+            onSelect: () => moveSession(session.id, { projectId: effectiveProject }),
+          },
+        ]
+      : []),
     { label: "Change parent…", icon: "⑂", submenu: parentChoices },
     ...(connectChoices.length
       ? [{ label: "Connect to session…", icon: "⇢", submenu: connectChoices }]
@@ -1801,6 +1816,72 @@ async function moveSession(sessionId, target) {
   } catch (error) {
     showToast(describeError(error), { kind: "error" });
   }
+}
+
+// Edge semantics (design §6.0.3): an edge hands versioned output from the
+// upstream port to the downstream port; `when` decides which versions go.
+const EDGE_WHEN_OPTIONS = [
+  { value: "first_publish", label: "Every publish (full value first, then diffs)" },
+  { value: "manual", label: "Manual (only when sent explicitly)" },
+  { value: "decision:", label: "When the output carries a decision key…" },
+  { value: "artifact:", label: "When an output artifact matches a glob…" },
+];
+
+function edgeWhenParts(when) {
+  const text = String(when || "first_publish");
+  if (text.startsWith("decision:")) return { kind: "decision:", arg: text.slice(9) };
+  if (text.startsWith("artifact:")) return { kind: "artifact:", arg: text.slice(9) };
+  return { kind: text, arg: "" };
+}
+
+function editGraphEdge(edge, anchor) {
+  const label = `${edge.fromSession}.${edge.fromPort || "out"} → ${edge.toSession}.${edge.toPort || "in"}`;
+  const ports = {
+    fromSession: edge.fromSession,
+    toSession: edge.toSession,
+    ...(edge.fromPort ? { fromPort: edge.fromPort } : {}),
+    ...(edge.toPort ? { toPort: edge.toPort } : {}),
+  };
+  const editWhen = () => {
+    const current = edgeWhenParts(edge.when);
+    formModal({
+      title: "Edit connection",
+      subtitle: label,
+      submitLabel: "Save",
+      fields: [
+        { name: "kind", label: "Deliver", type: "select", value: current.kind, options: EDGE_WHEN_OPTIONS },
+        {
+          name: "arg",
+          label: "Key / glob",
+          value: current.arg,
+          placeholder: "approved  or  docs/**/*.md",
+          visibleWhen: (values) => values.kind.endsWith(":"),
+          required: true,
+        },
+      ],
+      onSubmit: async (values) => {
+        const when = values.kind.endsWith(":") ? `${values.kind}${values.arg.trim()}` : values.kind;
+        // connect() on an existing edge updates its `when` in place.
+        await call("session.connect", { ...ports, when, approved: true });
+        await refreshSessionsNow();
+      },
+    });
+  };
+  const disconnect = async () => {
+    const ok = await confirmDialog({
+      title: "Disconnect sessions?",
+      message: label,
+      confirmLabel: "Disconnect",
+      danger: true,
+    });
+    if (ok) runAction("session.disconnect", { ...ports, approved: true });
+  };
+  if (!anchor) return editWhen();
+  openMenu(anchor, [
+    { heading: `${label} · ${edge.when || "first_publish"}` },
+    { label: "Edit delivery condition…", icon: "✎", onSelect: editWhen },
+    { label: "Disconnect", icon: "✂", danger: true, onSelect: disconnect },
+  ]);
 }
 
 async function runAction(method, params) {
@@ -5301,6 +5382,10 @@ const resourcesView = new ResourcesView({
 const graphView = new GraphView({
   container: $("graph-view"),
   onSelectSession: (id) => selectSession(id),
+  onConnect: (fromSession, toSession) =>
+    runAction("session.connect", { fromSession, toSession, approved: true }),
+  onDisconnect: (edge, event) => editGraphEdge(edge, event?.target),
+
 });
 
 const ptyPanel = createPtyPanel($("pty-host"), {

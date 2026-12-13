@@ -1019,6 +1019,18 @@ void test_topic_shift_rpc() {
     CHECK(saw_label);
   }
 
+  // Unparent: the move must clear the child's header link too, or the
+  // session re-attaches to its old parent the next time it is loaded.
+  result_of(client.call(
+      "session.move",
+      {{"sessionId", child_id}, {"projectId", ""}, {"approved", true}}));
+  const auto detached = kantoku::session::Session::load(
+      rpc::find_session_file(ws.data_dir, child_id));
+  CHECK(detached.has_value());
+  if (detached.has_value()) {
+    CHECK(detached->header().parentSessionId.empty());
+  }
+
   // Reject: the prompt runs in the current session and starts the cooldown.
   const json proposed_again = result_of(client.call(
       "agent.prompt",

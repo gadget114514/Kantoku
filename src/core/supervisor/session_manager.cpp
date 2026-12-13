@@ -1136,6 +1136,9 @@ SessionManageResult SessionManager::move(
     }
     session_it->second.header().projectId =
         node_it->second.parent_id.empty() ? new_project : "";
+    // Keep the header in step with the graph: attach_root() reads it back
+    // on reload, so a stale value would silently re-parent the session.
+    session_it->second.header().parentSessionId = node_it->second.parent_id;
     std::string error;
     session_it->second.save(&error);
   }

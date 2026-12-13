@@ -2694,6 +2694,47 @@ button.solid.danger:hover:not(:disabled) {
   stroke: var(--accent);
 }
 
+.graph-edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 10;
+  cursor: pointer;
+  pointer-events: stroke;
+}
+
+.graph-edge-hit:hover {
+  stroke: color-mix(in srgb, var(--danger, #d33) 35%, transparent);
+}
+
+.graph-node-handle {
+  fill: var(--accent);
+  stroke: var(--surface, #fff);
+  stroke-width: 1.5;
+  cursor: crosshair;
+  opacity: 0.55;
+}
+
+.graph-node:hover .graph-node-handle,
+.graph-svg.connecting .graph-node-handle {
+  opacity: 1;
+}
+
+.graph-node.drop-target .graph-node-box {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+
+.graph-drag-line {
+  stroke: var(--accent);
+  stroke-width: 1.6;
+  stroke-dasharray: 5 3;
+  pointer-events: none;
+}
+
+.graph-svg {
+  overflow: visible;
+}
+
 .graph-edge-label {
   fill: var(--muted);
   font-family: var(--mono);

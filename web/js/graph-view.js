@@ -1,4 +1,4 @@
-// Read-only Session graph for the right pane (design 7.2 / 6.0.6).
+// Session graph for the right pane (design 7.2 / 6.0.6).
 //
 // Nodes are Sessions, edges are port connections (plus the implicit
 // parent -> child link).  Each node shows its status and the latest output
@@ -203,7 +203,16 @@ export function layoutSessionGraph({
       const from = byId.get(edge.fromSession);
       const to = byId.get(edge.toSession);
       if (!from || !to || !memberIds.has(from.id) || !memberIds.has(to.id)) continue;
-      edgeModels.push({ kind: "port", from, to, label: `${edge.fromPort}→${edge.toPort}`, when: edge.when, broken: false });
+      edgeModels.push({
+        kind: "port",
+        from,
+        to,
+        fromPort: edge.fromPort,
+        toPort: edge.toPort,
+        label: `${edge.fromPort}→${edge.toPort}`,
+        when: edge.when,
+        broken: false,
+      });
     }
 
     const project = projectById.get(projectId) || null;
@@ -244,9 +253,14 @@ function edgePath(from, to) {
 let markerCounter = 0;
 
 export class GraphView {
-  constructor({ container, onSelectSession = null } = {}) {
+  // onConnect(fromSessionId, toSessionId) is called when the user drags from
+  // a node's output handle onto another node; onDisconnect(edge) when a port
+  // edge is clicked.  Both are optional: without them the graph is view-only.
+  constructor({ container, onSelectSession = null, onConnect = null, onDisconnect = null } = {}) {
     this.container = container;
     this.onSelectSession = onSelectSession;
+    this.onConnect = onConnect;
+    this.onDisconnect = onDisconnect;
     this.data = { nodes: [], edges: [], projects: [] };
     this.projectFilter = "";
   }
@@ -300,6 +314,8 @@ export class GraphView {
       h("span", { class: "chip", text: "node = session" }),
       h("span", { class: "chip", text: "solid = port edge" }),
       h("span", { class: "chip", text: "dashed = parent" }),
+      this.onConnect ? h("span", { class: "chip", text: "drag ● → node = connect" }) : null,
+      this.onDisconnect ? h("span", { class: "chip", text: "click edge = edit" }) : null,
     );
     this.container.append(legend);
     for (const group of groups) this.container.append(this.renderGroup(group));
@@ -343,6 +359,25 @@ export class GraphView {
         "marker-end": `url(#${markerId})`,
       });
       canvas.append(path);
+      if (edge.kind === "port" && this.onDisconnect) {
+        // A wide invisible stroke makes the thin edge easy to hit.
+        const hit = svg("path", { d: edgePath(edge.from, edge.to), class: "graph-edge-hit" });
+        hit.append(svg("title", {}, `${edge.from.title} → ${edge.to.title}\nclick to edit / disconnect`));
+        hit.addEventListener("click", (event) => {
+          event.stopPropagation();
+          this.onDisconnect(
+            {
+              fromSession: edge.from.id,
+              toSession: edge.to.id,
+              fromPort: edge.fromPort,
+              toPort: edge.toPort,
+              when: edge.when,
+            },
+            event,
+          );
+        });
+        canvas.append(hit);
+      }
       if (edge.label) {
         const midX = (edge.from.x + NODE_WIDTH + edge.to.x) / 2;
         const midY = (edge.from.y + edge.to.y) / 2 + NODE_HEIGHT / 2 - 4;
@@ -364,6 +399,7 @@ export class GraphView {
           transform: `translate(${node.x}, ${node.y})`,
           tabindex: "0",
           role: "button",
+          "data-session-id": node.id,
           "aria-label": `${node.title} (${node.status})`,
         },
         svg("rect", { class: "graph-node-box", width: NODE_WIDTH, height: NODE_HEIGHT, rx: 7 }),
@@ -388,8 +424,23 @@ export class GraphView {
           : null,
       );
       element.addEventListener("click", () => {
+        if (this.suppressClick) {
+          this.suppressClick = false;
+          return;
+        }
         if (this.onSelectSession) this.onSelectSession(node.id);
       });
+      if (this.onConnect) {
+        const handle = svg("circle", {
+          class: "graph-node-handle",
+          cx: NODE_WIDTH,
+          cy: NODE_HEIGHT / 2,
+          r: 6,
+        });
+        handle.append(svg("title", {}, "Drag onto another session to connect"));
+        handle.addEventListener("pointerdown", (event) => this.startConnectDrag(event, canvas, node));
+        element.append(handle);
+      }
       element.addEventListener("keydown", (event) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
@@ -412,5 +463,59 @@ export class GraphView {
       ),
       canvas,
     );
+  }
+
+  // Rubber-band line from a node's output handle; dropping it on another
+  // node (in any project group) asks the host to connect the two.
+  startConnectDrag(event, canvas, node) {
+    event.preventDefault();
+    event.stopPropagation();
+    const toLocal = (clientX, clientY) => {
+      const point = canvas.createSVGPoint();
+      point.x = clientX;
+      point.y = clientY;
+      const matrix = canvas.getScreenCTM();
+      return matrix ? point.matrixTransform(matrix.inverse()) : { x: clientX, y: clientY };
+    };
+    const x1 = node.x + NODE_WIDTH;
+    const y1 = node.y + NODE_HEIGHT / 2;
+    const line = svg("line", { class: "graph-drag-line", x1, y1, x2: x1, y2: y1 });
+    canvas.append(line);
+    canvas.classList.add("connecting");
+    let target = null;
+    const targetAt = (clientX, clientY) => {
+      const hit = document.elementFromPoint(clientX, clientY);
+      const group = hit && hit.closest ? hit.closest("[data-session-id]") : null;
+      const id = group ? group.getAttribute("data-session-id") : "";
+      return id && id !== node.id ? group : null;
+    };
+    const move = (moveEvent) => {
+      const point = toLocal(moveEvent.clientX, moveEvent.clientY);
+      line.setAttribute("x2", point.x);
+      line.setAttribute("y2", point.y);
+      const next = targetAt(moveEvent.clientX, moveEvent.clientY);
+      if (next !== target) {
+        if (target) target.classList.remove("drop-target");
+        target = next;
+        if (target) target.classList.add("drop-target");
+      }
+    };
+    const finish = (upEvent) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      line.remove();
+      canvas.classList.remove("connecting");
+      if (target) target.classList.remove("drop-target");
+      const dropped = upEvent.type === "pointerup" ? targetAt(upEvent.clientX, upEvent.clientY) : null;
+      if (dropped) {
+        this.suppressClick = true;
+        setTimeout(() => (this.suppressClick = false), 0);
+        this.onConnect(node.id, dropped.getAttribute("data-session-id"));
+      }
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
   }
 }

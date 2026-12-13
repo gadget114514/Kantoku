@@ -599,7 +599,7 @@ int run_hierarchy_command(const std::vector<std::string>& args) {
       continue;
     }
     const std::string& arg = args[i];
-    if (arg == "--off" || arg == "--root" || arg == "--force") {
+    if (arg == "--off" || arg == "--root" || arg == "--unparent" || arg == "--force") {
       switches.insert(arg);
       continue;
     }
@@ -866,7 +866,7 @@ int run_hierarchy_command(const std::vector<std::string>& args) {
   if (sub == "move") {
     if (positionals.size() < 2) {
       std::cerr << "session move <sessionId> [--project <id> | --parent <id> | "
-                   "--root]\n";
+                   "--root | --unparent]\n";
       return 2;
     }
     const std::string id = positionals[1];
@@ -891,6 +891,13 @@ int run_hierarchy_command(const std::vector<std::string>& args) {
         return 1;
       }
       new_project = graph.project_of(id);
+    } else if (switches.count("--unparent")) {
+      // Detach from the parent but stay in the project it inherited.
+      if (!graph.set_parent(id, "", &graph_error) ||
+          !graph.set_project(id, old_project, &graph_error)) {
+        std::cerr << graph_error << "\n";
+        return 1;
+      }
     } else if (switches.count("--root")) {
       new_project.clear();
       if (!graph.set_parent(id, "", &graph_error) ||
@@ -899,7 +906,7 @@ int run_hierarchy_command(const std::vector<std::string>& args) {
         return 1;
       }
     } else {
-      std::cerr << "specify --project, --parent or --root\n";
+      std::cerr << "specify --project, --parent, --root or --unparent\n";
       return 2;
     }
 
@@ -916,6 +923,7 @@ int run_hierarchy_command(const std::vector<std::string>& args) {
           loaded->append_parent_change(old_parent, new_parent, "user");
         }
         loaded->header().projectId = new_parent.empty() ? new_project : "";
+        loaded->header().parentSessionId = new_parent;
         loaded->save(&error);
       }
     }
