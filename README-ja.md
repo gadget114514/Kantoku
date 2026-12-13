@@ -2,7 +2,7 @@
 
 [English](README.md) | [日本語](README-ja.md)
 
-**Kantoku** は、ローカル HTTP サーバー不要のネイティブ Win32 + WebView2 3 ペインデスクトップ GUI（`kantoku.exe`）と、CLI / TUI / JSON-RPC / MCP サーバーを統合した C++20 製コーディング＆監督エージェントハーネス（`kantoku-cli.exe`）です。
+**Kantoku** は、ネイティブ Win32 + WebView2 3 ペインデスクトップ GUI（`kantoku.exe`）と、CLI / TUI / JSON-RPC / MCP サーバーを統合した C++20 製コーディング＆監督エージェントハーネス（`kantoku-cli.exe`）です。
 
 ## 主な機能
 
