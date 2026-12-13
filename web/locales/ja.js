@@ -144,6 +144,8 @@ export default {
   "settings.catalog.getKey": "キーを取得",
   "settings.catalog.saveKey": "キーを保存",
   "settings.catalog.removeKey": "キーを削除",
+  "settings.catalog.hide": "一覧から削除",
+  "settings.catalog.unhide": "一覧に戻す",
   "settings.catalog.use": "使用",
   "settings.catalog.useNow": "今すぐ使用",
   "settings.catalog.test": "テスト",

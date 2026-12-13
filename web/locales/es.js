@@ -107,6 +107,8 @@ export default {
   "settings.catalog.getKey": "Obtener clave",
   "settings.catalog.saveKey": "Guardar clave",
   "settings.catalog.removeKey": "Eliminar clave",
+  "settings.catalog.hide": "Quitar de la lista",
+  "settings.catalog.unhide": "Volver a la lista",
   "settings.catalog.use": "Usar",
   "settings.catalog.useNow": "Usar ahora",
   "settings.catalog.test": "Probar",

@@ -98,6 +98,10 @@ class CatalogRpcService {
   // Resolves a provider.list entry id to the agent settings it needs
   // (kind/baseUrl/apiKeySpec/model). Used by agent.prompt for catalog ids.
   nlohmann::json resolve_provider(const nlohmann::json& params);
+  // provider.hide {providerId, hidden=true}: removes (or restores) a
+  // provider.list entry from the provider pickers. Persisted in config.json
+  // "hiddenProviders"; the catalog data itself is untouched.
+  nlohmann::json set_hidden(const nlohmann::json& params);
 
   const std::filesystem::path& config_dir() const { return options_.config_dir; }
 

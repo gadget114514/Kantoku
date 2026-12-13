@@ -144,6 +144,8 @@ export default {
   "settings.catalog.getKey": "Get key",
   "settings.catalog.saveKey": "Save key",
   "settings.catalog.removeKey": "Remove key",
+  "settings.catalog.hide": "Remove from list",
+  "settings.catalog.unhide": "Add back to list",
   "settings.catalog.use": "Use",
   "settings.catalog.useNow": "Use now",
   "settings.catalog.test": "Test",

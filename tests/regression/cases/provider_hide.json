@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "name": "provider.hide removes a catalog provider from the list and restores it",
+      "kind": "rpc",
+      "configFixture": {
+        "catalog/hide-fixture.json": {
+          "schema_version": 1,
+          "providers": [
+            {
+              "id": "reg-hide",
+              "name": "Regression Hide",
+              "endpoints": { "openai": "https://hide.example/v1", "anthropic": null },
+              "auth": { "type": "bearer", "anonymous": true },
+              "models": [ { "id": "hide-model", "ctx": 4096, "tools": true } ]
+            }
+          ]
+        }
+      },
+      "steps": [
+        {
+          "request": { "method": "provider.list", "params": { "filter": { "text": "reg-hide" } } },
+          "expect": { "result": { "count": 1, "providers": { "$contains": [ { "id": "reg-hide", "hidden": false, "usable": true } ] } } }
+        },
+        {
+          "request": { "method": "provider.hide", "params": { "providerId": "reg-hide" } },
+          "expect": { "result": { "ok": true, "providerId": "reg-hide", "hidden": true, "hiddenProviders": [ "reg-hide" ] } }
+        },
+        {
+          "request": { "method": "provider.list", "params": { "filter": { "text": "reg-hide" } } },
+          "expect": { "result": { "count": 1, "providers": { "$contains": [ { "id": "reg-hide", "hidden": true } ] } } }
+        },
+        {
+          "request": { "method": "provider.list", "params": { "includeHidden": false, "filter": { "text": "reg-hide" } } },
+          "expect": { "result": { "count": 0 } }
+        },
+        {
+          "request": { "method": "provider.hide", "params": { "providerId": "reg-hide", "hidden": false } },
+          "expect": { "result": { "ok": true, "hidden": false, "hiddenProviders": [] } }
+        },
+        {
+          "request": { "method": "provider.list", "params": { "includeHidden": false, "filter": { "text": "reg-hide" } } },
+          "expect": { "result": { "count": 1, "providers": { "$contains": [ { "id": "reg-hide", "hidden": false } ] } } }
+        },
+        {
+          "request": { "method": "provider.hide", "params": {} },
+          "expect": { "result": { "ok": false } }
+        }
+      ]
+    }
+  ]
+}

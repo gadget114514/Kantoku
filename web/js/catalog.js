@@ -129,7 +129,10 @@ export function providerIsUsable(entry) {
 // New Session filter: usable providers by default; "show all" also returns the
 // unusable ones (the caller renders them disabled with their reason).
 export function visibleProviderEntries(entries, { showAll = false } = {}) {
-  const list = Array.isArray(entries) ? entries : [];
+  // Entries the user removed from the list (provider.hide) never show.
+  const list = (Array.isArray(entries) ? entries : []).filter(
+    (entry) => !entry?.hidden,
+  );
   return showAll ? list : list.filter(providerIsUsable);
 }
 

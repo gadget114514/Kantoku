@@ -1293,6 +1293,24 @@ nlohmann::json CatalogRpcService::provider_list(
     }
   }
 
+  std::set<std::string> hidden_ids;
+  {
+    bool found = false;
+    const std::string text = read_text_file(config_path(), &found);
+    if (found && !text.empty()) {
+      const nlohmann::json document =
+          nlohmann::json::parse(exec::strip_utf8_bom(text), nullptr, false);
+      if (document.is_object() && document.contains("hiddenProviders") &&
+          document.at("hiddenProviders").is_array()) {
+        for (const auto& id : document.at("hiddenProviders")) {
+          if (id.is_string()) hidden_ids.insert(id.get<std::string>());
+        }
+      }
+    }
+  }
+  const bool include_hidden = !params.is_object() ||
+                              params.value("includeHidden", true);
+
   nlohmann::json list = nlohmann::json::array();
   {
     std::lock_guard<std::mutex> guard(store_mutex_);
@@ -1324,7 +1342,9 @@ nlohmann::json CatalogRpcService::provider_list(
       nlohmann::json entry =
           builtin_entry_json(def, spec, resolved, configured_model);
       used_ids.insert(entry.value("id", std::string()));
-      if (matches_provider_filter(entry, filter)) {
+      entry["hidden"] = hidden_ids.count(entry.value("id", std::string())) > 0;
+      if ((include_hidden || !entry["hidden"].get<bool>()) &&
+          matches_provider_filter(entry, filter)) {
         list.push_back(std::move(entry));
       }
     }
@@ -1357,7 +1377,10 @@ nlohmann::json CatalogRpcService::provider_list(
         }
         nlohmann::json entry = catalog_entry_json(
             provider, has_key, env, capability, entry_id);
-        if (matches_provider_filter(entry, filter)) {
+        entry["hidden"] = hidden_ids.count(entry_id) > 0 ||
+                          hidden_ids.count(provider.id) > 0;
+        if ((include_hidden || !entry["hidden"].get<bool>()) &&
+            matches_provider_filter(entry, filter)) {
           list.push_back(std::move(entry));
         }
       }
@@ -1382,6 +1405,51 @@ nlohmann::json CatalogRpcService::provider_list(
     result["error"] = reload_error;
   }
   return result;
+}
+
+nlohmann::json CatalogRpcService::set_hidden(const nlohmann::json& params) {
+  const std::string entry_id = param_string(params, "providerId");
+  if (entry_id.empty()) {
+    return {{"ok", false}, {"error", "provider.hide needs providerId"}};
+  }
+  const bool hidden =
+      !(params.is_object() && params.contains("hidden") &&
+        params.at("hidden").is_boolean()) ||
+      params.at("hidden").get<bool>();
+
+  std::lock_guard<std::mutex> guard(store_mutex_);
+  nlohmann::json document = nlohmann::json::object();
+  {
+    bool found = false;
+    const std::string text = read_text_file(config_path(), &found);
+    if (found && !text.empty()) {
+      const nlohmann::json parsed =
+          nlohmann::json::parse(exec::strip_utf8_bom(text), nullptr, false);
+      if (parsed.is_object()) document = parsed;
+    }
+  }
+  std::vector<std::string> ids;
+  if (document.contains("hiddenProviders") &&
+      document.at("hiddenProviders").is_array()) {
+    for (const auto& id : document.at("hiddenProviders")) {
+      if (id.is_string() && id.get<std::string>() != entry_id) {
+        ids.push_back(id.get<std::string>());
+      }
+    }
+  }
+  if (hidden) ids.push_back(entry_id);
+  document["hiddenProviders"] = ids;
+
+  std::string write_error;
+  if (!write_json_atomic(config_path(), document, &write_error)) {
+    return {{"ok", false},
+            {"providerId", entry_id},
+            {"error", short_error(write_error)}};
+  }
+  return {{"ok", true},
+          {"providerId", entry_id},
+          {"hidden", hidden},
+          {"hiddenProviders", ids}};
 }
 
 nlohmann::json CatalogRpcService::resolve_provider(

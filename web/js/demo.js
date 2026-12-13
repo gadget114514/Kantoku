@@ -548,9 +548,66 @@ export function installDemoBridge() {
   const emitEvent = (type, params) =>
     emit({ jsonrpc: "2.0", method: "event", params: { type, seq: 1, ...params } });
 
+  // Catalog providers for the settings "Catalog" tab and provider pickers.
+  const demoCatalog = [
+    {
+      id: "demo-free",
+      name: "Demo Free",
+      source: "demo",
+      free: "full",
+      endpoints: { openai: "https://free.example/v1", anthropic: null },
+      auth: { anonymous: true },
+      hasKey: false,
+      envDetected: false,
+      models: [{ id: "free-model", tools: true }],
+    },
+    {
+      id: "demo-broken",
+      name: "Demo Broken",
+      source: "demo",
+      free: "full",
+      endpoints: { openai: "https://broken.example/v1", anthropic: null },
+      auth: { anonymous: true },
+      hasKey: false,
+      envDetected: false,
+      models: [{ id: "broken-model", tools: false }],
+    },
+  ];
+  const hiddenProviders = new Set();
+  const providerListEntries = () =>
+    demoCatalog.map((provider) => ({
+      id: provider.id,
+      label: provider.name,
+      group: "catalog",
+      origin: `catalog:${provider.source}`,
+      free: provider.free,
+      usable: true,
+      models: provider.models,
+      hidden: hiddenProviders.has(provider.id),
+    }));
+
   const handle = async (message) => {
     const { method, params = {} } = message;
     switch (method) {
+      case "catalog.providers":
+        return { ok: true, providers: demoCatalog, count: demoCatalog.length };
+      case "provider.list": {
+        const providers = providerListEntries().filter(
+          (entry) => params.includeHidden !== false || !entry.hidden,
+        );
+        return { ok: true, providers, count: providers.length };
+      }
+      case "provider.hide": {
+        if (!params.providerId) return { ok: false, error: "provider.hide needs providerId" };
+        if (params.hidden === false) hiddenProviders.delete(params.providerId);
+        else hiddenProviders.add(params.providerId);
+        return {
+          ok: true,
+          providerId: params.providerId,
+          hidden: params.hidden !== false,
+          hiddenProviders: [...hiddenProviders],
+        };
+      }
       case "rpc.ping":
         return { pong: true, protocolVersion: "1.0", serverTime: new Date().toISOString() };
       case "rpc.version":

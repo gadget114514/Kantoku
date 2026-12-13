@@ -3399,6 +3399,33 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     return h(
       "div",
       { class: "catalog-provider-row" },
+    // Remove (hide) a provider from the session provider pickers, or put it
+    // back. The catalog data and any saved key are left alone.
+    const listHidden = Boolean(providerEntryById(provider.id)?.hidden);
+    actions.append(
+      providerActionButton(
+        listHidden
+          ? t("settings.catalog.unhide", "Add back to list")
+          : t("settings.catalog.hide", "Remove from list"),
+        async () => {
+          try {
+            const response = await call("provider.hide", {
+              providerId: provider.id,
+              hidden: !listHidden,
+            });
+            if (!response?.ok) {
+              showToast(response?.error || "Failed to update the list", { kind: "error" });
+              return;
+            }
+            await loadProviderEntries();
+            await refreshProviders();
+          } catch (error) {
+            showToast(describeError(error), { kind: "error" });
+          }
+        },
+      ),
+    );
+
       h(
         "div",
         { class: "catalog-provider-head" },

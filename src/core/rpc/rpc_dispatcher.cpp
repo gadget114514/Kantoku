@@ -935,6 +935,8 @@ void RpcDispatcher::register_methods() {
                   [this](const auto& p) { return provider_list(p); });
   register_method("provider.resolve",
                   [this](const auto& p) { return provider_resolve(p); });
+  register_method("provider.hide",
+                  [this](const auto& p) { return catalog_->set_hidden(p); });
 
   // approval.*
   register_method("approval.list",
