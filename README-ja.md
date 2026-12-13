@@ -6,12 +6,22 @@
 
 ## 主な機能
 
-- **ネイティブ GUI（Win32 + WebView2）**：Web アセットをバイナリに埋め込んだ単体実行ファイル（`kantoku.exe`）で、Sessions/Tasks・Chat・Resources/Graph/PTY の 3 ペイン構成を提供します。
-- **マルチプロバイダ対応**：`opencode`・`opencode-go`・`openai`・`anthropic` に対応。API キーはユーザーのプライベートフォルダ（`%USERPROFILE%\.kantoku\private\api_keys.json`）に平文 JSON で保存し、`key:<provider>` で参照します（`env:` / `cred:` 参照も引き続き利用可能）。このフォルダへは全エージェントツールが常に拒否されます。
+- **ネイティブ GUI（Win32 + WebView2）**：Web アセットをバイナリに埋め込んだ単体実行ファイル（`kantoku.exe`）で、**Providers / Sessions / Tasks**・**Chat**・**Resources / Graph / PTY** の 3 ペイン構成と、ウィンドウ位置・サイズの自動保存／復元を提供します。
+- **マルチプロバイダ対応 & 統合カタログ**：
+  - `opencode`・`opencode-go`・`openai`・`anthropic` の組み込み定義（`predefined-ai-apis` / `config/builtin-providers.json`）に加え、外部の無料 AI プロバイダカタログ取り込みやモデル疎通確認に対応。
+  - API キーはユーザーのプライベートフォルダ（`%USERPROFILE%\.kantoku\private\api_keys.json`）に保存して `key:<provider>` で参照します（`env:` / `cred:` 参照も利用可能）。このフォルダへのアクセスは全エージェントツールから常に拒否されます。
+  - 左ペインの **Providers** タブから折りたたみ可能な一覧でプロバイダ・モデルを選択でき、選択状態は上部にも固定表示されます。
+- **ローカル LLM プロキシ機能**：ローカルポート（`127.0.0.1`）で待ち受け、利用元には切り替えを意識させずに別のプロバイダ・モデルへ透過的にリクエストを中継できるプロキシ機能を搭載。
 - **シンプルなコアツール構成**：`read`・`write`・`edit`・`bash`（UTF-8 変換・生ログ保存・末尾優先投影対応）・`mcp`（`list` / `enable` / `disable` / `register`）・`memory_query` を搭載。
-- **ハーネス切替**：セッションごとにハーネス（`supervisor` / `design` / `coding`）を選び、システムプロンプト・ツール集合・権限・圧縮方針・ループ上限を JSON の定義データで切り替えます（組み込み定義＋`<data_dir>/harnesses/` で上書き）。ハーネスはセッション権限を狭めるだけで、セッション内で切り替えても同じ会話履歴で続きます。RPC（`harness.list`、`session.harness.get` / `set`）で利用でき、GUI の切替ボタンは実装中です。
+- **ハーネス切替とトピック切替提案**：
+  - セッションごとにハーネス（`supervisor` / `design` / `coding`）を選び、システムプロンプト・ツール集合・権限・圧縮方針・ループ上限を JSON の定義データで切り替えます（組み込み定義＋`<data_dir>/harnesses/` で上書き）。セッション内で切り替えても同じ会話履歴を継続でき、RPC および GUI のハーネス切替から利用可能です。
+  - トピック切替検知（`session.topic_shift_proposed`）時はチャット上に **TOPIC SHIFT SUGGESTED** カードを表示し、現セッションで続行（`Continue here`）または新規子セッション作成（`New session`）を選べます。
+- **多段折りたたみチャットタイムライン**：
+  - 送信内容（`Prompt`）・返信（`Reply`）、`[Session folders]` / `[Session info]` / `[CLAUDE.md]` などの自動付与コンテキスト、本文中の URL 一覧（コピーボタン付き）、ツール呼び出し・結果、システムメッセージを階層的に折りたたんで整理表示します。
+- **セッショングラフ & 自動タイトル**：
+  - グラフエディタ上でのドラッグ配置保存、親子関係の編集・解除（unparent）、ポート接続編集、および LLM によるセッションタイトル自動生成に対応。
 - **階層的なファイルアクセス制御**：
-  - **全体設定（Global Settings）**：`Provider Setting`・`Session Auto-Send`（`CLAUDE.md` 読込チェック等）・`Global File Permissions`・UI 言語切替（英語 / 日本語 / スペイン語）
+  - **全体設定（Global Settings）**：組込カタログ・カタログ・表示（言語切替：英語 / 日本語 / スペイン語）・自動送信テキスト（自動タイトル含む）・グローバル権限・プロキシ設定
   - **プロジェクト設定（Project Settings）**：プロジェクト単位のタイトルとフォルダ Read/Write/Deny 権限
   - **セッション権限と承認**：マルチフォルダ、`Build`/`Plan` モード（`writableDir`）、遅延ロード式 `🔒 Permissions` ツリー、`ApprovalGate`（`Approve (Session)` / `Always Allow Folder`）
 - **操作性と状態復元**：
@@ -30,7 +40,7 @@ cmake --build build --config Release
 ## Windows インストーラの作成（Inno Setup 6）
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
+powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Version 0.0.2
 ```
 
 または `dist\win64\` へバイナリを配置した状態で `ISCC.exe` を直接実行します：

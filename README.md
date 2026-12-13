@@ -6,12 +6,22 @@
 
 ## Features
 
-- **Native Desktop GUI & Embedded WebView2**: Single-binary desktop app (`kantoku.exe`) with a three-pane layout (Sessions/Tasks, Chat, Resources/Graph/PTY) and no local HTTP server required.
-- **Multi-Provider LLM Support**: Built-in support for `opencode`, `opencode-go`, `openai`, and `anthropic`. API keys are stored as plain JSON in the user's private folder (`%USERPROFILE%\.kantoku\private\api_keys.json`) and referenced as `key:<provider>`; `env:` / `cred:` references still work. Every agent tool is always denied access to that folder.
+- **Native Desktop GUI & Embedded WebView2**: Single-binary desktop app (`kantoku.exe`) with a three-pane layout (**Providers / Sessions / Tasks**, **Chat**, **Resources / Graph / PTY**), no local HTTP server required, and automatic window size/position save & restore.
+- **Multi-Provider LLM Support & Unified Catalog**:
+  - Built-in support for `opencode`, `opencode-go`, `openai`, and `anthropic` (loaded via `predefined-ai-apis` / `config/builtin-providers.json`), plus external free-AI provider catalog import and model probing.
+  - API keys are stored in the user's private folder (`%USERPROFILE%\.kantoku\private\api_keys.json`) and referenced as `key:<provider>` (`env:` / `cred:` references still work); every agent tool is always denied access to that folder.
+  - Active provider/model is selected from the left **Providers** tab with collapsible groups and pinned display.
+- **Localhost LLM Proxy**: Optional local HTTP proxy (`127.0.0.1`) that listens on a configured port and transparently forwards requests to another configured provider/model without the client noticing the switch.
 - **Minimal Core Toolset**: `read`, `write`, `edit`, `bash` (with UTF-8 output handling, raw log capture, and tail-first projection), `mcp` (`list` / `enable` / `disable` / `register`), and `memory_query`.
-- **Switchable Harnesses**: Each session runs under a harness (`supervisor` / `design` / `coding`) that defines its system prompt, tool set, permissions, compaction and loop limits as JSON data (built-ins plus overrides in `<data_dir>/harnesses/`). Harnesses can only narrow session permissions, and switching mid-session keeps the same conversation history. Exposed over RPC (`harness.list`, `session.harness.get` / `set`); the GUI switcher is in progress.
+- **Switchable Harnesses & Topic-Shift Detection**:
+  - Each session runs under a harness (`supervisor` / `design` / `coding`) defining its system prompt, tool set, permissions, compaction, and loop limits as JSON data (built-ins plus overrides in `<data_dir>/harnesses/`), switchable from both RPC and the GUI harness switcher while preserving conversation history.
+  - Topic-shift detection (`session.topic_shift_proposed`) renders an interactive **TOPIC SHIFT SUGGESTED** card in chat (`Continue here` or `New session`).
+- **Multi-Level Collapsible Chat Timeline**:
+  - Conversations (`Prompt` / `Reply`), auto-injected context sections (`[Session folders]`, `[Session info]`, `[CLAUDE.md]`, etc.), extracted URLs with copy buttons, tool calls/results, and system messages are organized into nested collapsible folds.
+- **Session Graph & Auto Titles**:
+  - Interactive session dependency graph editor (drag-and-drop layout persistence, reparenting/unparenting, port connections) and automatic LLM session title generation.
 - **Granular File Access Control**:
-  - **Global Settings** (`Provider Setting`, `Session Auto-Send`, `Global File Permissions`, UI Language: `en` / `ja` / `es`)
+  - **Global Settings** (Built-in Catalog, Catalog, Display Language `en` / `ja` / `es`, Auto-Send Text / Auto-Title, Global File Permissions, Proxy)
   - **Project Settings** (per-project title & Read/Write/Deny folder permissions)
   - **Session Permissions & Approvals** (multi-folder sessions, `Build`/`Plan` mode with `writableDir`, lazy-loading `🔒 Permissions` tree, and `ApprovalGate` with `Approve (Session)` & `Always Allow Folder`)
 - **Productivity & Persistence**:
@@ -30,7 +40,7 @@ cmake --build build --config Release
 ## Building the Windows Installer (Inno Setup 6)
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
+powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Version 0.0.2
 ```
 
 Or directly with Inno Setup 6 (`ISCC.exe`) after staging binaries into `dist\win64\`:
