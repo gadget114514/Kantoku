@@ -104,6 +104,9 @@
       <aside class="pane pane-left" id="pane-left" aria-label="Navigation pane">
         <div class="pane-head">
           <div class="tabs" role="tablist" id="left-tabs" aria-label="Navigation">
+            <button class="tab" role="tab" data-tab="providers" aria-selected="false" data-i18n-title="left.tab.providers.title" title="プロバイダーとモデル一覧を表示">
+              <span data-i18n="left.tab.providers">Providers</span> <span class="badge" id="providers-badge" hidden></span>
+            </button>
             <button class="tab active" role="tab" data-tab="sessions" aria-selected="true" data-i18n-title="left.tab.sessions.title" title="プロジェクトとセッション一覧を表示">
               <span data-i18n="left.tab.sessions">Sessions</span> <span class="badge" id="sessions-badge" hidden></span>
             </button>
@@ -114,6 +117,15 @@
           <button type="button" class="rail-toggle" data-collapse="left" data-i18n-title="left.collapse.title" title="左ペインを折りたたむ" aria-label="Collapse navigation">
             ‹
           </button>
+        </div>
+        <div class="pane-body hidden" id="panel-providers" role="tabpanel" aria-label="Providers & Models">
+          <div class="pane-toolbar">
+            <input type="search" id="provider-panel-filter" class="text-input small-input" data-i18n-placeholder="left.providers.filter" placeholder="Filter providers/models…" aria-label="Filter providers and models" />
+            <button type="button" class="small ghost" id="provider-panel-refresh" data-i18n="left.providers.refresh" title="Refresh provider list">↻</button>
+            <button type="button" class="small primary" id="provider-panel-settings" data-i18n="left.providers.add" title="Open catalog in settings to add or configure providers">＋</button>
+          </div>
+          <div class="provider-panel-current" id="provider-panel-current"></div>
+          <div class="scroll" id="provider-panel-list"></div>
         </div>
         <div class="pane-body" id="panel-sessions" role="tabpanel" aria-label="Sessions">
           <div class="pane-toolbar">
@@ -178,30 +190,14 @@
               Coding
             </button>
             <span class="harness-pending" id="harness-pending-hint" hidden></span>
-            <select
-              class="select composer-provider-select"
-              id="session-provider-select"
-              aria-label="Session provider"
-              data-i18n-title="composer.provider.title"
-              title="このセッションのプロバイダを切り替え"
-            ></select>
-            <select
-              class="select composer-model-select"
-              id="session-model-select"
-              aria-label="Session model"
-              data-i18n-title="composer.model.title"
-              title="このセッションのモデルを切り替え"
-            ></select>
-            <input
-              type="text"
-              class="text-input composer-model-input"
-              id="session-model-input"
-              aria-label="Custom model ID"
-              placeholder="Model"
-              data-i18n-placeholder="composer.modelInput.placeholder"
-              autocomplete="off"
-              hidden
-            />
+            <button
+              type="button"
+              class="harness-pill provider-pill"
+              id="composer-provider-pill"
+              title="Select provider and model in the left pane"
+            >
+              opencode / default
+            </button>
           </div>
           <textarea
             id="composer-input"

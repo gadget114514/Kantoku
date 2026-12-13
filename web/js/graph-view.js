@@ -114,6 +114,8 @@ export function layoutSessionGraph({
       lastSeenOutputVersion: Number(raw.lastSeenOutputVersion) || 0,
       ports: raw.ports || { in: [], out: [] },
       outValues: raw.outValues || {},
+      layoutX: Number.isFinite(raw.layoutX) ? raw.layoutX : null,
+      layoutY: Number.isFinite(raw.layoutY) ? raw.layoutY : null,
       updatedAt: raw.updatedAt || "",
       raw,
     };
@@ -232,6 +234,15 @@ export function layoutSessionGraph({
       width: maxX + MARGIN_X,
       height: maxY + 20,
     };
+    const nodePositions = {};
+    for (const node of positioned) {
+      if (Number.isFinite(node.layoutX) && Number.isFinite(node.layoutY)) {
+        nodePositions[node.id] = { x: node.layoutX, y: node.layoutY };
+      }
+    }
+    if (Object.keys(nodePositions).length > 0) {
+      applyPositionOverrides(group, nodePositions);
+    }
     if (positions && typeof positions === "object") {
       applyPositionOverrides(group, positions);
     }
@@ -294,27 +305,6 @@ function edgePath(from, to) {
 }
 
 let markerCounter = 0;
-
-// Node positions the user dragged to, per session id.  Kept in the browser
-// only: layout is a view preference, not part of graph.json.
-const POSITIONS_KEY = "kantoku.graph.positions";
-
-function loadPositions() {
-  try {
-    const value = JSON.parse(globalThis.localStorage?.getItem(POSITIONS_KEY) || "{}");
-    return value && typeof value === "object" ? value : {};
-  } catch {
-    return {};
-  }
-}
-
-function savePositions(positions) {
-  try {
-    globalThis.localStorage?.setItem(POSITIONS_KEY, JSON.stringify(positions));
-  } catch {
-    // Storage full or unavailable: positions just do not persist.
-  }
-}
 
 function labelPoint(edge) {
   return {
@@ -461,6 +451,8 @@ export class GraphView {
     onConnect = null,
     onDisconnect = null,
     onMoveSession = null,
+    onSetLayout = null,
+    onResetLayout = null,
   } = {}) {
     this.container = container;
     this.onSelectSession = onSelectSession;
@@ -468,7 +460,9 @@ export class GraphView {
     this.onConnect = onConnect;
     this.onDisconnect = onDisconnect;
     this.onMoveSession = onMoveSession;
-    this.positions = loadPositions();
+    this.onSetLayout = onSetLayout;
+    this.onResetLayout = onResetLayout;
+    this.positions = {};
     this.data = { nodes: [], edges: [], projects: [] };
     this.nodeById = new Map();
     this.closePicker = null;
@@ -477,8 +471,28 @@ export class GraphView {
 
   render({ nodes = [], edges = [], projects = [], activeSessionId = "" } = {}) {
     this.data = { nodes, edges, projects };
+    this.positions = {};
+    for (const raw of nodes || []) {
+      const id = String(raw?.sessionId || "");
+      if (id && Number.isFinite(raw.layoutX) && Number.isFinite(raw.layoutY)) {
+        this.positions[id] = { x: raw.layoutX, y: raw.layoutY };
+      }
+    }
     this.activeSessionId = activeSessionId;
     this.paint();
+  }
+
+  syncRawNodeLayout(sessionId, layout) {
+    for (const raw of this.data.nodes || []) {
+      if (!raw || String(raw.sessionId || "") !== sessionId) continue;
+      if (layout && Number.isFinite(layout.layoutX) && Number.isFinite(layout.layoutY)) {
+        raw.layoutX = layout.layoutX;
+        raw.layoutY = layout.layoutY;
+      } else {
+        delete raw.layoutX;
+        delete raw.layoutY;
+      }
+    }
   }
 
   setProjectFilter(projectId = "") {
@@ -875,15 +889,20 @@ export class GraphView {
           }
           if (Object.prototype.hasOwnProperty.call(this.positions, node.id)) {
             delete this.positions[node.id];
-            savePositions(this.positions);
           }
+          this.syncRawNodeLayout(node.id, null);
           this.onMoveSession(action.sessionId, action.params);
           return;
         }
       }
 
-      this.positions[node.id] = { x: Math.round(node.x), y: Math.round(node.y) };
-      savePositions(this.positions);
+      const x = Math.round(node.x);
+      const y = Math.round(node.y);
+      this.positions[node.id] = { x, y };
+      this.syncRawNodeLayout(node.id, { layoutX: x, layoutY: y });
+      if (this.onSetLayout) {
+        this.onSetLayout(node.id, { layoutX: x, layoutY: y });
+      }
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", finish);
@@ -900,8 +919,16 @@ export class GraphView {
 
   resetLayout() {
     this.positions = {};
-    savePositions(this.positions);
+    for (const raw of this.data.nodes || []) {
+      if (raw && typeof raw === "object") {
+        delete raw.layoutX;
+        delete raw.layoutY;
+      }
+    }
     this.paint();
+    if (this.onResetLayout) {
+      this.onResetLayout();
+    }
   }
 
   // Rubber-band line from a node's output handle; dropping it on another

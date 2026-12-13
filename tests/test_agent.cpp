@@ -981,6 +981,22 @@ void test_agent_compaction_records_compaction_usage() {
 
 void test_opencode_provider_config() {
   const auto root = unique_dir("opencode");
+#ifdef _WIN32
+  const char* home_env = "USERPROFILE";
+#else
+  const char* home_env = "HOME";
+#endif
+  const auto prev_home = kantoku::platform::get_env(home_env);
+  const std::string home_str = kantoku::platform::path_to_utf8(root);
+  kantoku_test::set_env(home_env, home_str.c_str());
+  struct EnvGuard {
+    const char* name;
+    std::optional<std::string> prev;
+    ~EnvGuard() {
+      const std::string prev_str = prev.value_or("");
+      kantoku_test::set_env(name, prev_str.c_str());
+    }
+  } env_guard{home_env, prev_home};
   const nlohmann::json doc = {
       {"provider", {{"kind", "opencode"}}},
   };
@@ -1012,6 +1028,26 @@ void test_opencode_provider_config() {
   CHECK_EQ(overridden.provider.provider.api_key_spec,
            std::string("opencode:opencode-go"));
   CHECK_EQ(overridden.provider.model, std::string("deepseek-v4.1-flash"));
+
+  // Switching from a custom catalog provider back to a built-in provider must
+  // replace the catalog base_url and api_key_spec.
+  overridden.provider.provider.base_url = "https://api.plugsky.com/v1";
+  overridden.provider.provider.api_key_spec = "key:plugsky";
+  kantoku::agent::apply_provider_override(overridden, "opencode-go", false,
+                                          false, true);
+  CHECK_EQ(overridden.provider.provider.base_url,
+           std::string("https://opencode.ai/zen/go/v1"));
+  CHECK_EQ(overridden.provider.provider.api_key_spec,
+           std::string("opencode:opencode-go"));
+
+  // When a key is saved in KeyStore, apply_provider_override prefers key:<id>.
+  kantoku::secrets::KeyStore key_store;
+  std::string key_err;
+  CHECK(key_store.set("opencode-go", "sk-test-opencode-go", &key_err));
+  kantoku::agent::apply_provider_override(overridden, "opencode-go", false,
+                                          false, true);
+  CHECK_EQ(overridden.provider.provider.api_key_spec,
+           std::string("key:opencode-go"));
 }
 
 }  // namespace

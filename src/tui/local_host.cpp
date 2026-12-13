@@ -850,6 +850,7 @@ void LocalTuiHost::on_command(TuiModel& model, const UiCommand& command) {
     }
     const std::string previous = session->header().parentSessionId;
     const std::string parent = target == "__root__" ? std::string() : target;
+    session->header().parentSessionId = parent;
     session->append_parent_change(previous, parent, "tui");
     if (!session->save(&error)) {
       set_pending_status("!move failed: " + error);
@@ -857,6 +858,11 @@ void LocalTuiHost::on_command(TuiModel& model, const UiCommand& command) {
     }
     if (SessionRecord* record = find_record(source)) {
       record->view.parent_id = parent;
+    }
+    if (current_.has_value() && current_->header().id == source) {
+      current_ = std::move(session);
+      load_timeline_from_session();
+      reload_timeline_ = true;
     }
     dirty_ = true;
     set_pending_status("moved " + source + " -> " +

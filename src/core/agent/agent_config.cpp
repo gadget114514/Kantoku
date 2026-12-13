@@ -6,6 +6,7 @@
 #include <fstream>
 #include <sstream>
 
+#include "core/secrets/key_store.h"
 #include "platform/platform.h"
 
 namespace kantoku::agent {
@@ -281,19 +282,16 @@ void apply_provider_override(AgentConfig& config, std::string_view provider_name
   }
   const std::string lower = lowercase_ascii(provider_name);
   const std::string previous_model = config.provider.model;
+  secrets::KeyStore key_store;
   if (is_opencode_go_kind(lower)) {
     config.provider.provider.kind = llm::ProviderKind::OpenAi;
-    if (!has_explicit_base_url &&
-        (config.provider.provider.base_url.empty() ||
-         config.provider.provider.base_url == kDefaultOpenAiBaseUrl ||
-         config.provider.provider.base_url == kDefaultOpenCodeBaseUrl)) {
+    if (!has_explicit_base_url) {
       config.provider.provider.base_url = kDefaultOpenCodeGoBaseUrl;
     }
-    if (!has_explicit_api_key &&
-        (config.provider.provider.api_key_spec.empty() ||
-         config.provider.provider.api_key_spec == "env:OPENAI_API_KEY" ||
-         config.provider.provider.api_key_spec == "opencode:opencode")) {
-      config.provider.provider.api_key_spec = "opencode:opencode-go";
+    if (!has_explicit_api_key) {
+      config.provider.provider.api_key_spec =
+          key_store.has("opencode-go") ? "key:opencode-go"
+                                       : "opencode:opencode-go";
     }
     if (!has_explicit_model &&
         (config.provider.model.empty() ||
@@ -303,17 +301,12 @@ void apply_provider_override(AgentConfig& config, std::string_view provider_name
     }
   } else if (is_opencode_kind(lower)) {
     config.provider.provider.kind = llm::ProviderKind::OpenAi;
-    if (!has_explicit_base_url &&
-        (config.provider.provider.base_url.empty() ||
-         config.provider.provider.base_url == kDefaultOpenAiBaseUrl ||
-         config.provider.provider.base_url == kDefaultOpenCodeGoBaseUrl)) {
+    if (!has_explicit_base_url) {
       config.provider.provider.base_url = kDefaultOpenCodeBaseUrl;
     }
-    if (!has_explicit_api_key &&
-        (config.provider.provider.api_key_spec.empty() ||
-         config.provider.provider.api_key_spec == "env:OPENAI_API_KEY" ||
-         config.provider.provider.api_key_spec == "opencode:opencode-go")) {
-      config.provider.provider.api_key_spec = "opencode:opencode";
+    if (!has_explicit_api_key) {
+      config.provider.provider.api_key_spec =
+          key_store.has("opencode") ? "key:opencode" : "opencode:opencode";
     }
     if (!has_explicit_model &&
         (config.provider.model.empty() ||
@@ -323,25 +316,22 @@ void apply_provider_override(AgentConfig& config, std::string_view provider_name
     }
   } else if (lower == "anthropic" || lower == "claude") {
     config.provider.provider.kind = llm::ProviderKind::Anthropic;
-    if (!has_explicit_base_url &&
-        (config.provider.provider.base_url.empty() ||
-         config.provider.provider.base_url == kDefaultOpenAiBaseUrl ||
-         config.provider.provider.base_url == kDefaultOpenCodeBaseUrl ||
-         config.provider.provider.base_url == kDefaultOpenCodeGoBaseUrl)) {
+    if (!has_explicit_base_url) {
       config.provider.provider.base_url = "https://api.anthropic.com";
     }
-    if (!has_explicit_api_key &&
-        (config.provider.provider.api_key_spec.empty() ||
-         config.provider.provider.api_key_spec == "env:OPENAI_API_KEY" ||
-         config.provider.provider.api_key_spec == "opencode:opencode" ||
-         config.provider.provider.api_key_spec == "opencode:opencode-go")) {
-      config.provider.provider.api_key_spec = "env:ANTHROPIC_API_KEY";
+    if (!has_explicit_api_key) {
+      config.provider.provider.api_key_spec =
+          key_store.has("anthropic") ? "key:anthropic"
+                                     : "env:ANTHROPIC_API_KEY";
     }
   } else {
     config.provider.provider.kind = llm::ProviderKind::OpenAi;
-    if (!has_explicit_base_url &&
-        config.provider.provider.base_url.empty()) {
+    if (!has_explicit_base_url) {
       config.provider.provider.base_url = kDefaultOpenAiBaseUrl;
+    }
+    if (!has_explicit_api_key) {
+      config.provider.provider.api_key_spec =
+          key_store.has("openai") ? "key:openai" : "env:OPENAI_API_KEY";
     }
   }
 

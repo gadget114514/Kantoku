@@ -104,6 +104,7 @@ add_library(kantoku_core STATIC
   src/core/llm/anthropic_provider.cpp
   src/core/llm/model_catalog.cpp
   src/core/llm/message_codec.cpp
+  src/core/proxy/llm_proxy.cpp
   src/core/task/task.cpp
   src/core/task/task_verify.cpp
   src/core/task/task_markdown.cpp
@@ -153,7 +154,7 @@ target_link_libraries(kantoku_core PUBLIC ${KANTOKU_JSON_TARGET})
 target_compile_features(kantoku_core PUBLIC cxx_std_20)
 target_compile_definitions(kantoku_core PUBLIC KANTOKU_VERSION="${PROJECT_VERSION}")
 if(WIN32)
-  target_link_libraries(kantoku_core PUBLIC winhttp advapi32 shell32)
+  target_link_libraries(kantoku_core PUBLIC winhttp advapi32 shell32 ws2_32)
 else()
   find_package(Threads REQUIRED)
   find_package(CURL REQUIRED)
@@ -229,6 +230,11 @@ add_executable(awesome-free-ai-apis
   tools/awesome-free-ai-apis/main.cpp
 )
 target_link_libraries(awesome-free-ai-apis PRIVATE awesome_free_ai_apis_adapter)
+
+add_executable(predefined-ai-apis
+  tools/predefined-ai-apis/main.cpp
+)
+target_link_libraries(predefined-ai-apis PRIVATE kantoku_catalog_core)
 
 add_executable(kantoku-cli
   src/cli/main.cpp
@@ -461,6 +467,12 @@ add_dependencies(kantoku_catalog_core_tests
   awesome-free-ai-apis
 )
 add_test(NAME kantoku_catalog_core_tests COMMAND kantoku_catalog_core_tests)
+
+add_executable(kantoku_proxy_tests
+  tests/test_proxy.cpp
+)
+target_link_libraries(kantoku_proxy_tests PRIVATE kantoku_core)
+add_test(NAME kantoku_proxy_tests COMMAND kantoku_proxy_tests)
 
 # Data-driven regression suite: a Python runner over JSON cases, plus a small
 # C++ probe that drives real core components (tests/regression/README.md).

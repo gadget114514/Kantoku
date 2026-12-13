@@ -608,6 +608,35 @@ export function installDemoBridge() {
           hiddenProviders: [...hiddenProviders],
         };
       }
+      case "proxy.status":
+        return {
+          ok: true,
+          running: false,
+          bindHost: "127.0.0.1",
+          port: 18080,
+          config: {
+            enabled: false,
+            port: 18080,
+            apiMode: "both",
+            primaryProvider: "",
+            primaryModel: "",
+            fallbackFree: true,
+          },
+          stats: {
+            requestsTotal: 0,
+            requestsSucceeded: 0,
+            requestsFailed: 0,
+            fallbacksTriggered: 0,
+            lastProvider: "",
+            lastModel: "",
+            lastError: "",
+          },
+        };
+      case "proxy.config.get":
+      case "proxy.config.set":
+      case "proxy.start":
+      case "proxy.stop":
+        return { ok: true, running: method === "proxy.start", bindHost: "127.0.0.1", port: Number(params.port) || 18080, config: params, stats: {} };
       case "rpc.ping":
         return { pong: true, protocolVersion: "1.0", serverTime: new Date().toISOString() };
       case "rpc.version":

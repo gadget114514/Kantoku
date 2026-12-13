@@ -626,10 +626,70 @@ std::optional<std::string> handle_gui_async_message(
   if (method == "gui.models.list") {
     auto loaded = kantoku::agent::load_agent_config(dispatcher.data_dir());
     auto cfg = loaded.config;
-    if (params.contains("provider") && params["provider"].is_string() &&
-        !params["provider"].get<std::string>().empty()) {
-      kantoku::agent::apply_provider_override(
-          cfg, params["provider"].get<std::string>(), false, false, false);
+    const std::string provider =
+        params.contains("provider") && params["provider"].is_string()
+            ? params["provider"].get<std::string>()
+            : std::string();
+    if (!provider.empty()) {
+      bool resolved_catalog = false;
+      if (provider != "opencode" && provider != "opencode-go" &&
+          provider != "openai" && provider != "anthropic") {
+        const auto resolved = dispatcher.handle(
+            {{"jsonrpc", "2.0"},
+             {"id", "gui-models-resolve"},
+             {"method", "provider.resolve"},
+             {"params", {{"providerId", provider}}}});
+        if (resolved.has_value() && resolved->contains("result") &&
+            resolved->at("result").value("ok", false)) {
+          const auto& r = resolved->at("result");
+          cfg.provider.provider.kind =
+              r.value("kind", std::string("openai")) == "anthropic"
+                  ? kantoku::llm::ProviderKind::Anthropic
+                  : kantoku::llm::ProviderKind::OpenAi;
+          cfg.provider.provider.base_url = r.value("baseUrl", std::string());
+          if (r.value("anonymous", false)) {
+            cfg.provider.provider.api_key_spec.clear();
+          } else if (r.contains("apiKeySpec") && r["apiKeySpec"].is_string()) {
+            cfg.provider.provider.api_key_spec =
+                r["apiKeySpec"].get<std::string>();
+          }
+          resolved_catalog = true;
+        }
+      }
+      if (!resolved_catalog) {
+        kantoku::agent::apply_provider_override(cfg, provider, false, false,
+                                                false);
+      }
+    }
+    if (params.contains("baseUrl") && params["baseUrl"].is_string() &&
+        !params["baseUrl"].get<std::string>().empty()) {
+      cfg.provider.provider.base_url = params["baseUrl"].get<std::string>();
+    }
+    if (params.contains("apiKeyInput") && params["apiKeyInput"].is_string() &&
+        !params["apiKeyInput"].get<std::string>().empty()) {
+      const std::string raw_key_input =
+          params["apiKeyInput"].get<std::string>();
+      const bool is_spec =
+          raw_key_input.rfind("env:", 0) == 0 ||
+          raw_key_input.rfind("cred:", 0) == 0 ||
+          raw_key_input.rfind("key:", 0) == 0 ||
+          raw_key_input == "opencode" ||
+          raw_key_input.rfind("opencode:", 0) == 0 ||
+          (raw_key_input.size() >= 4 && raw_key_input.rfind("${", 0) == 0 &&
+           raw_key_input.back() == '}');
+      if (is_spec) {
+        cfg.provider.provider.api_key_spec = raw_key_input;
+      } else {
+        const std::string target_id =
+            !provider.empty() ? provider : provider_kind_label(cfg);
+        kantoku::secrets::KeyStore key_store;
+        kantoku::secrets::ProviderSecrets provider_secrets(key_store);
+        const auto saved =
+            provider_secrets.save_key(target_id, raw_key_input);
+        if (saved.ok && !saved.api_key_spec.empty()) {
+          cfg.provider.provider.api_key_spec = saved.api_key_spec;
+        }
+      }
     }
     auto http = kantoku::platform::make_http_client();
     nlohmann::json response = {{"jsonrpc", "2.0"}, {"id", id}};
@@ -842,9 +902,73 @@ bool handle_gui_dialog_message(const std::string& message, HWND hwnd,
 struct AppState {
   kantoku::gui::WebViewHost host;
   std::unique_ptr<kantoku::gui::NativeBridge> bridge;
+  std::filesystem::path data_dir;
   bool smoke_test = false;
   bool smoke_ok = false;
 };
+
+void save_window_placement(HWND hwnd, const std::filesystem::path& data_dir) {
+  if (hwnd == nullptr || data_dir.empty()) {
+    return;
+  }
+  WINDOWPLACEMENT wp{};
+  wp.length = sizeof(wp);
+  if (!GetWindowPlacement(hwnd, &wp)) {
+    return;
+  }
+  const RECT& rc = wp.rcNormalPosition;
+  if (rc.right - rc.left < 200 || rc.bottom - rc.top < 150) {
+    return;
+  }
+  const nlohmann::json doc = {
+      {"left", static_cast<long>(rc.left)},
+      {"top", static_cast<long>(rc.top)},
+      {"right", static_cast<long>(rc.right)},
+      {"bottom", static_cast<long>(rc.bottom)},
+      {"maximized", wp.showCmd == SW_SHOWMAXIMIZED},
+  };
+  std::string err;
+  kantoku::platform::write_file_atomic(data_dir / "window-state.json",
+                                       doc.dump(2) + "\n", &err);
+}
+
+int load_window_placement(HWND hwnd, const std::filesystem::path& data_dir) {
+  if (hwnd == nullptr || data_dir.empty()) {
+    return SW_SHOW;
+  }
+  std::ifstream in(data_dir / "window-state.json", std::ios::binary);
+  if (!in) {
+    return SW_SHOW;
+  }
+  const nlohmann::json doc = nlohmann::json::parse(in, nullptr, false);
+  if (!doc.is_object()) {
+    return SW_SHOW;
+  }
+  if (!doc.contains("left") || !doc.contains("top") ||
+      !doc.contains("right") || !doc.contains("bottom")) {
+    return SW_SHOW;
+  }
+  RECT rc{};
+  rc.left = doc.value("left", 0L);
+  rc.top = doc.value("top", 0L);
+  rc.right = doc.value("right", 0L);
+  rc.bottom = doc.value("bottom", 0L);
+  if (rc.right - rc.left < 320 || rc.bottom - rc.top < 240) {
+    return SW_SHOW;
+  }
+  // Ensure at least part of the saved rectangle is on a connected monitor.
+  if (MonitorFromRect(&rc, MONITOR_DEFAULTTONULL) == nullptr) {
+    return SW_SHOW;
+  }
+  WINDOWPLACEMENT wp{};
+  wp.length = sizeof(wp);
+  GetWindowPlacement(hwnd, &wp);
+  wp.rcNormalPosition = rc;
+  const bool maximized = doc.value("maximized", false);
+  wp.showCmd = maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+  SetWindowPlacement(hwnd, &wp);
+  return maximized ? SW_SHOWMAXIMIZED : SW_SHOW;
+}
 
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam,
                              LPARAM lparam) {
@@ -856,6 +980,16 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam,
         state->host.resize();
       }
       return 0;
+    case WM_EXITSIZEMOVE:
+      if (state != nullptr && !state->smoke_test) {
+        save_window_placement(hwnd, state->data_dir);
+      }
+      return 0;
+    case WM_CLOSE:
+      if (state != nullptr && !state->smoke_test) {
+        save_window_placement(hwnd, state->data_dir);
+      }
+      break;
     case kBridgeOutputMessage: {
       std::unique_ptr<std::string> payload(
           reinterpret_cast<std::string*>(lparam));
@@ -1152,6 +1286,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   }
 
   AppState state;
+  state.data_dir = data_dir;
   state.smoke_test = smoke_test;
   SetWindowLongPtrW(hwnd, GWLP_USERDATA,
                     reinterpret_cast<LONG_PTR>(&state));
@@ -1194,7 +1329,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     return 1;
   }
 
-  ShowWindow(hwnd, SW_SHOW);
+  const int initial_show_cmd =
+      smoke_test ? SW_SHOW : load_window_placement(hwnd, data_dir);
+  ShowWindow(hwnd, initial_show_cmd);
   UpdateWindow(hwnd);
   if (smoke_test) {
     SetTimer(hwnd, kSmokeTimerId, 15000, nullptr);

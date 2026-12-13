@@ -19,6 +19,7 @@
 #include "core/project/graph.h"
 #include "core/project/project.h"
 #include "core/harness/harness_registry.h"
+#include "core/proxy/llm_proxy.h"
 #include "core/rpc/pty_host.h"
 #include "core/rpc/rpc_agent.h"
 #include "core/rpc/rpc_protocol.h"
@@ -120,6 +121,9 @@ class RpcDispatcher {
   void request_stop() {
     stop_ = true;
     approval_cv_.notify_all();
+    if (proxy_) {
+      proxy_->stop();
+    }
   }
 
   void set_agent_service(IAgentService* agent) { agent_ = agent; }
@@ -188,6 +192,7 @@ class RpcDispatcher {
   nlohmann::json session_output(const nlohmann::json& params);
   nlohmann::json session_pin(const nlohmann::json& params);
   nlohmann::json session_set_status(const nlohmann::json& params);
+  nlohmann::json session_layout(const nlohmann::json& params);
   nlohmann::json session_harness_get(const nlohmann::json& params);
   nlohmann::json session_harness_set(const nlohmann::json& params);
   nlohmann::json session_manage(const std::string& action,
@@ -250,6 +255,12 @@ class RpcDispatcher {
   nlohmann::json provider_list(const nlohmann::json& params);
   nlohmann::json provider_resolve(const nlohmann::json& params);
 
+  nlohmann::json proxy_status(const nlohmann::json& params);
+  nlohmann::json proxy_config_get(const nlohmann::json& params);
+  nlohmann::json proxy_config_set(const nlohmann::json& params);
+  nlohmann::json proxy_start(const nlohmann::json& params);
+  nlohmann::json proxy_stop(const nlohmann::json& params);
+
   nlohmann::json secrets_migrate_credentials(const nlohmann::json& params);
 
   nlohmann::json approval_list(const nlohmann::json& params);
@@ -284,6 +295,7 @@ class RpcDispatcher {
   IAgentService* agent_ = nullptr;
   std::unique_ptr<RpcPtyService> pty_;
   std::unique_ptr<CatalogRpcService> catalog_;
+  std::unique_ptr<proxy::LlmProxyServer> proxy_;
 
   std::map<std::string, Handler> methods_;
   std::string default_session_id_;

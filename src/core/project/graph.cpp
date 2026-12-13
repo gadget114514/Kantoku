@@ -1,6 +1,7 @@
 #include "core/project/graph.h"
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <functional>
 #include <set>
@@ -138,6 +139,12 @@ nlohmann::json SessionNode::to_json() const {
   if (!scope.empty()) {
     value["scope"] = scope;
   }
+  if (layoutX.has_value() && std::isfinite(*layoutX)) {
+    value["layoutX"] = *layoutX;
+  }
+  if (layoutY.has_value() && std::isfinite(*layoutY)) {
+    value["layoutY"] = *layoutY;
+  }
   if (!updatedAt.empty()) {
     value["updatedAt"] = updatedAt;
   }
@@ -214,6 +221,20 @@ SessionNode SessionNode::from_json(const nlohmann::json& value) {
   if (value.is_object() && value.contains("attention") &&
       value.at("attention").is_boolean()) {
     node.attention = value.at("attention").get<bool>();
+  }
+  if (value.is_object() && value.contains("layoutX") &&
+      value.at("layoutX").is_number()) {
+    const double x = value.at("layoutX").get<double>();
+    if (std::isfinite(x)) {
+      node.layoutX = x;
+    }
+  }
+  if (value.is_object() && value.contains("layoutY") &&
+      value.at("layoutY").is_number()) {
+    const double y = value.at("layoutY").get<double>();
+    if (std::isfinite(y)) {
+      node.layoutY = y;
+    }
   }
   node.updatedAt = string_field(value, "updatedAt");
   if (value.is_object() && value.contains("ports") &&
@@ -480,6 +501,12 @@ SessionNode& WorkspaceGraph::upsert(const SessionNode& node) {
     if (!node.outPorts.empty()) {
       existing.outPorts = node.outPorts;
     }
+    if (node.layoutX.has_value()) {
+      existing.layoutX = node.layoutX;
+    }
+    if (node.layoutY.has_value()) {
+      existing.layoutY = node.layoutY;
+    }
     existing.updatedAt = node.updatedAt.empty() ? existing.updatedAt
                                                 : node.updatedAt;
   }
@@ -587,6 +614,10 @@ bool WorkspaceGraph::set_project(const std::string& session_id,
     }
     return false;
   }
+  if (node->projectId != project_id) {
+    node->layoutX.reset();
+    node->layoutY.reset();
+  }
   node->projectId = project_id;
   node->updatedAt = session::iso8601_now();
   return true;
@@ -622,12 +653,68 @@ bool WorkspaceGraph::set_parent(const std::string& session_id,
       return false;
     }
   }
+  if (node->parentSessionId != parent_id) {
+    node->layoutX.reset();
+    node->layoutY.reset();
+  }
   node->parentSessionId = parent_id;
   if (!parent_id.empty()) {
     node->projectId.clear();
   }
   node->updatedAt = session::iso8601_now();
   return true;
+}
+
+bool WorkspaceGraph::set_layout(const std::string& session_id,
+                                std::optional<double> layout_x,
+                                std::optional<double> layout_y,
+                                std::string* error) {
+  SessionNode* node = find(session_id);
+  if (node == nullptr) {
+    if (error != nullptr) {
+      *error = "session not found in graph: " + session_id;
+    }
+    return false;
+  }
+  if (layout_x.has_value() != layout_y.has_value()) {
+    if (error != nullptr) {
+      *error = "layoutX and layoutY must both be set or both be cleared";
+    }
+    return false;
+  }
+  if (layout_x.has_value()) {
+    if (!std::isfinite(*layout_x) || !std::isfinite(*layout_y)) {
+      if (error != nullptr) {
+        *error = "layoutX and layoutY must be finite numbers";
+      }
+      return false;
+    }
+    node->layoutX = *layout_x;
+    node->layoutY = *layout_y;
+  } else {
+    node->layoutX.reset();
+    node->layoutY.reset();
+  }
+  node->updatedAt = session::iso8601_now();
+  return true;
+}
+
+std::vector<std::string> WorkspaceGraph::clear_layouts(
+    const std::string& project_id) {
+  std::vector<std::string> cleared;
+  const std::string now = session::iso8601_now();
+  for (auto& [id, node] : nodes_) {
+    if (!project_id.empty() && project_of(id) != project_id) {
+      continue;
+    }
+    if (node.layoutX.has_value() || node.layoutY.has_value()) {
+      node.layoutX.reset();
+      node.layoutY.reset();
+      node.updatedAt = now;
+      cleared.push_back(id);
+    }
+  }
+  return cleared;
 }
 
 std::string WorkspaceGraph::normalize_port_name(std::string name) const {

@@ -42,6 +42,99 @@ function fold({ className = "", title, hint = "", body, open = false, icon = "â–
   );
 }
 
+const CONTEXT_TAG_RE =
+  /^\[(Session folders|Session info|Session harness|Attached files|Timestamp|CLAUDE\.md[^\]]*|SESSION PURPOSE|Attached:[^\]]*)\](?:\s*(.*))?$/;
+
+function splitContextSections(source) {
+  const text = String(source ?? "").replace(/\r\n?/g, "\n");
+  if (!text.trim()) return { contexts: [], mainText: "" };
+  const chunks = text.split(/\n{2,}/);
+  const contexts = [];
+  const mainChunks = [];
+  let inLeadingContext = true;
+  for (const chunk of chunks) {
+    const trimmed = chunk.trim();
+    if (!trimmed) continue;
+    const lines = trimmed.split("\n");
+    const firstLine = lines[0].trim();
+    const match = firstLine.match(CONTEXT_TAG_RE);
+    if (inLeadingContext && match) {
+      const title = `[${match[1]}]`;
+      const rest = [match[2] || "", ...lines.slice(1)]
+        .map((line) => line.trimEnd())
+        .filter((line, idx, arr) => idx > 0 || line.length > 0 || arr.length === 1)
+        .join("\n")
+        .trim();
+      contexts.push({ title, body: rest || trimmed });
+    } else {
+      inLeadingContext = false;
+      mainChunks.push(chunk);
+    }
+  }
+  return { contexts, mainText: mainChunks.join("\n\n").trim() };
+}
+
+function extractUrls(source) {
+  const text = String(source ?? "");
+  const matches = text.match(/https?:\/\/[^\s<>"'`)\]]+/gi) || [];
+  const unique = [];
+  const seen = new Set();
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[.,;:!?]+$/, "");
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    unique.push(cleaned);
+  }
+  return unique;
+}
+
+function renderUrlFold(source) {
+  const urls = extractUrls(source);
+  if (urls.length === 0) return null;
+  const rows = urls.map((url) =>
+    h(
+      "div",
+      { class: "url-fold-row" },
+      h("code", { class: "url-fold-value", text: url }),
+      h("button", {
+        type: "button",
+        class: "tiny",
+        "data-copy-text": url,
+        text: "Copy",
+      }),
+    ),
+  );
+  return fold({
+    className: "url-fold",
+    title: urls.length === 1 ? "URL" : `URLs (${urls.length})`,
+    hint: urls[0],
+    body: h("div", { class: "url-fold-list" }, ...rows),
+    open: false,
+  });
+}
+
+function renderContextFolds(contexts) {
+  if (!Array.isArray(contexts) || contexts.length === 0) return null;
+  const buildFold = (ctx) =>
+    fold({
+      className: "context-fold",
+      title: ctx.title,
+      hint: markdownToText(ctx.body, 80),
+      body: h("div", { class: "md", html: renderMarkdown(ctx.body) }),
+      open: false,
+    });
+  if (contexts.length === 1) {
+    return buildFold(contexts[0]);
+  }
+  return fold({
+    className: "context-fold context-group",
+    title: `Context (${contexts.length})`,
+    hint: contexts.map((ctx) => ctx.title).join(", "),
+    body: h("div", { class: "tool-group-body" }, ...contexts.map(buildFold)),
+    open: false,
+  });
+}
+
 export class ChatView {
   constructor({
     timeline,
@@ -51,6 +144,7 @@ export class ChatView {
     onPrune = null,
     onEscalateAnswer = null,
     onApprovalDecide = null,
+    onTopicShiftResolve = null,
     harnessLabel = null,
     providerLabel = null,
   } = {}) {
@@ -61,6 +155,7 @@ export class ChatView {
     this.onPrune = onPrune;
     this.onEscalateAnswer = onEscalateAnswer;
     this.onApprovalDecide = onApprovalDecide;
+    this.onTopicShiftResolve = onTopicShiftResolve;
     this.harnessLabel = harnessLabel;
     this.providerLabel = providerLabel;
     this.sessionId = "";
@@ -68,6 +163,7 @@ export class ChatView {
     this.stream = null;
     this.escalationIds = new Set();
     this.approvalIds = new Set();
+    this.topicProposalIds = new Set();
     this.timeline.addEventListener("click", (event) => this.handleClick(event));
   }
 
@@ -84,6 +180,17 @@ export class ChatView {
           }, 1400);
         });
       }
+      return;
+    }
+    const copyRawButton = event.target.closest("button[data-copy-text]");
+    if (copyRawButton) {
+      const text = copyRawButton.dataset.copyText || "";
+      copyText(text).then((ok) => {
+        copyRawButton.textContent = ok ? "Copied" : "Copy failed";
+        window.setTimeout(() => {
+          copyRawButton.textContent = "Copy";
+        }, 1400);
+      });
       return;
     }
     const branchButton = event.target.closest("button[data-branch]");
@@ -129,6 +236,7 @@ export class ChatView {
     this.timeline.replaceChildren();
     this.escalationIds.clear();
     this.approvalIds.clear();
+    this.topicProposalIds.clear();
   }
 
   loadSession({ sessionId, header, entries = [], escalations = [], approvals = [] }) {
@@ -143,20 +251,27 @@ export class ChatView {
         "Send a message below to start the session.",
       );
     }
-    let toolGroup = null;
-    const flushToolGroup = () => {
-      if (!toolGroup) return;
-      const names = [...new Set(toolGroup.names)].join(", ");
-      this.timeline.append(
-        fold({
-          className: "tool-group",
-          title: `Tools (${toolGroup.count})`,
-          hint: names || "tool activity",
-          body: h("div", { class: "tool-group-body" }, ...toolGroup.nodes),
-          open: false,
-        }),
-      );
-      toolGroup = null;
+    let activityGroup = null;
+    const flushActivityGroup = () => {
+      if (!activityGroup) return;
+      const summary = [...new Set(activityGroup.labels)].slice(0, 4).join(", ");
+      if (activityGroup.count === 1 && !activityGroup.hasTools) {
+        this.timeline.append(activityGroup.nodes[0]);
+      } else {
+        const title = activityGroup.allTools
+          ? `Tools (${activityGroup.count})`
+          : `Activity (${activityGroup.count})`;
+        this.timeline.append(
+          fold({
+            className: "tool-group activity-group",
+            title,
+            hint: summary || "non-conversation activity",
+            body: h("div", { class: "tool-group-body" }, ...activityGroup.nodes),
+            open: false,
+          }),
+        );
+      }
+      activityGroup = null;
     };
     const isToolEntry = (model) => {
       if (!model || model.kind !== "message") return false;
@@ -174,24 +289,41 @@ export class ChatView {
         trimmed.startsWith("[TOOL RESULT ")
       );
     };
+    const isNonConversationEntry = (model) => {
+      if (!model) return false;
+      if (isToolEntry(model)) return true;
+      if (model.kind === "message") {
+        return model.role === "system" || model.role === "developer";
+      }
+      return model.kind !== "harness";
+    };
     for (const entry of entries) {
       const model = entryToModel(entry);
       if (!model) continue;
-      if (isToolEntry(model)) {
-        if (!toolGroup) toolGroup = { count: 0, names: [], nodes: [] };
-        toolGroup.count += 1;
+      if (isNonConversationEntry(model)) {
+        const tool = isToolEntry(model);
+        if (!activityGroup) {
+          activityGroup = { count: 0, labels: [], nodes: [], allTools: true, hasTools: false };
+        }
+        activityGroup.count += 1;
+        if (tool) activityGroup.hasTools = true;
+        else activityGroup.allTools = false;
         for (const block of model.blocks || []) {
-          if (block.name) toolGroup.names.push(block.name);
+          if (block.name) activityGroup.labels.push(block.name);
         }
         const match = String(model.text || "").match(/^\[TOOL (?:CALL|RESULT)\s+([^\]]+)\]/);
-        if (match && match[1]) toolGroup.names.push(match[1]);
-        toolGroup.nodes.push(this.renderMessage(model));
+        if (match && match[1]) activityGroup.labels.push(match[1]);
+        if (!tool && (model.title || model.roleLabel)) {
+          activityGroup.labels.push(model.title || model.roleLabel);
+        }
+        const node = this.buildModelNode(model);
+        if (node) activityGroup.nodes.push(node);
       } else {
-        flushToolGroup();
+        flushActivityGroup();
         this.appendModel(model);
       }
     }
-    flushToolGroup();
+    flushActivityGroup();
     this.decorateEntries(entries);
     for (const escalation of escalations) this.addEscalation(escalation);
     for (const approval of approvals) this.addApproval(approval);
@@ -283,35 +415,33 @@ export class ChatView {
     this.appendModel(model);
   }
 
-  appendModel(model) {
-    let node = null;
+  buildModelNode(model) {
+    if (!model) return null;
     switch (model.kind) {
       case "message":
-        node = this.renderMessage(model);
-        break;
+        return this.renderMessage(model);
       case "input":
-        node = this.renderInput(model);
-        break;
+        return this.renderInput(model);
       case "output":
-        node = this.renderOutput(model);
-        break;
+        return this.renderOutput(model);
       case "notice":
-        node = this.renderNotice(model);
-        break;
+        return this.renderNotice(model);
       case "usage":
-        node = this.renderUsage(model);
-        break;
+        return this.renderUsage(model);
       case "harness":
-        node = this.renderHarnessChange(model);
-        break;
+        return this.renderHarnessChange(model);
       default:
-        node = fold({
+        return fold({
           className: "raw",
           title: model.title || model.type || "Entry",
           hint: model.ts ? formatClock(model.ts) : "",
           body: jsonBlock(model.value),
         });
     }
+  }
+
+  appendModel(model) {
+    const node = this.buildModelNode(model);
     if (node) this.timeline.append(node);
     return node;
   }
@@ -320,20 +450,56 @@ export class ChatView {
     switch (block.type) {
       case "text":
         return h("div", { class: "md", html: renderMarkdown(block.text) });
-      case "tool":
+      case "tool": {
+        const rawJson = typeof block.input === "string"
+          ? block.input
+          : JSON.stringify(block.input ?? {}, null, 2);
+        const body = rawJson.length > 180 || rawJson.split("\n").length > 4
+          ? h(
+              "div",
+              { class: "fold-nested-wrap" },
+              h("div", { class: "field-hint", text: summarizeToolInput(block.input) || "Arguments" }),
+              fold({
+                className: "raw",
+                title: "Arguments JSON",
+                hint: `${rawJson.length} chars`,
+                body: jsonBlock(block.input),
+                open: false,
+              }),
+            )
+          : jsonBlock(block.input);
         return fold({
           className: "tool",
           title: `Tool: ${block.name}`,
           hint: summarizeToolInput(block.input),
-          body: jsonBlock(block.input),
+          body,
         });
-      case "tool_result":
+      }
+      case "tool_result": {
+        const text = String(block.text || "");
+        const lines = text.split("\n");
+        const isLarge = text.length > 240 || lines.length > 4;
+        const body = isLarge
+          ? h(
+              "div",
+              { class: "fold-nested-wrap" },
+              h("pre", { class: "json fold-preview" }, h("code", { text: lines.slice(0, 4).join("\n").slice(0, 240) })),
+              fold({
+                className: "raw",
+                title: "Full output",
+                hint: `${lines.length} lines Â· ${text.length} chars`,
+                body: h("pre", { class: "json" }, h("code", { text })),
+                open: false,
+              }),
+            )
+          : h("pre", { class: "json" }, h("code", { text }));
         return fold({
           className: `tool-result${block.error ? " error" : ""}`,
           title: `Result: ${block.name}`,
-          hint: markdownToText(block.text, 90),
-          body: h("pre", { class: "json" }, h("code", { text: block.text || "" })),
+          hint: markdownToText(text, 90),
+          body,
         });
+      }
       case "thinking":
         return fold({
           className: "thinking",
@@ -429,8 +595,30 @@ export class ChatView {
       if (block.type === "tool" || block.type === "tool_result") {
         if (block.name) toolNames.push(block.name);
         toolNodes.push(this.renderBlock(block));
+      } else if (block.type === "text" && (model.role === "user" || model.role === "assistant")) {
+        const { contexts, mainText } = splitContextSections(block.text);
+        const contextFold = renderContextFolds(contexts);
+        if (contextFold) body.append(contextFold);
+        if (mainText) {
+          const mdNode = h("div", { class: "md", html: renderMarkdown(mainText) });
+          body.append(
+            fold({
+              className: `message-fold ${model.role === "user" ? "user-prompt-fold" : "assistant-reply-fold"}`,
+              title: model.role === "user" ? "Prompt" : "Reply",
+              hint: markdownToText(mainText, 90),
+              body: mdNode,
+              open: true,
+            }),
+          );
+          const urlFold = renderUrlFold(mainText);
+          if (urlFold) body.append(urlFold);
+        }
       } else {
         body.append(this.renderBlock(block));
+        if (block.type === "text") {
+          const urlFold = renderUrlFold(block.text);
+          if (urlFold) body.append(urlFold);
+        }
       }
     }
     if (toolNodes.length > 0) {
@@ -444,7 +632,19 @@ export class ChatView {
         }),
       );
     }
-    article.append(body);
+    if (model.role === "system" || model.role === "developer") {
+      article.append(
+        fold({
+          className: "system-message",
+          title: model.roleLabel || "System",
+          hint: markdownToText(model.text, 90),
+          body,
+          open: false,
+        }),
+      );
+    } else {
+      article.append(body);
+    }
     return article;
   }
 
@@ -461,7 +661,13 @@ export class ChatView {
         model.port ? h("span", { class: "chip", text: `${model.port}@v${model.version}` }) : null,
         model.ts ? h("time", { class: "time", text: formatClock(model.ts) }) : null,
       ),
-      h("div", { class: "message-body md", html: renderMarkdown(model.text) }),
+      fold({
+        className: "input-body",
+        title: "Input payload",
+        hint: markdownToText(model.text, 90),
+        body: h("div", { class: "message-body md", html: renderMarkdown(model.text) }),
+        open: false,
+      }),
     );
     return article;
   }
@@ -476,16 +682,14 @@ export class ChatView {
   }
 
   renderNotice(model) {
-    const long = String(model.text || "").length > 240;
     const body = model.text
-      ? long
-        ? fold({
-            className: "notice-text",
-            title: "Summary",
-            body: h("div", { class: "md", html: renderMarkdown(model.text) }),
-            open: false,
-          })
-        : h("div", { class: "notice-text md", html: renderMarkdown(model.text) })
+      ? fold({
+          className: "notice-text",
+          title: "Details",
+          hint: markdownToText(model.text, 90),
+          body: h("div", { class: "md", html: renderMarkdown(model.text) }),
+          open: false,
+        })
       : null;
     return h(
       "article",
@@ -693,7 +897,17 @@ export class ChatView {
     }
     if (stream.frame) window.cancelAnimationFrame(stream.frame);
     stream.frame = 0;
-    stream.body.innerHTML = renderMarkdown(stream.buffer);
+    stream.body.replaceChildren(
+      fold({
+        className: "message-fold assistant-reply-fold",
+        title: "Reply",
+        hint: markdownToText(stream.buffer, 90),
+        body: h("div", { class: "md", html: renderMarkdown(stream.buffer) }),
+        open: true,
+      }),
+    );
+    const urlFold = renderUrlFold(stream.buffer);
+    if (urlFold) stream.extras.append(urlFold);
     stream.article.classList.remove("streaming");
     const chip = stream.article.querySelector(".streaming-chip");
     if (chip) {
@@ -783,7 +997,15 @@ export class ChatView {
           "div",
           { class: "notice-main" },
           h("div", { class: "notice-head" }, h("span", { class: "notice-title", text: title })),
-          text ? h("div", { class: "notice-text md", html: renderMarkdown(text) }) : null,
+          text
+            ? fold({
+                className: "notice-text",
+                title: "Details",
+                hint: markdownToText(text, 90),
+                body: h("div", { class: "md", html: renderMarkdown(text) }),
+                open: false,
+              })
+            : null,
         ),
       ),
     );
@@ -992,6 +1214,93 @@ export class ChatView {
           })
         : null,
       h("div", { class: "card-actions" }, approve, deny),
+      h("div", { class: "card-error", hidden: true }),
+    );
+    this.timeline.append(card);
+    this.follow();
+  }
+
+  addTopicShiftProposal(proposal) {
+    const id = String(proposal?.proposalId || "");
+    if (!id || this.topicProposalIds.has(id)) return;
+    this.topicProposalIds.add(id);
+    const title = String(proposal?.title || "New topic");
+    const harness = String(proposal?.harness || "");
+    const confidence =
+      typeof proposal?.confidence === "number"
+        ? `${Math.round(proposal.confidence * 100)}%`
+        : "";
+    const decide = async (accept, buttons) => {
+      buttons.forEach((button) => {
+        button.disabled = true;
+      });
+      try {
+        if (this.onTopicShiftResolve) {
+          await this.onTopicShiftResolve({ proposalId: id, accept, proposal });
+        }
+        card.classList.add("resolved");
+        card.querySelector(".card-actions").replaceChildren(
+          h("span", {
+            class: "resolved-note",
+            text: accept ? `Started new session: ${title}` : "Continuing in this session",
+          }),
+        );
+      } catch (error) {
+        const errorBox = card.querySelector(".card-error");
+        errorBox.hidden = false;
+        errorBox.textContent = error?.message || String(error);
+        buttons.forEach((button) => {
+          button.disabled = false;
+        });
+      }
+    };
+    const continueHere = h("button", {
+      type: "button",
+      class: "primary small",
+      text: "Continue here",
+    });
+    const newSession = h("button", {
+      type: "button",
+      class: "ghost small",
+      text: "New session",
+    });
+    continueHere.addEventListener("click", () => decide(false, [continueHere, newSession]));
+    newSession.addEventListener("click", () => decide(true, [continueHere, newSession]));
+    const promptText = String(proposal?.prompt || "");
+    const { contexts, mainText } = splitContextSections(promptText);
+    const promptPreview = [];
+    const contextFold = renderContextFolds(contexts);
+    if (contextFold) promptPreview.push(contextFold);
+    if (mainText) {
+      promptPreview.push(
+        fold({
+          className: "message-fold user-prompt-fold",
+          title: "Prompt",
+          hint: markdownToText(mainText, 90),
+          body: h("div", { class: "md", html: renderMarkdown(mainText) }),
+          open: false,
+        }),
+      );
+      const urlFold = renderUrlFold(mainText);
+      if (urlFold) promptPreview.push(urlFold);
+    }
+    const card = h(
+      "article",
+      { class: "card approval topic-shift", dataset: { proposalId: id } },
+      h(
+        "header",
+        { class: "card-head" },
+        h("span", { class: "card-title", text: "TOPIC SHIFT SUGGESTED" }),
+        harness ? h("span", { class: "chip", text: harness }) : null,
+        confidence ? h("span", { class: "chip", text: confidence }) : null,
+      ),
+      h("div", { class: "card-question", text: `New session: ${title}` }),
+      h("div", {
+        class: "card-guidance",
+        text: "This prompt looks like a new topic, so it has not been sent yet. Choose whether to continue in this session or start a new child session.",
+      }),
+      ...promptPreview,
+      h("div", { class: "card-actions" }, continueHere, newSession),
       h("div", { class: "card-error", hidden: true }),
     );
     this.timeline.append(card);

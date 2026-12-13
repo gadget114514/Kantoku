@@ -445,13 +445,41 @@ const std::vector<BuiltinProviderDef>& builtin_provider_defs() {
         "deepseek-v4.1-flash-free"}},
       {"opencode-go", "opencode-go", "openai",
        "https://opencode.ai/zen/go/v1", "opencode:opencode-go",
-       {"deepseek-v4.1-flash"}},
+       {"deepseek-v4.1-flash", "iceman-contributor-free"}},
       {"openai", "openai", "openai", "https://api.openai.com/v1",
        "env:OPENAI_API_KEY", {"gpt-4o-mini", "gpt-4o"}},
       {"anthropic", "anthropic", "anthropic", "https://api.anthropic.com",
        "env:ANTHROPIC_API_KEY", {"claude-sonnet-4-5", "claude-opus-4-1"}},
   };
   return defs;
+}
+
+std::optional<catalog::CatalogProvider> builtin_as_catalog_provider(
+    std::string_view id) {
+  for (const auto& def : builtin_provider_defs()) {
+    if (id != def.id) continue;
+    catalog::CatalogProvider p;
+    p.id = def.id;
+    p.name = def.label;
+    if (std::string_view(def.kind) == "anthropic") {
+      p.endpoints.anthropic = def.base_url;
+    } else {
+      p.endpoints.openai = def.base_url;
+    }
+    const std::string_view spec(def.api_key_spec);
+    if (spec.rfind("env:", 0) == 0) {
+      p.auth.env = std::string(spec.substr(4));
+    } else if (spec.rfind("opencode", 0) == 0) {
+      p.auth.env = "OPENCODE_API_KEY";
+    }
+    for (const char* m : def.models) {
+      catalog::CatalogModel cm;
+      cm.id = m;
+      p.models.push_back(std::move(cm));
+    }
+    return p;
+  }
+  return std::nullopt;
 }
 
 std::string auth_kind_for_spec(const std::string& spec) {
@@ -1332,10 +1360,30 @@ nlohmann::json CatalogRpcService::provider_list(
         }
         configured_model = config_provider.value("model", std::string());
       }
+      const auto stored = key_read(def.id);
+      const bool has_stored_key = stored.has_value() && !stored->empty();
+      if (has_stored_key) {
+        spec = std::string("key:") + def.id;
+      }
       const auto secret = resolve_secret(spec);
       const bool resolved = secret.has_value() && !secret->empty();
       nlohmann::json entry =
           builtin_entry_json(def, spec, resolved, configured_model);
+      if (has_stored_key) {
+        entry["hasKey"] = true;
+      }
+      // If a loader normalized and committed an overlay for this built-in id,
+      // merge its models (and endpoint if specified) onto the built-in entry.
+      if (const catalog::CatalogProvider* overlay =
+              store_ ? store_->find(def.id) : nullptr) {
+        if (!overlay->models.empty()) {
+          entry["models"] = models_to_json(*overlay);
+        }
+        const std::string overlay_url = provider_endpoint(*overlay);
+        if (!overlay_url.empty()) {
+          entry["baseUrl"] = overlay_url;
+        }
+      }
       used_ids.insert(entry.value("id", std::string()));
       entry["hidden"] = hidden_ids.count(entry.value("id", std::string())) > 0;
       if ((include_hidden || !entry["hidden"].get<bool>()) &&
@@ -1352,6 +1400,10 @@ nlohmann::json CatalogRpcService::provider_list(
         const std::string source = provider.source_catalog.empty()
                                        ? provider.trust.source
                                        : provider.source_catalog;
+        if (is_builtin_provider_id(provider.id) &&
+            source == "builtin-providers") {
+          continue;
+        }
         // Collision rule: the built-in wins, the catalog provider becomes a
         // separate imported entry with a suffixed id.
         std::string entry_id = provider.id;
@@ -1615,13 +1667,16 @@ nlohmann::json CatalogRpcService::models(const nlohmann::json& params) {
     std::lock_guard<std::mutex> guard(store_mutex_);
     const catalog::CatalogProvider* found =
         store_ ? store_->find(provider_id) : nullptr;
-    if (found == nullptr) {
+    if (found != nullptr) {
+      provider = *found;
+    } else if (auto builtin = builtin_as_catalog_provider(provider_id)) {
+      provider = std::move(*builtin);
+    } else {
       return {{"ok", false},
               {"providerId", provider_id},
               {"models", nlohmann::json::array()},
               {"error", "unknown provider: " + provider_id}};
     }
-    provider = *found;
   }
 
   const std::string kind = provider_kind(provider);
@@ -1639,6 +1694,12 @@ nlohmann::json CatalogRpcService::models(const nlohmann::json& params) {
     const auto env = platform::get_env(provider.auth.env);
     if (env.has_value()) {
       key = *env;
+    }
+  }
+  if (key.empty() &&
+      (provider_id == "opencode" || provider_id == "opencode-go")) {
+    if (const auto oc = secrets::resolve_secret_spec("opencode:" + provider_id)) {
+      key = *oc;
     }
   }
   if (key.empty() && !provider.auth.anonymous) {
@@ -1707,9 +1768,14 @@ nlohmann::json CatalogRpcService::set_key(const nlohmann::json& params) {
   }
 
   std::lock_guard<std::mutex> guard(store_mutex_);
-  const catalog::CatalogProvider* provider =
+  catalog::CatalogProvider provider;
+  const catalog::CatalogProvider* found =
       store_ ? store_->find(provider_id) : nullptr;
-  if (provider == nullptr) {
+  if (found != nullptr) {
+    provider = *found;
+  } else if (auto builtin = builtin_as_catalog_provider(provider_id)) {
+    provider = std::move(*builtin);
+  } else {
     return {{"ok", false},
             {"providerId", provider_id},
             {"error", "unknown provider: " + provider_id}};
@@ -1722,7 +1788,7 @@ nlohmann::json CatalogRpcService::set_key(const nlohmann::json& params) {
   return {{"ok", true},
           {"providerId", provider_id},
           {"hasKey", true},
-          {"envDetected", env_detected(*provider)}};
+          {"envDetected", env_detected(provider)}};
 }
 
 nlohmann::json CatalogRpcService::delete_key(const nlohmann::json& params) {
@@ -1738,9 +1804,14 @@ nlohmann::json CatalogRpcService::delete_key(const nlohmann::json& params) {
   }
 
   std::lock_guard<std::mutex> guard(store_mutex_);
-  const catalog::CatalogProvider* provider =
+  catalog::CatalogProvider provider;
+  const catalog::CatalogProvider* found =
       store_ ? store_->find(provider_id) : nullptr;
-  if (provider == nullptr) {
+  if (found != nullptr) {
+    provider = *found;
+  } else if (auto builtin = builtin_as_catalog_provider(provider_id)) {
+    provider = std::move(*builtin);
+  } else {
     return {{"ok", false},
             {"providerId", provider_id},
             {"error", "unknown provider: " + provider_id}};
@@ -1751,7 +1822,7 @@ nlohmann::json CatalogRpcService::delete_key(const nlohmann::json& params) {
           {"providerId", provider_id},
           {"deleted", existed || deleted},
           {"hasKey", false},
-          {"envDetected", env_detected(*provider)}};
+          {"envDetected", env_detected(provider)}};
 }
 
 nlohmann::json CatalogRpcService::probe(const nlohmann::json& params) {
@@ -1772,12 +1843,15 @@ nlohmann::json CatalogRpcService::probe(const nlohmann::json& params) {
     std::lock_guard<std::mutex> guard(store_mutex_);
     const catalog::CatalogProvider* found =
         store_ ? store_->find(provider_id) : nullptr;
-    if (found == nullptr) {
+    if (found != nullptr) {
+      provider = *found;
+    } else if (auto builtin = builtin_as_catalog_provider(provider_id)) {
+      provider = std::move(*builtin);
+    } else {
       return {{"ok", false},
               {"providerId", provider_id},
               {"error", "unknown provider: " + provider_id}};
     }
-    provider = *found;
   }
 
   if (model.empty() && !provider.models.empty()) {
@@ -1803,6 +1877,12 @@ nlohmann::json CatalogRpcService::probe(const nlohmann::json& params) {
     const auto env = platform::get_env(provider.auth.env);
     if (env.has_value()) {
       key = *env;
+    }
+  }
+  if (key.empty() &&
+      (provider_id == "opencode" || provider_id == "opencode-go")) {
+    if (const auto oc = secrets::resolve_secret_spec("opencode:" + provider_id)) {
+      key = *oc;
     }
   }
   if (key.empty() && !provider.auth.anonymous) {
@@ -2003,12 +2083,15 @@ nlohmann::json CatalogRpcService::use(const nlohmann::json& params) {
     std::lock_guard<std::mutex> guard(store_mutex_);
     const catalog::CatalogProvider* found =
         store_ ? store_->find(provider_id) : nullptr;
-    if (found == nullptr) {
+    if (found != nullptr) {
+      provider = *found;
+    } else if (auto builtin = builtin_as_catalog_provider(provider_id)) {
+      provider = std::move(*builtin);
+    } else {
       return {{"ok", false},
               {"providerId", provider_id},
               {"error", "unknown provider: " + provider_id}};
     }
-    provider = *found;
   }
 
   if (model.empty() && !provider.models.empty()) {
@@ -2032,6 +2115,8 @@ nlohmann::json CatalogRpcService::use(const nlohmann::json& params) {
   std::string api_key_spec;
   if (stored.has_value() && !stored->empty()) {
     api_key_spec = "key:" + provider_id;
+  } else if (provider_id == "opencode" || provider_id == "opencode-go") {
+    api_key_spec = "opencode:" + provider_id;
   } else if (!provider.auth.env.empty() && env_detected(provider)) {
     api_key_spec = "env:" + provider.auth.env;
   } else if (!provider.auth.anonymous) {

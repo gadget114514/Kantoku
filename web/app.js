@@ -751,7 +751,7 @@ function requestWorkspaceSwitch(path = "", { create = false } = {}) {
         } else {
           showToast(describeError(error), { kind: "error" });
         }
-      });
+    });
   }
   fallbackWorkspaceNotice(path);
   return Promise.resolve();
@@ -1150,9 +1150,36 @@ function harnessWritePolicy(harnessId) {
   };
 }
 
+function loadSelectedProviderModel() {
+  try {
+    const raw = localStorage.getItem("kantoku.selectedProviderModel.v1");
+    const parsed = raw ? JSON.parse(raw) : {};
+    if (parsed && typeof parsed === "object") {
+      state.selectedProvider = String(parsed.provider || "");
+      state.selectedModel = String(parsed.model || "");
+    }
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+function saveSelectedProviderModel(provider, model) {
+  state.selectedProvider = String(provider || "");
+  state.selectedModel = String(model || "");
+  try {
+    localStorage.setItem(
+      "kantoku.selectedProviderModel.v1",
+      JSON.stringify({ provider: state.selectedProvider, model: state.selectedModel }),
+    );
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
 function sessionProviderLabel() {
   return (
     currentSessionPref()?.provider ||
+    state.selectedProvider ||
     state.providerConfig?.providerKind ||
     "opencode"
   );
@@ -1161,6 +1188,7 @@ function sessionProviderLabel() {
 function sessionModelLabel() {
   return (
     currentSessionPref()?.model ||
+    state.selectedModel ||
     state.activeSession?.execution?.model ||
     state.activeSession?.model ||
     state.providerConfig?.model ||
@@ -1248,86 +1276,10 @@ function renderHeader() {
   renderSessionProviderModelControls();
 }
 
-const CUSTOM_MODEL_VALUE = "__custom_model__";
-
 function renderSessionProviderModelControls() {
-  const providerSelect = $("session-provider-select");
-  const modelSelect = $("session-model-select");
-  const modelInput = $("session-model-input");
-  if (!providerSelect || !modelSelect || !modelInput) return;
-
-  const sid = state.activeSessionId;
-  const pref = currentSessionPref() || {};
-  const entries = visibleProviderEntries(state.providerEntries || []);
-  const selectedProvider = pref.provider || "";
-  const selectedModel = pref.model || "";
-
-  providerSelect.replaceChildren();
-  const defaultProviderText = state.providerConfig?.providerKind
-    ? `${t("provider.default", "Default")} (${state.providerConfig.providerKind})`
-    : t("provider.default", "Default");
-  providerSelect.append(h("option", { value: "", text: defaultProviderText }));
-
-  const groups = [
-    { key: "builtin", items: entries.filter((e) => e.group === "builtin") },
-    { key: "catalog", items: entries.filter((e) => e.group !== "builtin") },
-  ];
-  for (const group of groups) {
-    if (group.items.length === 0) continue;
-    const optgroup = h("optgroup", { label: providerGroupLabel(group.key) });
-    for (const entry of group.items) {
-      const opt = h("option", {
-        value: entry.id,
-        text: providerEntryLabel(entry, { withReason: true }),
-      });
-      if (!entry.usable && entry.id !== selectedProvider) {
-        opt.disabled = true;
-      }
-      optgroup.append(opt);
-    }
-    providerSelect.append(optgroup);
-  }
-  if (
-    selectedProvider &&
-    !entries.some((e) => String(e.id) === String(selectedProvider))
-  ) {
-    providerSelect.append(
-      h("option", { value: selectedProvider, text: selectedProvider }),
-    );
-  }
-  providerSelect.value = selectedProvider;
-
-  const activeEntry = selectedProvider
-    ? providerEntryById(selectedProvider)
-    : null;
-  const staticModels = activeEntry ? providerModelIds(activeEntry) : [];
-  const liveModels = getLiveModelsForProvider(selectedProvider);
-  const models = [...new Set([...staticModels, ...liveModels])];
-  modelSelect.replaceChildren();
-  const defaultModelText = state.providerConfig?.model
-    ? `${t("model.default", "Default")} (${state.providerConfig.model})`
-    : t("model.default", "Default");
-  modelSelect.append(h("option", { value: "", text: defaultModelText }));
-  for (const modelId of models) {
-    modelSelect.append(h("option", { value: modelId, text: modelId }));
-  }
-  if (selectedModel && !models.includes(selectedModel)) {
-    modelSelect.append(h("option", { value: selectedModel, text: selectedModel }));
-  }
-  modelSelect.append(
-    h("option", { value: CUSTOM_MODEL_VALUE, text: t("model.custom", "Custom model ID…") }),
-  );
-  modelSelect.value = state.customModelEditing ? CUSTOM_MODEL_VALUE : selectedModel;
-  modelSelect.disabled = !sid;
-
-  if (document.activeElement !== modelInput) {
-    modelInput.value = selectedModel;
-  }
-  // The free-text model field stays hidden until "Custom model ID…" is picked.
-  modelInput.hidden = !(sid && state.customModelEditing);
-  modelInput.placeholder = t("composer.modelInput.placeholder", "Model");
-  providerSelect.disabled = !sid;
-  modelInput.disabled = !sid;
+  const pill = $("composer-provider-pill");
+  if (!pill) return;
+  pill.textContent = `${sessionProviderLabel()} / ${sessionModelLabel()}`;
 }
 
 function renderHarnessPill() {
@@ -1821,6 +1773,29 @@ async function moveSession(sessionId, target) {
   }
 }
 
+async function saveGraphLayout(sessionId, layout) {
+  if (!rpc.available || !sessionId) return;
+  try {
+    const params =
+      layout && Number.isFinite(layout.layoutX) && Number.isFinite(layout.layoutY)
+        ? { sessionId, layoutX: layout.layoutX, layoutY: layout.layoutY }
+        : { sessionId, reset: true };
+    await call("session.layout", params);
+  } catch (error) {
+    showToast(describeError(error), { kind: "error" });
+  }
+}
+
+async function resetGraphLayout() {
+  if (!rpc.available) return;
+  try {
+    await call("session.layout", { reset: true });
+    await refreshSessionsNow();
+  } catch (error) {
+    showToast(describeError(error), { kind: "error" });
+  }
+}
+
 // Edge semantics (design §6.0.3): an edge hands versioned output from the
 // upstream port to the downstream port; `when` decides which versions go.
 const EDGE_WHEN_OPTIONS = [
@@ -1996,8 +1971,10 @@ function openSessionFoldersDialog() {
 }
 
 async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
-  const defaultProvider = state.providerConfig?.providerKind || "opencode";
+  const defaultProvider =
+    state.selectedProvider || state.providerConfig?.providerKind || "opencode";
   const defaultModel =
+    state.selectedModel ||
     state.providerConfig?.model ||
     (state.workspace?.model && state.workspace.model !== "default"
       ? state.workspace.model
@@ -2336,7 +2313,7 @@ async function loadProviderConfig() {
     state.providerConfig = res.value;
     renderHeader();
   }
-  loadProviderEntries();
+  await loadProviderEntries();
 }
 
 // Merged provider entries (built-in + imported catalog) for the New Session
@@ -2349,7 +2326,207 @@ async function loadProviderEntries() {
     state.providerEntries = [];
   }
   renderSessionProviderModelControls();
+  renderProviderPanel();
   return state.providerEntries;
+}
+
+const PROVIDER_EXPANDED_STORAGE_KEY = "kantoku.providerExpanded.v1";
+
+function loadExpandedProviders() {
+  try {
+    const raw = localStorage.getItem(PROVIDER_EXPANDED_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(parsed) ? parsed.map(String) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveExpandedProviders(set) {
+  try {
+    localStorage.setItem(PROVIDER_EXPANDED_STORAGE_KEY, JSON.stringify([...set]));
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+function renderProviderPanel() {
+  const container = $("provider-panel-list");
+  if (!container) return;
+  try {
+    const query = ($("provider-panel-filter")?.value || "").trim().toLowerCase();
+    const entries = (state.providerEntries || []).filter(
+      (entry) => !entry.hidden && (entry.origin === "builtin" || entry.usable),
+    );
+    const expandedSet = loadExpandedProviders();
+    const badge = $("providers-badge");
+    if (badge) {
+      badge.textContent = String(entries.length);
+      badge.hidden = entries.length === 0;
+    }
+
+    const pref = currentSessionPref() || {};
+    const activeProvider =
+      pref.provider || state.selectedProvider || state.providerConfig?.providerKind || "";
+    const activeModel =
+      pref.model || state.selectedModel || state.providerConfig?.model || "";
+    const currentBanner = $("provider-panel-current");
+    if (currentBanner) {
+      const label = activeProvider
+        ? `${activeProvider} / ${activeModel || "default"}`
+        : activeModel || "default";
+      currentBanner.replaceChildren(
+        h("span", { class: "provider-panel-current-label", text: t("left.providers.selected", "Selected:") }),
+        h("span", { class: "provider-panel-current-value", text: label }),
+      );
+    }
+
+    const nodes = [];
+    for (const group of groupProviderEntries(entries)) {
+      const groupCards = [];
+      for (const entry of group.entries) {
+        const staticModels = providerModelIds(entry);
+        const liveModels = getLiveModelsForProvider(entry.id);
+        const models = [...new Set([...staticModels, ...liveModels])];
+        const providerMatches =
+          !query ||
+          String(entry.id).toLowerCase().includes(query) ||
+          String(entry.label || "").toLowerCase().includes(query);
+        const matchingModels = providerMatches
+          ? models
+          : models.filter((m) => String(m).toLowerCase().includes(query));
+        if (!providerMatches && matchingModels.length === 0) continue;
+
+        const isCollapsed = !query && !expandedSet.has(entry.id);
+        const isCurrentProvider = activeProvider === entry.id;
+        const modelRows = matchingModels.map((modelId) => {
+          const isCurrent = isCurrentProvider && activeModel === modelId;
+          const btn = h("button", {
+            type: "button",
+            class: `provider-model-row${isCurrent ? " active" : ""}`,
+            title: state.activeSessionId
+              ? `Use ${entry.id} / ${modelId} in active session`
+              : `Select ${entry.id} / ${modelId}`,
+            text: modelId,
+          });
+          btn.addEventListener("click", () => {
+            saveSelectedProviderModel(entry.id, modelId);
+            if (state.activeSessionId) {
+              saveSessionPref(state.activeSessionId, {
+                ...(currentSessionPref() || {}),
+                provider: entry.id,
+                model: modelId,
+                apiKeySpec: undefined,
+              });
+            }
+            renderSessionProviderModelControls();
+            renderProviderPanel();
+            renderHeader();
+            saveCurrentSessionUiState();
+            showToast(`Selected ${entry.id} / ${modelId}`, { kind: "info" });
+          });
+          return btn;
+        });
+
+        const fetchBtn = h("button", {
+          type: "button",
+          class: "ghost tiny",
+          title: `Fetch models for ${entry.id}`,
+          text: "↻",
+        });
+        fetchBtn.addEventListener("click", async (event) => {
+          event.stopPropagation();
+          fetchBtn.disabled = true;
+          try {
+            const res = await attempt("gui.models.list", { provider: entry.id });
+            const fetched = res.ok && Array.isArray(res.value?.models) ? res.value.models : [];
+            if (fetched.length > 0) {
+              saveLiveModelsCache(entry.id, fetched);
+              renderSessionProviderModelControls();
+              renderProviderPanel();
+              showToast(`${entry.id}: ${fetched.length} models`, { kind: "info" });
+            } else {
+              showToast(res.value?.error || describeError(res.error) || "No models returned", {
+                kind: "error",
+              });
+            }
+          } finally {
+            fetchBtn.disabled = false;
+          }
+        });
+
+        const head = h(
+          "div",
+          {
+            class: "provider-panel-head",
+            role: "button",
+            tabindex: "0",
+            "aria-expanded": String(!isCollapsed),
+          },
+          h("span", {
+            class: "provider-panel-chevron",
+            text: isCollapsed ? "▸" : "▾",
+          }),
+          h("span", {
+            class: `provider-panel-name${isCurrentProvider ? " active" : ""}`,
+            text: entry.label || entry.id,
+          }),
+          models.length > 0
+            ? h("span", { class: "badge muted", text: String(models.length) })
+            : null,
+          entry.free === "full" ? h("span", { class: "badge ok", text: "free" }) : null,
+          fetchBtn,
+        );
+        const toggleCollapse = () => {
+          const next = loadExpandedProviders();
+          if (next.has(entry.id)) next.delete(entry.id);
+          else next.add(entry.id);
+          saveExpandedProviders(next);
+          renderProviderPanel();
+        };
+        head.addEventListener("click", toggleCollapse);
+        head.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            toggleCollapse();
+          }
+        });
+
+        const bodyNode = isCollapsed
+          ? null
+          : modelRows.length > 0
+            ? h("div", { class: "provider-panel-models" }, ...modelRows)
+            : h("div", { class: "field-hint", text: "No cached models (click ↻)" });
+
+        groupCards.push(
+          h(
+            "div",
+            { class: `provider-panel-card${isCollapsed ? " collapsed" : ""}` },
+            head,
+            bodyNode,
+          ),
+        );
+      }
+      if (groupCards.length > 0) {
+        nodes.push(
+          h("div", { class: "provider-panel-group" },
+            h("div", { class: "provider-panel-group-title", text: providerGroupLabel(group.key) }),
+            ...groupCards),
+        );
+      }
+    }
+    if (nodes.length === 0) {
+      container.replaceChildren(
+        h("div", { class: "empty-state", text: "No matching providers or models." }),
+      );
+    } else {
+      container.replaceChildren(...nodes);
+    }
+  } catch (error) {
+    container.replaceChildren(
+      h("div", { class: "empty-state", text: `Failed to render providers: ${describeError(error)}` }),
+    );
+  }
 }
 
 function providerEntryById(id) {
@@ -2710,7 +2887,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     class: "modal-tab active",
     role: "tab",
     "aria-selected": "true",
-    text: t("settings.tab.provider", "Provider Setting"),
+    text: t("settings.tab.provider", "Built-in Catalog"),
   });
   const autoTabBtn = h("button", {
     type: "button",
@@ -2733,7 +2910,21 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     "aria-selected": "false",
     text: t("settings.tab.catalog", "Catalog"),
   });
-  tabBar.append(providerTabBtn, autoTabBtn, permTabBtn, catalogTabBtn);
+  const proxyTabBtn = h("button", {
+    type: "button",
+    class: "modal-tab",
+    role: "tab",
+    "aria-selected": "false",
+    text: t("settings.tab.proxy", "Proxy"),
+  });
+  const displayTabBtn = h("button", {
+    type: "button",
+    class: "modal-tab",
+    role: "tab",
+    "aria-selected": "false",
+    text: t("settings.tab.display", "Display"),
+  });
+  tabBar.append(providerTabBtn, autoTabBtn, permTabBtn, catalogTabBtn, proxyTabBtn, displayTabBtn);
 
   const providerSelect = h(
     "select",
@@ -2757,18 +2948,94 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     value: current.baseUrl || "https://opencode.ai/zen/v1",
     placeholder: "https://opencode.ai/zen/v1",
   });
+  const modelSelect = h("select", { class: "select" });
   const modelListId = `settings-models-${Math.random().toString(36).slice(2, 8)}`;
   const modelInput = h("input", {
     type: "text",
     class: "text-input",
     value: current.model || "subq-savant-1.4-free",
     list: modelListId,
+    hidden: true,
   });
-  const modelDatalist = h(
-    "datalist",
-    { id: modelListId },
-    modelSuggestions.map((item) => h("option", { value: String(item) })),
-  );
+  const modelDatalist = h("datalist", { id: modelListId });
+  const SETTINGS_CUSTOM_MODEL = "__custom__";
+  const syncProviderModelDatalist = (providerId) => {
+    const entry = providerEntryById(providerId);
+    const entryModels = entry ? providerModelIds(entry) : [];
+    const liveModels = getLiveModelsForProvider(providerId);
+    const list = [
+      ...new Set([
+        ...entryModels,
+        ...liveModels,
+        ...(providerId === current.providerKind && current.model ? [current.model] : []),
+        ...(providerId === "opencode-go"
+          ? ["deepseek-v4.1-flash", "iceman-contributor-free"]
+          : providerId === "opencode" || providerId === "openai" || providerId === "anthropic"
+            ? modelSuggestions
+            : []),
+      ]),
+    ].filter(Boolean);
+    modelDatalist.replaceChildren(...list.map((item) => h("option", { value: String(item) })));
+    const curVal = modelInput.value.trim();
+    const opts = [
+      ...list.map((item) =>
+        h("option", { value: String(item), text: String(item), selected: curVal === String(item) }),
+      ),
+      ...(curVal && !list.includes(curVal)
+        ? [h("option", { value: curVal, text: curVal, selected: true })]
+        : []),
+      h("option", { value: SETTINGS_CUSTOM_MODEL, text: t("model.custom", "Custom model ID…") }),
+    ];
+    modelSelect.replaceChildren(...opts);
+    if (curVal) modelSelect.value = curVal;
+  };
+  modelSelect.addEventListener("change", () => {
+    if (modelSelect.value === SETTINGS_CUSTOM_MODEL) {
+      modelInput.hidden = false;
+      modelInput.focus();
+      modelInput.select();
+    } else {
+      modelInput.hidden = true;
+      modelInput.value = modelSelect.value;
+    }
+  });
+  syncProviderModelDatalist(current.providerKind || "opencode");
+  const fetchModelsBtn = h("button", {
+    type: "button",
+    class: "ghost small",
+    text: t("settings.provider.fetchModels", "Fetch models"),
+  });
+  const fetchModelsForSettings = async ({ silent = false } = {}) => {
+    const provider = providerSelect.value;
+    fetchModelsBtn.disabled = true;
+    try {
+      const res = await attempt("gui.models.list", {
+        provider,
+        baseUrl: baseUrlInput.value.trim(),
+        apiKeyInput: keyInput.value.trim(),
+      });
+      const models = res.ok && Array.isArray(res.value?.models) ? res.value.models : [];
+      if (models.length > 0) {
+        saveLiveModelsCache(provider, models);
+        if (!modelInput.value || !models.includes(modelInput.value)) {
+          modelInput.value = models[0];
+        }
+        syncProviderModelDatalist(provider);
+        renderSessionProviderModelControls();
+        renderProviderPanel();
+        if (!silent) {
+          showToast(`${provider}: ${models.length} models loaded`, { kind: "info" });
+        }
+      } else if (!silent) {
+        showToast(res.value?.error || describeError(res.error) || "No models returned", {
+          kind: "error",
+        });
+      }
+    } finally {
+      fetchModelsBtn.disabled = false;
+    }
+  };
+  fetchModelsBtn.addEventListener("click", () => fetchModelsForSettings({ silent: false }));
   const keyListId = `settings-keys-${Math.random().toString(36).slice(2, 8)}`;
   const keyInput = h("input", {
     type: "text",
@@ -2800,23 +3067,47 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
   );
   langSelect.addEventListener("change", () => setLocale(langSelect.value));
 
+  const builtinProviderList = h("div", { class: "catalog-provider-list" });
+  const providerLoaderMount = h("div", { class: "modal-form" });
+
   const providerPanel = h(
     "div",
     { class: "modal-form" },
-    h("div", { class: "field" }, h("label", { class: "field-label", text: t("settings.language", "UI Language") }), langSelect),
-    h("div", { class: "field" }, h("label", { class: "field-label", text: "Provider" }), providerSelect),
-    h("div", { class: "field" }, h("label", { class: "field-label", text: "Base URL" }), baseUrlInput),
-    h("div", { class: "field" }, h("label", { class: "field-label", text: "Default Model" }), modelInput, modelDatalist),
+    providerLoaderMount,
     h(
       "div",
       { class: "field" },
-      h("label", { class: "field-label", text: "API Key or Reference" }),
-      keyInput,
-      keyDatalist,
-      h("div", {
-        class: "field-hint",
-        text: "Paste a raw key to save it in api_keys.json (the private folder, always denied to agent tools), or use env:VAR / key:PROVIDER / opencode:opencode.",
-      }),
+      h("label", { class: "field-label", text: t("provider.group.builtin", "Built-in Providers") }),
+      builtinProviderList,
+    ),
+    h(
+      "details",
+      { class: "fold" },
+      h("summary", {}, h("span", { class: "fold-icon", text: "▸" }), h("span", { class: "fold-title", text: "Manual / Advanced Provider Config" })),
+      h(
+        "div",
+        { class: "fold-body modal-form" },
+        h("div", { class: "field" }, h("label", { class: "field-label", text: "Provider" }), providerSelect),
+        h("div", { class: "field" }, h("label", { class: "field-label", text: "Base URL" }), baseUrlInput),
+        h(
+          "div",
+          { class: "field" },
+          h("label", { class: "field-label", text: "Default Model" }),
+          h("div", { class: "field-row" }, modelSelect, modelInput, fetchModelsBtn),
+          modelDatalist,
+        ),
+        h(
+          "div",
+          { class: "field" },
+          h("label", { class: "field-label", text: "API Key or Reference" }),
+          keyInput,
+          keyDatalist,
+          h("div", {
+            class: "field-hint",
+            text: "Paste a raw key to save it in api_keys.json (the private folder, always denied to agent tools), or use env:VAR / key:PROVIDER / opencode:opencode.",
+          }),
+        ),
+      ),
     ),
   );
 
@@ -2841,7 +3132,6 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       "When a session has no title, the first message is sent to the LLM to generate one (one extra short request).",
     ),
   );
-  providerPanel.append(chkAutoTitle.node);
   const chkFolders = mkCheck("Session folders ([Session folders])", autoCfg.includeWorkspaceFolders);
   const chkMode = mkCheck("Session harness & Design writable folder ([Session harness])", autoCfg.includeMode);
   const chkAttach = mkCheck("Attached file paths ([Attached files])", autoCfg.includeAttachments);
@@ -2868,6 +3158,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     chkSessionInfo.node,
     chkTimestamp.node,
     chkClaudeMd.node,
+    chkAutoTitle.node,
     h(
       "div",
       { class: "field" },
@@ -2957,13 +3248,17 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
             })
           : null,
       );
+      const isPredefined = loader.name === "predefined-ai-apis";
+      const defaultChecked =
+        loader.enabled !== false &&
+        (currentSettingsTab === "provider" ? isPredefined : !isPredefined);
       catalogList.append(
         h(
           "div",
           { class: "catalog-loader-row" },
           h("input", {
             type: "checkbox",
-            checked: loader.enabled !== false,
+            checked: defaultChecked,
             dataset: { name: loader.name },
           }),
           h("span", { class: "catalog-loader-name", text: loader.name }),
@@ -3348,6 +3643,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
           showToast(t("settings.catalog.key.savedToast", "Key saved."));
           const fetched = await fetchRowModels({ silent: true });
           await refreshProviders();
+          await loadProviderEntries();
           const probeModel = selectedModel() || (fetched[0] || "");
           if (probeModel) {
             await probeProvider(provider, probeModel);
@@ -3391,6 +3687,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
             try {
               await call("catalog.delete_key", { providerId: provider.id });
               await refreshProviders();
+              await loadProviderEntries();
             } catch (error) {
               showToast(describeError(error), { kind: "error" });
             }
@@ -3528,11 +3825,53 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
         "catalog providers",
       )}`;
       renderProviders();
-      loadProviderEntries();
+      loadProviderEntries().then(() => renderBuiltinProviders());
     } catch (error) {
       providerStatus.textContent = describeError(error);
     }
   };
+
+  const renderBuiltinProviders = () => {
+    builtinProviderList.replaceChildren();
+    const builtins = (state.providerEntries || []).filter(
+      (entry) => entry.origin === "builtin",
+    );
+    if (builtins.length === 0) {
+      builtinProviderList.append(
+        h("div", { class: "field-hint", text: "Loading built-in providers…" }),
+      );
+      return;
+    }
+    for (const entry of builtins) {
+      const asCatalog = {
+        id: entry.id,
+        name: entry.label || entry.id,
+        endpoints:
+          entry.kind === "anthropic"
+            ? { openai: null, anthropic: entry.baseUrl || "" }
+            : { openai: entry.baseUrl || "", anthropic: null },
+        auth: {
+          anonymous: entry.id === "opencode" && entry.auth?.kind === "opencode",
+          env: entry.auth?.env || (entry.id === "opencode-go" ? "OPENCODE_GO_API_KEY" : ""),
+          keyUrl:
+            entry.id === "opencode" || entry.id === "opencode-go"
+              ? "https://opencode.ai/console/account"
+              : entry.id === "openai"
+                ? "https://platform.openai.com/api-keys"
+                : entry.id === "anthropic"
+                  ? "https://console.anthropic.com/settings/keys"
+                  : "",
+        },
+        models: Array.isArray(entry.models) ? entry.models : [],
+        hasKey: Boolean(entry.hasKey),
+        envDetected: Boolean(entry.envDetected),
+        capability: entry.capability || null,
+        free: entry.free || "unknown",
+      };
+      builtinProviderList.append(providerRow(asCatalog));
+    }
+  };
+  renderBuiltinProviders();
 
   const providerToolbar = h(
     "div",
@@ -3856,9 +4195,10 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     }),
   );
 
-  const catalogPanel = h(
+  const catalogLoaderMount = h("div", { class: "modal-form" });
+  const loaderSection = h(
     "div",
-    { class: "modal-form", hidden: true },
+    { class: "modal-form" },
     h("div", {
       class: "field-hint",
       text: t(
@@ -3871,11 +4211,216 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     catalogProgress,
     catalogResults,
     catalogStatus,
+  );
+
+  const catalogPanel = h(
+    "div",
+    { class: "modal-form", hidden: true },
+    catalogLoaderMount,
     providerSection,
   );
 
 
+  const proxyStatusBadge = h("span", { class: "badge muted", text: "Stopped" });
+  const proxyToggleBtn = h("button", {
+    type: "button",
+    class: "ghost small",
+    text: t("settings.proxy.start", "Start"),
+  });
+  const proxyEnabledChk = mkCheck(
+    t("settings.proxy.enabled", "Start local LLM proxy automatically on launch"),
+    false,
+  );
+  const proxyPortInput = h("input", {
+    type: "number",
+    class: "text-input",
+    min: "1024",
+    max: "65535",
+    value: "18080",
+  });
+  const proxyApiModeSelect = h(
+    "select",
+    { class: "select" },
+    [
+      { value: "both", label: "Both (OpenAI + Anthropic)" },
+      { value: "openai", label: "OpenAI compatible (/v1/chat/completions, /v1/models)" },
+      { value: "anthropic", label: "Anthropic compatible (/v1/messages)" },
+    ].map((opt) => h("option", { value: opt.value, text: opt.label })),
+  );
+  const proxyPrimaryProviderSelect = h("select", { class: "select" });
+  const proxyModelListId = `proxy-models-${Math.random().toString(36).slice(2, 8)}`;
+  const proxyPrimaryModelInput = h("input", {
+    type: "text",
+    class: "text-input",
+    list: proxyModelListId,
+    placeholder: "(default for selected provider)",
+  });
+  const proxyPrimaryModelDatalist = h("datalist", { id: proxyModelListId });
+  const proxyFallbackChk = mkCheck(
+    t("settings.proxy.fallback", "Automatically fall back to other usable free providers on error (429 / 5xx)"),
+    true,
+  );
+  const proxyEndpointHint = h("div", { class: "field-hint" });
+  const proxyStatsLine = h("div", { class: "field-hint", text: "" });
+  let proxyLoaded = false;
+
+  const updateProxyEndpointHint = () => {
+    const port = Number(proxyPortInput.value) || 18080;
+    const mode = proxyApiModeSelect.value || "both";
+    const lines = [];
+    if (mode === "both" || mode === "openai") {
+      lines.push(`OpenAI: http://127.0.0.1:${port}/v1`);
+    }
+    if (mode === "both" || mode === "anthropic") {
+      lines.push(`Anthropic: http://127.0.0.1:${port}`);
+    }
+    proxyEndpointHint.textContent = `Bind: 127.0.0.1 only — ${lines.join("  |  ")}`;
+  };
+
+  const syncProxyModelDatalist = () => {
+    const pid = proxyPrimaryProviderSelect.value;
+    const entry = pid ? providerEntryById(pid) : null;
+    const models = [
+      ...new Set([
+        ...(entry ? providerModelIds(entry) : []),
+        ...(pid ? getLiveModelsForProvider(pid) : []),
+      ]),
+    ];
+    proxyPrimaryModelDatalist.replaceChildren(
+      ...models.map((m) => h("option", { value: String(m) })),
+    );
+  };
+
+  const syncProxyProviderOptions = (selectedId = "") => {
+    const usable = visibleProviderEntries(state.providerEntries || []);
+    const options = [
+      h("option", {
+        value: "",
+        text: "Auto (first usable free provider)",
+        selected: !selectedId,
+      }),
+      ...usable.map((entry) =>
+        h("option", {
+          value: entry.id,
+          text: providerEntryLabel(entry),
+          selected: entry.id === selectedId,
+        }),
+      ),
+    ];
+    proxyPrimaryProviderSelect.replaceChildren(...options);
+    syncProxyModelDatalist();
+  };
+
+  const applyProxyStatusToUi = (status) => {
+    if (!status) return;
+    const running = Boolean(status.running);
+    const port = Number(status.port || status.config?.port || 18080);
+    proxyStatusBadge.className = `badge ${running ? "ok" : "muted"}`;
+    proxyStatusBadge.textContent = running ? `Running on 127.0.0.1:${port}` : "Stopped";
+    proxyToggleBtn.textContent = running
+      ? t("settings.proxy.stop", "Stop")
+      : t("settings.proxy.start", "Start");
+    if (status.config) {
+      proxyEnabledChk.input.checked = Boolean(status.config.enabled);
+      proxyPortInput.value = String(status.config.port || 18080);
+      proxyApiModeSelect.value = status.config.apiMode || "both";
+      syncProxyProviderOptions(status.config.primaryProvider || "");
+      proxyPrimaryModelInput.value = status.config.primaryModel || "";
+      proxyFallbackChk.input.checked = status.config.fallbackFree !== false;
+    }
+    if (status.stats) {
+      const s = status.stats;
+      const last = s.lastProvider ? ` · Last: ${s.lastProvider}/${s.lastModel || ""}` : "";
+      const err = s.lastError ? ` · Error: ${s.lastError}` : "";
+      proxyStatsLine.textContent =
+        `Requests: ${s.requestsTotal || 0} (ok: ${s.requestsSucceeded || 0}, failed: ${s.requestsFailed || 0}, fallbacks: ${s.fallbacksTriggered || 0})${last}${err}`;
+    }
+    updateProxyEndpointHint();
+  };
+
+  const refreshProxyStatus = async () => {
+    try {
+      await loadProviderEntries();
+      const status = await call("proxy.status");
+      proxyLoaded = true;
+      applyProxyStatusToUi(status);
+    } catch (error) {
+      proxyStatsLine.textContent = describeError(error);
+    }
+  };
+
+  proxyPortInput.addEventListener("input", updateProxyEndpointHint);
+  proxyApiModeSelect.addEventListener("change", updateProxyEndpointHint);
+  proxyPrimaryProviderSelect.addEventListener("change", syncProxyModelDatalist);
+  proxyToggleBtn.addEventListener("click", async () => {
+    proxyToggleBtn.disabled = true;
+    try {
+      const cur = await call("proxy.status");
+      if (cur?.running) {
+        const stopped = await call("proxy.stop");
+        applyProxyStatusToUi(stopped);
+      } else {
+        const started = await call("proxy.start", {
+          port: Math.max(1024, Math.min(65535, Number(proxyPortInput.value) || 18080)),
+          apiMode: proxyApiModeSelect.value,
+          primaryProvider: proxyPrimaryProviderSelect.value,
+          primaryModel: proxyPrimaryModelInput.value.trim(),
+          fallbackFree: proxyFallbackChk.input.checked,
+        });
+        if (!started?.ok && started?.error) {
+          showToast(started.error, { kind: "error" });
+        }
+        applyProxyStatusToUi(started?.status || started);
+      }
+    } catch (error) {
+      showToast(describeError(error), { kind: "error" });
+    } finally {
+      proxyToggleBtn.disabled = false;
+    }
+  });
+  updateProxyEndpointHint();
+
+  const proxyPanel = h(
+    "div",
+    { class: "modal-form", hidden: true },
+    h("div", {
+      class: "field-hint",
+      text: t(
+        "settings.proxy.hint",
+        "Expose a localhost-only OpenAI / Anthropic compatible endpoint that forwards requests to your selected provider and transparently falls back to other usable free providers on error.",
+      ),
+    }),
+    h(
+      "div",
+      { class: "field" },
+      h("label", { class: "field-label", text: "Proxy Status" }),
+      h("div", { class: "field-row" }, proxyStatusBadge, proxyToggleBtn),
+    ),
+    proxyEnabledChk.node,
+    h("div", { class: "field" }, h("label", { class: "field-label", text: "Listen Port (127.0.0.1)" }), proxyPortInput),
+    h("div", { class: "field" }, h("label", { class: "field-label", text: "API Compatibility" }), proxyApiModeSelect),
+    h("div", { class: "field" }, h("label", { class: "field-label", text: "Primary Provider" }), proxyPrimaryProviderSelect),
+    h(
+      "div",
+      { class: "field" },
+      h("label", { class: "field-label", text: "Primary Model (optional)" }),
+      proxyPrimaryModelInput,
+      proxyPrimaryModelDatalist,
+    ),
+    proxyFallbackChk.node,
+    proxyEndpointHint,
+    proxyStatsLine,
+  );
+
+  const displayPanel = h(
+    "div",
+    { class: "modal-form", hidden: true },
+    h("div", { class: "field" }, h("label", { class: "field-label", text: t("settings.language", "UI Language") }), langSelect),
+  );
+
+  let currentSettingsTab = tab;
   const setActiveTab = (which) => {
+    currentSettingsTab = which;
     providerTabBtn.classList.toggle("active", which === "provider");
     providerTabBtn.setAttribute("aria-selected", String(which === "provider"));
     autoTabBtn.classList.toggle("active", which === "auto");
@@ -3884,12 +4429,32 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     permTabBtn.setAttribute("aria-selected", String(which === "perm"));
     catalogTabBtn.classList.toggle("active", which === "catalog");
     catalogTabBtn.setAttribute("aria-selected", String(which === "catalog"));
+    proxyTabBtn.classList.toggle("active", which === "proxy");
+    proxyTabBtn.setAttribute("aria-selected", String(which === "proxy"));
+    displayTabBtn.classList.toggle("active", which === "display");
+    displayTabBtn.setAttribute("aria-selected", String(which === "display"));
     providerPanel.hidden = which !== "provider";
     autoPanel.hidden = which !== "auto";
     permPanel.hidden = which !== "perm";
     catalogPanel.hidden = which !== "catalog";
+    proxyPanel.hidden = which !== "proxy";
+    displayPanel.hidden = which !== "display";
+    if (which === "provider") {
+      providerLoaderMount.append(loaderSection);
+    } else if (which === "catalog") {
+      catalogLoaderMount.append(loaderSection);
+    }
+    if (which === "provider" || which === "catalog") {
+      for (const cb of catalogList.querySelectorAll('input[type="checkbox"][data-name]')) {
+        const isPre = cb.dataset.name === "predefined-ai-apis";
+        cb.checked = which === "provider" ? isPre : !isPre;
+      }
+    }
   };
-  providerTabBtn.addEventListener("click", () => setActiveTab("provider"));
+  providerTabBtn.addEventListener("click", () => {
+    setActiveTab("provider");
+    refreshCatalog();
+  });
   autoTabBtn.addEventListener("click", () => setActiveTab("auto"));
   permTabBtn.addEventListener("click", () => setActiveTab("perm"));
   catalogTabBtn.addEventListener("click", () => {
@@ -3897,8 +4462,13 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     refreshCatalog();
     refreshProviders();
   });
+  proxyTabBtn.addEventListener("click", () => {
+    setActiveTab("proxy");
+    refreshProxyStatus();
+  });
+  displayTabBtn.addEventListener("click", () => setActiveTab("display"));
 
-  const body = h("div", {}, tabBar, providerPanel, autoPanel, permPanel, catalogPanel);
+  const body = h("div", {}, tabBar, providerPanel, autoPanel, permPanel, catalogPanel, proxyPanel, displayPanel);
   const modal = openModal({
     title: "Global Settings",
     subtitle: current.apiKeyResolved
@@ -3930,6 +4500,16 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
             customText: customTextArea.value,
           });
           try {
+            if (proxyLoaded) {
+              await call("proxy.config.set", {
+                enabled: proxyEnabledChk.input.checked,
+                port: Math.max(1024, Math.min(65535, Number(proxyPortInput.value) || 18080)),
+                apiMode: proxyApiModeSelect.value,
+                primaryProvider: proxyPrimaryProviderSelect.value,
+                primaryModel: proxyPrimaryModelInput.value.trim(),
+                fallbackFree: proxyFallbackChk.input.checked,
+              });
+            }
             const saved = await call("gui.config.save", {
               providerKind: providerSelect.value,
               baseUrl: baseUrlInput.value.trim(),
@@ -3941,6 +4521,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
             if (state.workspace) {
               state.workspace.model = saved.model || state.workspace.model;
             }
+            await loadProviderEntries();
             renderHeader();
             modal.close("save");
             showToast(
@@ -3986,11 +4567,20 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
           keyInput.value = "env:OPENAI_API_KEY";
         }
       }
+      syncProviderModelDatalist(providerSelect.value);
+      fetchModelsForSettings({ silent: true });
+    });
+    keyInput.addEventListener("change", () => {
+      if (keyInput.value.trim()) {
+        fetchModelsForSettings({ silent: false });
+      }
     });
   }
 
   setActiveTab(tab);
-  if (tab === "catalog") {
+  if (tab === "provider") {
+    refreshCatalog();
+  } else if (tab === "catalog") {
     refreshCatalog();
     refreshProviders();
   }
@@ -5091,6 +5681,7 @@ async function submitComposer(steer = false) {
   renderBadges();
   let pendingError = null;
   let deliveredNotice = false;
+  let topicShiftProposal = null;
   try {
     const promptParams = { prompt: promptBody, sessionId };
     const pref = currentSessionPref();
@@ -5138,14 +5729,17 @@ async function submitComposer(steer = false) {
     if (selectedModel && selectedModel !== "default") {
       promptParams.model = selectedModel;
     }
-    if (pref?.provider) {
-      promptParams.provider = pref.provider;
+    const effectiveProvider = pref?.provider || state.selectedProvider || "";
+    if (effectiveProvider) {
+      promptParams.provider = effectiveProvider;
     }
     if (pref?.apiKeySpec) {
       promptParams.apiKeySpec = pref.apiKeySpec;
     }
     const promptResult = await call("agent.prompt", promptParams, { timeoutMs: 30 * 60 * 1000 });
-    if (promptResult?.status === "error" || promptResult?.error) {
+    if (promptResult?.status === "topic_shift_proposed" && promptResult?.proposal) {
+      topicShiftProposal = promptResult.proposal;
+    } else if (promptResult?.status === "error" || promptResult?.error) {
       pendingError = {
         message: promptResult.error || "Agent run failed",
         detail: promptResult,
@@ -5168,8 +5762,13 @@ async function submitComposer(steer = false) {
     sending = false;
     chat.clearPending();
     renderBadges();
-    await reloadActiveSessionEntries();
+    if (!topicShiftProposal) {
+      await reloadActiveSessionEntries();
+    }
     refreshUsageDebounced();
+    if (topicShiftProposal) {
+      chat.addTopicShiftProposal(topicShiftProposal);
+    }
     if (deliveredNotice) {
       chat.appendNoticeEvent({
         name: "delivered",
@@ -5180,6 +5779,52 @@ async function submitComposer(steer = false) {
       chat.showError(pendingError.message, pendingError.detail);
       showToast(pendingError.message, { kind: "error" });
     }
+  }
+}
+
+async function resolveTopicShiftProposal(proposalId, accept) {
+  const pendingModel = sessionModelLabel();
+  chat.showPending(
+    pendingModel && pendingModel !== "default"
+      ? `Waiting for ${sessionProviderLabel()}/${pendingModel}…`
+      : "Waiting for response…",
+  );
+  sending = true;
+  renderBadges();
+  let pendingError = null;
+  let result = null;
+  try {
+    result = await call(
+      "session.topic_shift.resolve",
+      { proposalId, accept },
+      { timeoutMs: 30 * 60 * 1000 },
+    );
+    if (result?.status === "error" || result?.error) {
+      pendingError = {
+        message: result.error || "Agent run failed",
+        detail: result,
+      };
+    }
+  } catch (error) {
+    pendingError = { message: describeError(error), detail: error.data || null };
+  } finally {
+    sending = false;
+    chat.clearPending();
+    renderBadges();
+    if (accept && result?.childSessionId) {
+      await refreshSessionsNow();
+      await selectSession(result.childSessionId);
+    } else {
+      await reloadActiveSessionEntries();
+    }
+    refreshUsageDebounced();
+    if (pendingError) {
+      chat.showError(pendingError.message, pendingError.detail);
+      showToast(pendingError.message, { kind: "error" });
+    }
+  }
+  if (pendingError) {
+    throw new Error(pendingError.message);
   }
 }
 
@@ -5352,6 +5997,9 @@ const chat = new ChatView({
     await call("approval.decide", params);
     await refreshEscalationsNow();
   },
+  onTopicShiftResolve: async ({ proposalId, accept }) => {
+    await resolveTopicShiftProposal(proposalId, accept);
+  },
   harnessLabel: (id) => harnessDisplayLabel(id),
   providerLabel: () => sessionProviderLabel(),
 });
@@ -5416,6 +6064,8 @@ const graphView = new GraphView({
     runAction("session.connect", buildConnectParams(fromSession, toSession, ports)),
   onDisconnect: (edge, event) => editGraphEdge(edge, event?.target),
   onMoveSession: (sessionId, target) => moveSession(sessionId, target),
+  onSetLayout: (sessionId, layout) => saveGraphLayout(sessionId, layout),
+  onResetLayout: () => resetGraphLayout(),
 });
 
 const ptyPanel = createPtyPanel($("pty-host"), {
@@ -5600,6 +6250,7 @@ function setupShortcuts() {
 }
 
 async function boot() {
+  loadSelectedProviderModel();
   loadCollapsed();
   loadTheme();
   applyTranslations();
@@ -5607,10 +6258,19 @@ async function boot() {
   leftTabs = setupTabs(
     $("left-tabs"),
     {
+      providers: $("panel-providers"),
       sessions: $("panel-sessions"),
       tasks: $("panel-tasks"),
     },
-    { onActivate: () => saveCurrentSessionUiState() },
+    {
+      onActivate: (name) => {
+        if (name === "providers") {
+          if (!(state.providerEntries || []).length) loadProviderEntries();
+          else renderProviderPanel();
+        }
+        saveCurrentSessionUiState();
+      },
+    },
   );
   rightTabs = setupTabs(
     $("right-tabs"),
@@ -5628,9 +6288,15 @@ async function boot() {
   );
   // Deep links for previews and debugging: ?tab=tasks, ?tab=graph or ?tab=pty.
   const requestedTab = new URLSearchParams(window.location.search).get("tab");
+  if (requestedTab === "providers") leftTabs.activate("providers");
   if (requestedTab === "tasks") leftTabs.activate("tasks");
   if (requestedTab === "graph") rightTabs.activate("graph");
   if (requestedTab === "pty") rightTabs.activate("pty");
+  $("provider-panel-filter")?.addEventListener("input", () => renderProviderPanel());
+  $("provider-panel-refresh")?.addEventListener("click", () => loadProviderEntries());
+  $("provider-panel-settings")?.addEventListener("click", () =>
+    openSettingsDialog({ tab: "catalog" }),
+  );
   ptyPanel.render();
   setupShortcuts();
 
@@ -5755,112 +6421,9 @@ async function boot() {
   $("permissions-button")?.addEventListener("click", () => openPermissionsDialog());
   $("attach-button")?.addEventListener("click", () => pickAttachments());
   $("harness-pill")?.addEventListener("click", () => openHarnessMenu());
-  $("session-provider-select")?.addEventListener("change", (event) => {
-    const sid = state.activeSessionId;
-    if (!sid) return;
-    const nextProvider = event.target.value || "";
-    const entry = nextProvider ? providerEntryById(nextProvider) : null;
-    const staticModels = entry ? providerModelIds(entry) : [];
-    const cachedModels = nextProvider ? getLiveModelsForProvider(nextProvider) : [];
-    const models = [...new Set([...staticModels, ...cachedModels])];
-    const nextModel = entry?.defaultModel || models[0] || "";
-    const pref = currentSessionPref() || {};
-    saveSessionPref(sid, {
-      ...pref,
-      provider: nextProvider,
-      model: nextModel,
-      apiKeySpec: entry ? undefined : pref.apiKeySpec,
-    });
-    renderHeader();
-    const targetLabel = `${
-      nextProvider || state.providerConfig?.providerKind || "default"
-    }${nextModel ? ` / ${nextModel}` : ""}`;
-    const hasMessages =
-      Array.isArray(state.activeSession?.entries) &&
-      state.activeSession.entries.some((e) => e.type === "message");
-    const now = Date.now();
-    const lastWarnAt = Number(window.localStorage.getItem("kantoku.switchWarnAt.v1") || 0);
-    const shouldWarn = hasMessages && (!lastWarnAt || now - lastWarnAt > 30 * 60 * 1000);
-    if (shouldWarn) {
-      try {
-        window.localStorage.setItem("kantoku.switchWarnAt.v1", String(now));
-      } catch {
-        // Ignore storage failures.
-      }
-      const warnText = t(
-        "composer.provider.switchWarning",
-        "Session history is preserved (not discarded) and will be sent to the new provider from the next turn. Prompt cache resets, and context limits or tool/thinking compatibility may differ.",
-      );
-      chat.appendNoticeEvent({
-        name: `${t("composer.provider.switched", "Provider")}: ${targetLabel}`,
-        text: warnText,
-      });
-      showToast(`${targetLabel}: ${warnText}`, { kind: "info" });
-    } else {
-      showToast(`${t("composer.provider.switched", "Provider")}: ${targetLabel}`);
-    }
-    if (entry && entry.group !== "builtin" && models.length === 0) {
-      attempt("catalog.models", { providerId: nextProvider }).then((res) => {
-        if (res.ok && res.value?.ok && Array.isArray(res.value.models) && res.value.models.length > 0) {
-          entry.models = [...res.value.models];
-          saveLiveModelsCache(nextProvider, res.value.models);
-          const curPref = currentSessionPref() || {};
-          if (curPref.provider === nextProvider && !curPref.model) {
-            saveSessionPref(sid, { ...curPref, model: entry.models[0] });
-          }
-          renderHeader();
-        }
-      });
-    }
-  });
-  $("session-model-select")?.addEventListener("change", (event) => {
-    const sid = state.activeSessionId;
-    if (!sid) return;
-    const input = $("session-model-input");
-    if (event.target.value === CUSTOM_MODEL_VALUE) {
-      state.customModelEditing = true;
-      renderHeader();
-      if (input) {
-        input.hidden = false;
-        input.focus();
-        input.select();
-      }
-      return;
-    }
-    state.customModelEditing = false;
-    const nextModel = event.target.value || "";
-    const pref = currentSessionPref() || {};
-    saveSessionPref(sid, { ...pref, model: nextModel });
-    if (input) input.value = nextModel;
-    renderHeader();
-  });
-  const commitCustomModel = (input) => {
-    const sid = state.activeSessionId;
-    state.customModelEditing = false;
-    if (sid) {
-      const nextModel = String(input.value || "").trim();
-      if (nextModel) {
-        const pref = currentSessionPref() || {};
-        saveSessionPref(sid, { ...pref, model: nextModel });
-      }
-    }
-    renderHeader();
-  };
-  $("session-model-input")?.addEventListener("change", (event) =>
-    commitCustomModel(event.target),
-  );
-  $("session-model-input")?.addEventListener("blur", (event) => {
-    if (state.customModelEditing) commitCustomModel(event.target);
-  });
-  $("session-model-input")?.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      commitCustomModel(event.target);
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      state.customModelEditing = false;
-      renderHeader();
-    }
+  $("composer-provider-pill")?.addEventListener("click", () => {
+    if ($("pane-left")?.classList.contains("collapsed")) panes?.left?.toggle();
+    leftTabs?.activate("providers");
   });
   $("chat-meta")?.addEventListener("click", () => {
     if (state.activeSessionId) openSessionFoldersDialog();

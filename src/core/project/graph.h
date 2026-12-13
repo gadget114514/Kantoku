@@ -44,6 +44,8 @@ struct SessionNode {
   int lastSeenOutputVersion = 0;
   int outputVersion = 0;
   bool attention = false;
+  std::optional<double> layoutX;
+  std::optional<double> layoutY;
   std::vector<PortDefinition> inPorts;
   std::vector<PortDefinition> outPorts;
   std::map<std::string, PortValue> outValues;
@@ -139,6 +141,11 @@ class WorkspaceGraph {
   bool set_parent(const std::string& session_id,
                   const std::string& parent_id,
                   std::string* error = nullptr);
+  bool set_layout(const std::string& session_id,
+                  std::optional<double> layout_x,
+                  std::optional<double> layout_y,
+                  std::string* error = nullptr);
+  std::vector<std::string> clear_layouts(const std::string& project_id = {});
 
   // Validates kinds and rejects cycles (design §6.0.1).
   bool connect(GraphEdge edge, std::string* error = nullptr,

@@ -1094,7 +1094,18 @@ SessionManageResult SessionManager::move(
       result.error = error;
       return result;
     }
-    new_project = new_parent == nullptr ? std::string() : effective_project(new_parent_id);
+    if (new_parent == nullptr) {
+      // Unparenting via an empty parentSessionId keeps the inherited project.
+      if (!graph_.set_project(target_id, old_project, &error)) {
+        result.ok = false;
+        result.error_class = "invalid_move";
+        result.error = error;
+        return result;
+      }
+      new_project = old_project;
+    } else {
+      new_project = effective_project(new_parent_id);
+    }
   } else if (request.has_project_id) {
     std::string error;
     if (!graph_.set_parent(target_id, "", &error) ||

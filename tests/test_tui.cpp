@@ -803,6 +803,86 @@ void run_local_host_tests() {
   CHECK(any_line_contains(demo_screen, "ESCALATION"));
 }
 
+void run_local_host_move_persistence_tests() {
+  namespace fs = std::filesystem;
+  const fs::path root = fs::path(KANTOKU_TEST_TEMP_DIR) / "local-host-move";
+  std::error_code code;
+  fs::remove_all(root, code);
+  fs::create_directories(root, code);
+  const fs::path data_dir = root / ".kantoku";
+
+  auto parent = kantoku::session::Session::create_in(
+      data_dir, "Parent Session", kantoku::platform::path_to_utf8(root));
+  CHECK(parent.save());
+
+  auto child = kantoku::session::Session::create_in(
+      data_dir, "Child Session", kantoku::platform::path_to_utf8(root));
+  child.header().parentSessionId = parent.header().id;
+  CHECK(child.save());
+
+  const std::string parent_id = parent.header().id;
+  const std::string child_id = child.header().id;
+  const fs::path child_path = child.path();
+
+  LocalHostOptions options;
+  options.workspace = root;
+  options.data_dir = data_dir;
+
+  std::string error;
+  LocalTuiHost host(options);
+  CHECK(host.initialize(&error));
+  TuiModel model;
+  host.load(model);
+
+  auto find_session = [](const TuiModel& m,
+                         const std::string& id) -> const SessionView* {
+    for (const SessionView& s : m.sessions) {
+      if (s.id == id) {
+        return &s;
+      }
+    }
+    return nullptr;
+  };
+
+  const SessionView* child_before = find_session(model, child_id);
+  CHECK(child_before != nullptr);
+  if (child_before != nullptr) {
+    CHECK_EQ(child_before->parent_id, parent_id);
+    CHECK_EQ(child_before->depth, 1);
+  }
+
+  // Detach child session to workspace root via session.move.
+  host.on_command(model, UiCommand{"session.move", child_id + " __root__"});
+  host.refresh(model);
+
+  const SessionView* child_after = find_session(model, child_id);
+  CHECK(child_after != nullptr);
+  if (child_after != nullptr) {
+    CHECK(child_after->parent_id.empty());
+    CHECK_EQ(child_after->depth, 0);
+  }
+
+  // Reload the session file directly and verify header().parentSessionId is empty.
+  auto reloaded_session = kantoku::session::Session::load(child_path, &error);
+  CHECK(reloaded_session.has_value());
+  if (reloaded_session.has_value()) {
+    CHECK(reloaded_session->header().parentSessionId.empty());
+  }
+
+  // Reload in a fresh LocalTuiHost and verify the detached state persists.
+  LocalTuiHost reloaded_host(options);
+  CHECK(reloaded_host.initialize(&error));
+  TuiModel reloaded_model;
+  reloaded_host.load(reloaded_model);
+
+  const SessionView* child_reloaded = find_session(reloaded_model, child_id);
+  CHECK(child_reloaded != nullptr);
+  if (child_reloaded != nullptr) {
+    CHECK(child_reloaded->parent_id.empty());
+    CHECK_EQ(child_reloaded->depth, 0);
+  }
+}
+
 }  // namespace
 
 int run_tui_tests() {
@@ -818,5 +898,6 @@ int run_tui_tests() {
   run_overlay_selection_tests();
   run_renderer_tests();
   run_local_host_tests();
+  run_local_host_move_persistence_tests();
   return kantoku_test::failures();
 }

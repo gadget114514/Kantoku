@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "providers": [
+    {
+      "id": "opencode",
+      "name": "opencode",
+      "tier": "permanent",
+      "endpoints": {
+        "openai": "https://opencode.ai/zen/v1",
+        "anthropic": null
+      },
+      "auth": {
+        "type": "bearer",
+        "anonymous": false,
+        "env": "OPENCODE_API_KEY",
+        "key_prefix": "sk-",
+        "key_url": "https://opencode.ai/console/account",
+        "signup": "Create an API key in OpenCode Console (Authorization: Bearer)",
+        "card": false,
+        "phone": false
+      },
+      "models": [
+        { "id": "subq-savant-1.4-free", "tools": true, "vision": false },
+        { "id": "deepseek-v4.1-flash", "tools": true, "vision": false },
+        { "id": "iceman-contributor-free", "tools": true, "vision": false },
+        { "id": "big-pickle", "tools": true, "vision": false },
+        { "id": "mimo-v2.6-flash-free", "tools": true, "vision": false },
+        { "id": "deepseek-v4.1-flash-free", "tools": true, "vision": false }
+      ],
+      "trust": {
+        "source": "builtin-providers",
+        "flags": []
+      }
+    },
+    {
+      "id": "opencode-go",
+      "name": "opencode-go",
+      "tier": "permanent",
+      "endpoints": {
+        "openai": "https://opencode.ai/zen/go/v1",
+        "anthropic": null
+      },
+      "auth": {
+        "type": "bearer",
+        "anonymous": false,
+        "env": "OPENCODE_GO_API_KEY",
+        "key_prefix": "sk-",
+        "key_url": "https://opencode.ai/console/account",
+        "signup": "Create an API key in OpenCode Console (Authorization: Bearer)",
+        "card": false,
+        "phone": false
+      },
+      "models": [
+        { "id": "deepseek-v4.1-flash", "tools": true, "vision": false },
+        { "id": "iceman-contributor-free", "tools": true, "vision": false }
+      ],
+      "trust": {
+        "source": "builtin-providers",
+        "flags": []
+      }
+    },
+    {
+      "id": "openai",
+      "name": "openai",
+      "tier": "paid",
+      "endpoints": {
+        "openai": "https://api.openai.com/v1",
+        "anthropic": null
+      },
+      "auth": {
+        "type": "bearer",
+        "anonymous": false,
+        "env": "OPENAI_API_KEY",
+        "key_url": "https://platform.openai.com/api-keys",
+        "card": true,
+        "phone": false
+      },
+      "models": [
+        { "id": "gpt-4o-mini", "tools": true, "vision": true },
+        { "id": "gpt-4o", "tools": true, "vision": true }
+      ],
+      "trust": {
+        "source": "builtin-providers",
+        "flags": []
+      }
+    },
+    {
+      "id": "anthropic",
+      "name": "anthropic",
+      "tier": "paid",
+      "endpoints": {
+        "openai": null,
+        "anthropic": "https://api.anthropic.com"
+      },
+      "auth": {
+        "type": "x-api-key",
+        "anonymous": false,
+        "env": "ANTHROPIC_API_KEY",
+        "key_url": "https://console.anthropic.com/settings/keys",
+        "card": true,
+        "phone": false
+      },
+      "models": [
+        { "id": "claude-sonnet-4-5", "tools": true, "vision": true },
+        { "id": "claude-opus-4-1", "tools": true, "vision": true }
+      ],
+      "trust": {
+        "source": "builtin-providers",
+        "flags": []
+      }
+    }
+  ]
+}

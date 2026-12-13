@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <fstream>
 #include <map>
 #include <thread>
 #include <utility>
@@ -662,6 +664,97 @@ RpcDispatcher::RpcDispatcher(RpcDispatcherOptions options)
         emit_event(type, std::move(params));
       });
 
+  proxy_ = std::make_unique<proxy::LlmProxyServer>(
+      [this](const proxy::ProxyConfig& cfg,
+             const std::string& requested_model) {
+        std::vector<proxy::ProxyTarget> targets;
+        auto append_resolved = [&](const std::string& pid,
+                                   const std::string& model_override) {
+          if (pid.empty()) return;
+          for (const auto& existing : targets) {
+            if (existing.provider_id == pid) return;
+          }
+          if (is_builtin_provider_id(pid)) {
+            agent::AgentConfig builtin_cfg =
+                agent::default_agent_config(options_.data_dir);
+            agent::apply_provider_override(builtin_cfg, pid, false, false,
+                                           !model_override.empty());
+            proxy::ProxyTarget target;
+            target.provider_id = pid;
+            target.model = !model_override.empty()
+                               ? model_override
+                               : (builtin_cfg.provider.model.empty()
+                                      ? requested_model
+                                      : builtin_cfg.provider.model);
+            target.provider = builtin_cfg.provider.provider;
+            if (!target.provider.base_url.empty()) {
+              targets.push_back(std::move(target));
+            }
+            return;
+          }
+          nlohmann::json req = {{"providerId", pid}};
+          if (!model_override.empty()) {
+            req["model"] = model_override;
+          }
+          const nlohmann::json resolved = catalog_->resolve_provider(req);
+          if (!resolved.value("ok", false)) return;
+          proxy::ProxyTarget target;
+          target.provider_id = pid;
+          target.model = resolved.value("model", std::string());
+          if (target.model.empty()) target.model = requested_model;
+          const std::string kind = resolved.value("kind", std::string("openai"));
+          target.provider.kind = kind == "anthropic"
+                                     ? llm::ProviderKind::Anthropic
+                                     : llm::ProviderKind::OpenAi;
+          target.provider.base_url = resolved.value("baseUrl", std::string());
+          target.provider.api_key_spec =
+              resolved.value("apiKeySpec", std::string());
+          if (!target.provider.base_url.empty()) {
+            targets.push_back(std::move(target));
+          }
+        };
+
+        if (!cfg.primary_provider.empty()) {
+          append_resolved(cfg.primary_provider, cfg.primary_model);
+        }
+        if (cfg.fallback_free || cfg.primary_provider.empty()) {
+          const nlohmann::json listed =
+              catalog_->provider_list({{"includeHidden", false}});
+          const auto providers =
+              listed.value("providers", nlohmann::json::array());
+          // Prefer full-free / anonymous providers first, then other free tiers.
+          for (int pass = 0; pass < 2; ++pass) {
+            for (const auto& entry : providers) {
+              if (!entry.is_object() || !entry.value("usable", false)) continue;
+              const std::string free_tier =
+                  entry.value("free", std::string("paid"));
+              if (free_tier == "paid") continue;
+              const bool is_full = free_tier == "full";
+              if ((pass == 0 && !is_full) || (pass == 1 && is_full)) continue;
+              append_resolved(entry.value("id", std::string()), std::string());
+            }
+          }
+        }
+        return targets;
+      });
+  {
+    std::lock_guard<std::mutex> cfg_guard(platform::config_file_mutex());
+    const std::filesystem::path cfg_path = options_.data_dir / "config.json";
+    std::ifstream in(cfg_path, std::ios::binary);
+    if (in) {
+      const nlohmann::json doc = nlohmann::json::parse(in, nullptr, false);
+      if (doc.is_object() && doc.contains("proxy") &&
+          doc.at("proxy").is_object()) {
+        const auto pcfg = proxy::ProxyConfig::from_json(doc.at("proxy"));
+        proxy_->set_config(pcfg);
+        if (pcfg.enabled) {
+          std::string proxy_err;
+          proxy_->start(&proxy_err);
+        }
+      }
+    }
+  }
+
   if (harness_registry_.size() == 0) {
     harness_registry_ = harness::HarnessRegistry::load(
         {options_.data_dir, options_.workspace, true}, &harness_errors_);
@@ -789,6 +882,8 @@ void RpcDispatcher::register_methods() {
                   [this](const auto& p) { return session_pin(p); });
   register_method("session.status",
                   [this](const auto& p) { return session_set_status(p); });
+  register_method("session.layout",
+                  [this](const auto& p) { return session_layout(p); });
   register_method("session.harness.get",
                   [this](const auto& p) { return session_harness_get(p); });
   register_method("session.harness.set",
@@ -935,6 +1030,18 @@ void RpcDispatcher::register_methods() {
                   [this](const auto& p) { return provider_list(p); });
   register_method("provider.resolve",
                   [this](const auto& p) { return provider_resolve(p); });
+
+  // proxy.*
+  register_method("proxy.status",
+                  [this](const auto& p) { return proxy_status(p); });
+  register_method("proxy.config.get",
+                  [this](const auto& p) { return proxy_config_get(p); });
+  register_method("proxy.config.set",
+                  [this](const auto& p) { return proxy_config_set(p); });
+  register_method("proxy.start",
+                  [this](const auto& p) { return proxy_start(p); });
+  register_method("proxy.stop",
+                  [this](const auto& p) { return proxy_stop(p); });
   register_method("provider.hide",
                   [this](const auto& p) { return catalog_->set_hidden(p); });
 
@@ -1500,6 +1607,112 @@ nlohmann::json RpcDispatcher::session_set_status(
   sessions_.graph().save(&error);
   emit_event("session.status", {{"sessionId", id}, {"status", status}});
   return {{"sessionId", id}, {"status", status}};
+}
+
+nlohmann::json RpcDispatcher::session_layout(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  if (param_bool(params, "reset", false)) {
+    const std::string explicit_id = param_string(params, "sessionId");
+    const std::string project_id = param_string(params, "projectId");
+    std::string error;
+    if (!explicit_id.empty()) {
+      if (!sessions_.graph().set_layout(explicit_id, std::nullopt, std::nullopt,
+                                        &error)) {
+        fail(ErrorCode::NotFound, error);
+      }
+      if (!sessions_.graph().save(&error)) {
+        fail(ErrorCode::InternalError, error);
+      }
+      emit_event("session.layout", {{"sessionId", explicit_id},
+                                    {"layoutX", nullptr},
+                                    {"layoutY", nullptr},
+                                    {"reset", true}});
+      return {{"ok", true},
+              {"sessionId", explicit_id},
+              {"layoutX", nullptr},
+              {"layoutY", nullptr},
+              {"reset", true}};
+    }
+    const std::vector<std::string> cleared =
+        sessions_.graph().clear_layouts(project_id);
+    if (!sessions_.graph().save(&error)) {
+      fail(ErrorCode::InternalError, error);
+    }
+    emit_event("session.layout",
+               {{"reset", true}, {"projectId", project_id}, {"cleared", cleared}});
+    return {{"ok", true}, {"reset", true}, {"cleared", cleared}};
+  }
+
+  const std::string id = session_id_param(params);
+  if (id.empty()) {
+    fail(ErrorCode::InvalidParams, "sessionId is required");
+  }
+
+  auto read_coord = [&](const char* primary, const char* fallback) {
+    struct Coord {
+      bool present = false;
+      bool is_null = false;
+      bool valid_number = false;
+      double value = 0.0;
+    };
+    Coord out;
+    if (!params.is_object()) {
+      return out;
+    }
+    const char* key = nullptr;
+    if (params.contains(primary)) {
+      key = primary;
+    } else if (params.contains(fallback)) {
+      key = fallback;
+    }
+    if (key == nullptr) {
+      return out;
+    }
+    out.present = true;
+    const auto& field = params.at(key);
+    if (field.is_null()) {
+      out.is_null = true;
+    } else if (field.is_number()) {
+      const double v = field.get<double>();
+      if (std::isfinite(v)) {
+        out.valid_number = true;
+        out.value = v;
+      }
+    }
+    return out;
+  };
+
+  const auto cx = read_coord("layoutX", "x");
+  const auto cy = read_coord("layoutY", "y");
+  std::optional<double> layout_x;
+  std::optional<double> layout_y;
+  if (cx.present && cy.present && cx.is_null && cy.is_null) {
+    // Clear layout for this node.
+  } else if (cx.present && cy.present && cx.valid_number && cy.valid_number) {
+    layout_x = cx.value;
+    layout_y = cy.value;
+  } else {
+    fail(ErrorCode::InvalidParams,
+         "layoutX and layoutY must both be finite numbers or null");
+  }
+
+  std::string error;
+  if (!sessions_.graph().set_layout(id, layout_x, layout_y, &error)) {
+    if (sessions_.graph().find(id) == nullptr) {
+      fail(ErrorCode::NotFound, error);
+    }
+    fail(ErrorCode::InvalidParams, error);
+  }
+  if (!sessions_.graph().save(&error)) {
+    fail(ErrorCode::InternalError, error);
+  }
+  const nlohmann::json jx =
+      layout_x.has_value() ? nlohmann::json(*layout_x) : nlohmann::json(nullptr);
+  const nlohmann::json jy =
+      layout_y.has_value() ? nlohmann::json(*layout_y) : nlohmann::json(nullptr);
+  emit_event("session.layout",
+             {{"sessionId", id}, {"layoutX", jx}, {"layoutY", jy}});
+  return {{"ok", true}, {"sessionId", id}, {"layoutX", jx}, {"layoutY", jy}};
 }
 
 nlohmann::json RpcDispatcher::session_harness_get(
@@ -3187,6 +3400,111 @@ nlohmann::json RpcDispatcher::skill_load(const nlohmann::json& params) {
     fail(ErrorCode::NotFound, res.content);
   }
   return {{"ok", true}, {"name", name}, {"content", res.content}};
+}
+
+nlohmann::json RpcDispatcher::proxy_status(const nlohmann::json& params) {
+  (void)params;
+  auto status = proxy_->status_json();
+  status["ok"] = true;
+  return status;
+}
+
+nlohmann::json RpcDispatcher::proxy_config_get(const nlohmann::json& params) {
+  (void)params;
+  return {{"ok", true}, {"config", proxy_->config().to_json()}};
+}
+
+nlohmann::json RpcDispatcher::proxy_config_set(const nlohmann::json& params) {
+  const proxy::ProxyConfig prev = proxy_->config();
+  nlohmann::json merged = prev.to_json();
+  if (params.is_object()) {
+    const nlohmann::json& src =
+        params.contains("config") && params.at("config").is_object()
+            ? params.at("config")
+            : params;
+    for (const char* key : {"enabled", "port", "apiMode", "primaryProvider",
+                            "primaryModel", "fallbackFree"}) {
+      if (src.contains(key)) {
+        merged[key] = src.at(key);
+      }
+    }
+  }
+  const proxy::ProxyConfig next = proxy::ProxyConfig::from_json(merged);
+  {
+    std::lock_guard<std::mutex> cfg_guard(platform::config_file_mutex());
+    const std::filesystem::path cfg_path = options_.data_dir / "config.json";
+    nlohmann::json doc = nlohmann::json::object();
+    std::error_code ec;
+    if (std::filesystem::exists(cfg_path, ec)) {
+      std::ifstream in(cfg_path, std::ios::binary);
+      if (in) {
+        auto parsed = nlohmann::json::parse(in, nullptr, false);
+        if (parsed.is_object()) doc = std::move(parsed);
+      }
+    }
+    doc["proxy"] = next.to_json();
+    std::string write_err;
+    if (!platform::write_file_atomic(cfg_path, doc.dump(2) + "\n",
+                                      &write_err)) {
+      fail(ErrorCode::InternalError,
+           write_err.empty() ? "failed to write config.json" : write_err);
+    }
+  }
+
+  const bool was_running = proxy_->running();
+  const bool port_changed = prev.port != next.port;
+  proxy_->set_config(next);
+  std::string start_err;
+  if (next.enabled) {
+    if (!was_running || port_changed) {
+      proxy_->stop();
+      if (!proxy_->start(&start_err)) {
+        return {{"ok", false},
+                {"error", start_err},
+                {"status", proxy_->status_json()}};
+      }
+    }
+  } else if (params.value("apply", true) && was_running &&
+             params.contains("running") &&
+             params.at("running").is_boolean() &&
+             !params.at("running").get<bool>()) {
+    proxy_->stop();
+  }
+  auto status = proxy_->status_json();
+  status["ok"] = true;
+  return status;
+}
+
+nlohmann::json RpcDispatcher::proxy_start(const nlohmann::json& params) {
+  if (params.is_object() &&
+      (params.contains("port") || params.contains("apiMode") ||
+       params.contains("primaryProvider") || params.contains("primaryModel") ||
+       params.contains("fallbackFree"))) {
+    nlohmann::json merged = proxy_->config().to_json();
+    for (const char* key : {"port", "apiMode", "primaryProvider",
+                            "primaryModel", "fallbackFree"}) {
+      if (params.contains(key)) merged[key] = params.at(key);
+    }
+    proxy_->set_config(proxy::ProxyConfig::from_json(merged));
+  }
+  if (proxy_->running()) {
+    proxy_->stop();
+  }
+  std::string err;
+  if (!proxy_->start(&err)) {
+    return {{"ok", false}, {"error", err}, {"status", proxy_->status_json()}};
+  }
+  auto status = proxy_->status_json();
+  status["ok"] = true;
+  return status;
+}
+
+nlohmann::json RpcDispatcher::proxy_stop(const nlohmann::json& params) {
+  (void)params;
+  proxy_->stop();
+  auto status = proxy_->status_json();
+  status["ok"] = true;
+  return status;
 }
 
 }  // namespace kantoku::rpc

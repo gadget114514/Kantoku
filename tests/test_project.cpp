@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 
 #include "core/project/graph.h"
@@ -344,12 +345,68 @@ void test_graph() {
   CHECK_EQ(fail3.escalatedPorts.size(), std::size_t(1));
   CHECK(graph.find("sess_c")->attention);
 
+  // Dragged layout positions persist in graph.json and survive reload from
+  // another data copy.
+  CHECK(graph.set_layout("sess_a", 240.5, 135.0, &error));
+  CHECK(graph.set_layout("sess_c", 480.0, 210.0, &error));
+  CHECK(!graph.set_layout("missing_sess", 10.0, 20.0, &error));
+  CHECK(!graph.set_layout("sess_a", 10.0, std::nullopt, &error));
+  CHECK(!graph.set_layout("sess_a", std::numeric_limits<double>::quiet_NaN(),
+                          20.0, &error));
+
+  // Upserting metadata without layout coordinates preserves existing layout.
+  SessionNode a_refresh;
+  a_refresh.sessionId = "sess_a";
+  a_refresh.projectId = "P-1";
+  a_refresh.purpose = "A updated";
+  graph.upsert(a_refresh);
+  CHECK(graph.find("sess_a")->layoutX.has_value());
+  CHECK_EQ(*graph.find("sess_a")->layoutX, 240.5);
+  CHECK_EQ(*graph.find("sess_a")->layoutY, 135.0);
+
   CHECK(graph.save(&error));
   WorkspaceGraph reloaded(data, root);
   CHECK(reloaded.load(&error));
   CHECK_EQ(reloaded.nodes().size(), std::size_t(3));
   CHECK_EQ(reloaded.edges().size(), std::size_t(3));
   CHECK_EQ(reloaded.find("sess_a")->outValues.at("summary").version, 3);
+  CHECK(reloaded.find("sess_a")->layoutX.has_value());
+  CHECK(reloaded.find("sess_a")->layoutY.has_value());
+  CHECK_EQ(*reloaded.find("sess_a")->layoutX, 240.5);
+  CHECK_EQ(*reloaded.find("sess_a")->layoutY, 135.0);
+  CHECK(!reloaded.find("sess_b")->layoutX.has_value());
+  CHECK(!reloaded.find("sess_b")->layoutY.has_value());
+  CHECK(reloaded.find("sess_c")->layoutX.has_value());
+  CHECK_EQ(*reloaded.find("sess_c")->layoutX, 480.0);
+  CHECK_EQ(*reloaded.find("sess_c")->layoutY, 210.0);
+
+  // Copy graph.json into a separate data directory and reload to verify
+  // positions survive moving/sharing across machines.
+  const fs::path data_copy = root / ".kantoku-copy";
+  fs::create_directories(data_copy);
+  fs::copy_file(data / "graph.json", data_copy / "graph.json",
+                fs::copy_options::overwrite_existing);
+  WorkspaceGraph copied(data_copy, root);
+  CHECK(copied.load(&error));
+  CHECK(copied.find("sess_a")->layoutX.has_value());
+  CHECK_EQ(*copied.find("sess_a")->layoutX, 240.5);
+  CHECK_EQ(*copied.find("sess_a")->layoutY, 135.0);
+  CHECK(copied.find("sess_c")->layoutX.has_value());
+  CHECK_EQ(*copied.find("sess_c")->layoutX, 480.0);
+  CHECK_EQ(*copied.find("sess_c")->layoutY, 210.0);
+
+  // Clearing layouts removes layoutX/layoutY from graph.json.
+  const auto cleared_p1 = copied.clear_layouts("P-1");
+  CHECK_EQ(cleared_p1.size(), std::size_t(1));
+  CHECK_EQ(cleared_p1[0], std::string("sess_a"));
+  CHECK(!copied.find("sess_a")->layoutX.has_value());
+  CHECK(copied.find("sess_c")->layoutX.has_value());
+  CHECK(copied.set_layout("sess_c", std::nullopt, std::nullopt, &error));
+  CHECK(copied.save(&error));
+  WorkspaceGraph after_clear(data_copy, root);
+  CHECK(after_clear.load(&error));
+  CHECK(!after_clear.find("sess_a")->layoutX.has_value());
+  CHECK(!after_clear.find("sess_c")->layoutX.has_value());
 }
 
 nlohmann::json valid_plan() {
@@ -677,6 +734,80 @@ void test_design_llm_handoff() {
   CHECK(!design_leaked);
 }
 
+void test_unparent_preserves_project_across_reload() {
+  const auto root = fresh_root("unparent");
+
+  SessionManagerOptions options;
+  options.workspace = root;
+  options.data_dir = root;
+  SessionManager manager(options);
+
+  SessionManageRequest create_proj;
+  create_proj.action = "project_create";
+  create_proj.title = "Core";
+  create_proj.goal = "Keep project on unparent";
+  const auto proj = manager.handle(create_proj);
+  CHECK(proj.ok);
+  const std::string project_id =
+      proj.data.at("project").at("id").get<std::string>();
+
+  SessionManageRequest create_parent;
+  create_parent.action = "create";
+  create_parent.purpose = "Parent session";
+  create_parent.has_parent_session_id = true;
+  create_parent.has_project_id = true;
+  create_parent.project_id = project_id;
+  const auto parent = manager.handle(create_parent);
+  CHECK(parent.ok);
+
+  SessionManageRequest create_child;
+  create_child.action = "create";
+  create_child.purpose = "Child session";
+  create_child.session_id = parent.session_id;
+  const auto child = manager.handle(create_child);
+  CHECK(child.ok);
+  CHECK_EQ(manager.graph().find(child.session_id)->parentSessionId,
+           parent.session_id);
+  CHECK_EQ(manager.graph().project_of(child.session_id), project_id);
+
+  // Unparent via empty parentSessionId: detaches from parent while keeping
+  // the inherited projectId in both graph.json and the session header.
+  SessionManageRequest unparent;
+  unparent.action = "move";
+  unparent.session_id = child.session_id;
+  unparent.has_parent_session_id = true;
+  unparent.parent_session_id = "";
+  unparent.approved = true;
+  const auto unparented = manager.handle(unparent);
+  CHECK(unparented.ok);
+  CHECK(unparented.data.at("parentSessionId").get<std::string>().empty());
+  CHECK_EQ(unparented.data.at("projectId").get<std::string>(), project_id);
+  CHECK(manager.graph().find(child.session_id)->parentSessionId.empty());
+  CHECK_EQ(manager.graph().project_of(child.session_id), project_id);
+
+  const auto saved_child = manager.session(child.session_id);
+  CHECK(saved_child.has_value());
+  if (saved_child.has_value()) {
+    CHECK(saved_child->header().parentSessionId.empty());
+    CHECK_EQ(saved_child->header().projectId, project_id);
+  }
+
+  // Reload in a fresh SessionManager: child stays unparented in the same project.
+  SessionManager reloaded(options);
+  const auto* reloaded_node = reloaded.graph().find(child.session_id);
+  CHECK(reloaded_node != nullptr);
+  if (reloaded_node != nullptr) {
+    CHECK(reloaded_node->parentSessionId.empty());
+    CHECK_EQ(reloaded.graph().project_of(child.session_id), project_id);
+  }
+  const auto reloaded_session = reloaded.session(child.session_id);
+  CHECK(reloaded_session.has_value());
+  if (reloaded_session.has_value()) {
+    CHECK(reloaded_session->header().parentSessionId.empty());
+    CHECK_EQ(reloaded_session->header().projectId, project_id);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -687,5 +818,6 @@ int main() {
   test_plan();
   test_session_manager_plan();
   test_design_llm_handoff();
+  test_unparent_preserves_project_across_reload();
   return kantoku_test::failures() == 0 ? 0 : 1;
 }

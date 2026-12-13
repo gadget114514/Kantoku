@@ -236,6 +236,24 @@ test("drag position overrides reposition nodes, clamp negatives and expand bound
   assert.equal(baseGroup.nodes.find((node) => node.id === "b").y, baseChild.y);
 });
 
+test("layoutSessionGraph applies layoutX/layoutY directly from graph.json nodes", () => {
+  const nodesWithLayout = NODES.map((node) =>
+    node.sessionId === "a"
+      ? { ...node, layoutX: -12, layoutY: 145 }
+      : node.sessionId === "b"
+        ? { ...node, layoutX: 520, layoutY: 275 }
+        : node,
+  );
+  const { groups } = layoutSessionGraph({ nodes: nodesWithLayout, edges: EDGES });
+  const group = groups.find((item) => item.projectId === "P-1");
+  const root = group.nodes.find((node) => node.id === "a");
+  const child = group.nodes.find((node) => node.id === "b");
+  assert.equal(root.x, 0, "negative layoutX clamps to 0");
+  assert.equal(root.y, 145);
+  assert.equal(child.x, 520);
+  assert.equal(child.y, 275);
+});
+
 test("nodePortOptions and connectionPortOptions list node.ports with builtin fallbacks", () => {
   assert.equal(normalizePortName("out.summary"), "summary");
   assert.equal(normalizePortName("in.review"), "review");
@@ -601,12 +619,18 @@ test("GraphView drag-and-drop reparents with Alt, moves on project header, and k
   try {
     const container = new FakeNode("div");
     const moves = [];
+    const layoutCalls = [];
+    let resetCount = 0;
     const view = new GraphView({
       container,
       onMoveSession: (sessionId, target) => moves.push({ sessionId, target }),
+      onSetLayout: (sessionId, layout) => layoutCalls.push({ sessionId, layout }),
+      onResetLayout: () => {
+        resetCount += 1;
+      },
     });
     view.render({
-      nodes: NODES,
+      nodes: NODES.map((item) => ({ ...item })),
       edges: EDGES,
       projects: [{ id: "P-1", title: "One" }, { id: "P-2", title: "Two" }],
       activeSessionId: "a",
@@ -636,6 +660,10 @@ test("GraphView drag-and-drop reparents with Alt, moves on project header, and k
     fakeWindow.dispatch("pointerup", { type: "pointerup", clientX: 60, clientY: 50, altKey: false });
     assert.equal(moves.length, 0);
     assert.ok(view.positions.c, "plain drag persists moved position");
+    assert.equal(layoutCalls.length, 1, "plain drag emits onSetLayout for RPC persistence");
+    assert.equal(layoutCalls[0].sessionId, "c");
+    assert.equal(layoutCalls[0].layout.layoutX, view.positions.c.x);
+    assert.equal(layoutCalls[0].layout.layoutY, view.positions.c.y);
 
     // 2. Alt+drag of node C onto node A reparents C under A and clears saved position.
     hitList = [nodeC, nodeA];
@@ -663,6 +691,21 @@ test("GraphView drag-and-drop reparents with Alt, moves on project header, and k
     assert.equal(headP1.classList.contains("drop-target"), true);
     fakeWindow.dispatch("pointerup", { type: "pointerup", clientX: 20, clientY: -20, altKey: false });
     assert.deepEqual(moves[2], { sessionId: "b", target: { projectId: "P-1" } });
+
+    // 5. Rendering nodes with layoutX/layoutY hydrates positions without localStorage,
+    //    and resetLayout clears them and notifies onResetLayout.
+    view.render({
+      nodes: NODES.map((item) =>
+        item.sessionId === "a" ? { ...item, layoutX: 310, layoutY: 190 } : { ...item },
+      ),
+      edges: EDGES,
+      projects: [{ id: "P-1", title: "One" }, { id: "P-2", title: "Two" }],
+      activeSessionId: "a",
+    });
+    assert.deepEqual(view.positions.a, { x: 310, y: 190 });
+    view.resetLayout();
+    assert.deepEqual(view.positions, {});
+    assert.equal(resetCount, 1);
   } finally {
     globalThis.document = prevDocument;
     globalThis.Node = prevNode;

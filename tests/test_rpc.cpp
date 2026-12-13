@@ -448,6 +448,62 @@ void test_sessions(rpc::RpcDispatcher& dispatcher, RpcClient& client) {
   CHECK(result_of(client.call("session.status", {{"status", "active"}}))
             .value("status", std::string()) == "active");
 
+  // session.layout persists layoutX/layoutY into graph.json and emits an event.
+  const json laid_out = result_of(client.call(
+      "session.layout",
+      {{"sessionId", session_id}, {"layoutX", 320.0}, {"layoutY", 180.0}}));
+  CHECK(laid_out.value("ok", false));
+  CHECK(laid_out.value("layoutX", -1.0) == 320.0);
+  CHECK(laid_out.value("layoutY", -1.0) == 180.0);
+  CHECK(has_event(client.events(), "session.layout"));
+
+  const json graph_with_layout = result_of(client.call("workspace.graph"));
+  bool saw_layout = false;
+  for (const auto& node : graph_with_layout.at("nodes")) {
+    if (node.value("sessionId", std::string()) == session_id) {
+      CHECK(node.value("layoutX", -1.0) == 320.0);
+      CHECK(node.value("layoutY", -1.0) == 180.0);
+      saw_layout = true;
+    }
+  }
+  CHECK(saw_layout);
+
+  // Reloading from a copied data_dir preserves layoutX/layoutY.
+  const fs::path copy_dir = dispatcher.data_dir().parent_path() / "data-copy";
+  fs::create_directories(copy_dir);
+  fs::copy_file(dispatcher.data_dir() / "graph.json", copy_dir / "graph.json",
+                fs::copy_options::overwrite_existing);
+  rpc::RpcDispatcherOptions copy_opts;
+  copy_opts.workspace = dispatcher.workspace();
+  copy_opts.data_dir = copy_dir;
+  rpc::RpcDispatcher copy_dispatcher(copy_opts);
+  RpcClient copy_client(copy_dispatcher);
+  const json copied_graph = result_of(copy_client.call("workspace.graph"));
+  bool saw_copied_layout = false;
+  for (const auto& node : copied_graph.at("nodes")) {
+    if (node.value("sessionId", std::string()) == session_id) {
+      CHECK(node.value("layoutX", -1.0) == 320.0);
+      CHECK(node.value("layoutY", -1.0) == 180.0);
+      saw_copied_layout = true;
+    }
+  }
+  CHECK(saw_copied_layout);
+
+  // Invalid layout params return InvalidParams; reset clears all positions.
+  const json bad_layout =
+      client.call("session.layout", {{"sessionId", session_id}, {"layoutX", 10}});
+  CHECK(error_code(bad_layout) == -32602);
+  const json reset_layout =
+      result_of(client.call("session.layout", {{"reset", true}}));
+  CHECK(reset_layout.value("reset", false));
+  const json graph_after_reset = result_of(client.call("workspace.graph"));
+  for (const auto& node : graph_after_reset.at("nodes")) {
+    if (node.value("sessionId", std::string()) == session_id) {
+      CHECK(!node.contains("layoutX"));
+      CHECK(!node.contains("layoutY"));
+    }
+  }
+
   // Child session connected through a port receives the parent output.
   const json child = result_of(
       client.call("session.create", {{"purpose", "child session"}}));
