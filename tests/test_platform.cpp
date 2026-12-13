@@ -125,6 +125,13 @@ int run_platform_tests() {
   CHECK_EQ(os_name(), std::string("linux"));
 #endif
 
+  CHECK_EQ(truncate_utf8_bytes("hello", 10), std::string("hello"));
+  // "あ" (3 bytes) + "い" (3 bytes): cutting at 4 or 5 must stop at "あ" (3).
+  const std::string jp = "\xE3\x81\x82\xE3\x81\x84";
+  CHECK_EQ(truncate_utf8_bytes(jp, 4), std::string("\xE3\x81\x82"));
+  CHECK_EQ(truncate_utf8_bytes(jp, 5), std::string("\xE3\x81\x82"));
+  CHECK_EQ(truncate_utf8_bytes(jp, 2), std::string(""));
+
   kantoku_test::set_env("KANTOKU_TEST_SECRET", "");
 
   return kantoku_test::failures();

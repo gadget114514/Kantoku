@@ -334,7 +334,7 @@ TriageCard JSON は `id`, `taskId`, `failureClass`, `detail`, `recommendations[]
 
 | メソッド | params | result |
 | :--- | :--- | :--- |
-| `gui.workspace.open` | `create?` | `{ok, workspace}` または `{ok:false, cancelled:true}` |
+| `gui.workspace.open` | `create?`, `initialDir?` | `{ok, workspace}` または `{ok:false, cancelled:true}` |
 | `gui.folder.pick` | `title?`, `initialDir?` | `{ok:true, path}` または `{ok:false, cancelled:true}` |
 | `gui.file.pick` | `title?`, `initialDir?`, `multiple?` | `{ok:true, paths[]}` または `{ok:false, cancelled:true}` |
 | `gui.config.get` | なし | `{ok, providerKind, baseUrl, model, apiKeySpec, apiKeyResolved}` |

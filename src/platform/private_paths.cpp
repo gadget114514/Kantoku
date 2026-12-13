@@ -14,9 +14,11 @@
 
 #ifndef _WIN32
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #ifdef _WIN32
+#include <process.h>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -244,7 +246,12 @@ bool write_file_atomic(const Path& path, std::string_view content,
     std::filesystem::create_directories(path.parent_path(), code);
   }
   Path temp = path;
-  temp += ".tmp." + std::to_string(++temp_seq);
+#ifdef _WIN32
+  const unsigned long pid = static_cast<unsigned long>(_getpid());
+#else
+  const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+  temp += ".tmp." + std::to_string(pid) + "." + std::to_string(++temp_seq);
   {
     std::ofstream out(temp, std::ios::binary | std::ios::trunc);
     if (!out) {
@@ -314,6 +321,22 @@ bool write_file_atomic(const Path& path, std::string_view content,
   }
   return true;
 #endif
+}
+
+std::mutex& config_file_mutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+std::string truncate_utf8_bytes(std::string_view text, std::size_t max_bytes) {
+  if (text.size() <= max_bytes) {
+    return std::string(text);
+  }
+  std::size_t end = max_bytes;
+  while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) {
+    --end;
+  }
+  return std::string(text.substr(0, end));
 }
 
 }  // namespace kantoku::platform

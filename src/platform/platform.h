@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -34,6 +35,13 @@ bool path_exists(const Path& path);
 bool write_file_atomic(const Path& path, std::string_view content,
                        std::string* error = nullptr,
                        bool restrict_permissions = false);
+
+// Process-wide mutex serializing read-modify-write updates to config.json.
+std::mutex& config_file_mutex();
+
+// Truncates UTF-8 text to at most `max_bytes` without splitting a multi-byte
+// code point.
+std::string truncate_utf8_bytes(std::string_view text, std::size_t max_bytes);
 
 // Canonical form used for security decisions: absolute, `..` and
 // symlinks/junctions resolved where possible, Windows 8.3 short names

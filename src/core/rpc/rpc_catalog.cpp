@@ -1277,33 +1277,28 @@ nlohmann::json CatalogRpcService::provider_list(
       params.is_object() && params.contains("filter") ? params.at("filter")
                                                       : nlohmann::json();
 
-  // The currently configured provider settings (Provider Setting tab). Used
-  // to reflect the real API key reference/model of a built-in provider.
+  // The currently configured provider settings (Provider Setting tab) and
+  // hidden provider IDs. Read once under config_file_mutex() to stay consistent
+  // with concurrent config.json updates.
   nlohmann::json config_provider = nlohmann::json::object();
-  {
-    bool found = false;
-    const std::string text = read_text_file(config_path(), &found);
-    if (found && !text.empty()) {
-      const nlohmann::json document =
-          nlohmann::json::parse(exec::strip_utf8_bom(text), nullptr, false);
-      if (document.is_object() && document.contains("provider") &&
-          document.at("provider").is_object()) {
-        config_provider = document.at("provider");
-      }
-    }
-  }
-
   std::set<std::string> hidden_ids;
   {
+    std::lock_guard<std::mutex> cfg_guard(platform::config_file_mutex());
     bool found = false;
     const std::string text = read_text_file(config_path(), &found);
     if (found && !text.empty()) {
       const nlohmann::json document =
           nlohmann::json::parse(exec::strip_utf8_bom(text), nullptr, false);
-      if (document.is_object() && document.contains("hiddenProviders") &&
-          document.at("hiddenProviders").is_array()) {
-        for (const auto& id : document.at("hiddenProviders")) {
-          if (id.is_string()) hidden_ids.insert(id.get<std::string>());
+      if (document.is_object()) {
+        if (document.contains("provider") &&
+            document.at("provider").is_object()) {
+          config_provider = document.at("provider");
+        }
+        if (document.contains("hiddenProviders") &&
+            document.at("hiddenProviders").is_array()) {
+          for (const auto& id : document.at("hiddenProviders")) {
+            if (id.is_string()) hidden_ids.insert(id.get<std::string>());
+          }
         }
       }
     }
@@ -1418,33 +1413,36 @@ nlohmann::json CatalogRpcService::set_hidden(const nlohmann::json& params) {
       params.at("hidden").get<bool>();
 
   std::lock_guard<std::mutex> guard(store_mutex_);
-  nlohmann::json document = nlohmann::json::object();
-  {
-    bool found = false;
-    const std::string text = read_text_file(config_path(), &found);
-    if (found && !text.empty()) {
-      const nlohmann::json parsed =
-          nlohmann::json::parse(exec::strip_utf8_bom(text), nullptr, false);
-      if (parsed.is_object()) document = parsed;
-    }
-  }
   std::vector<std::string> ids;
-  if (document.contains("hiddenProviders") &&
-      document.at("hiddenProviders").is_array()) {
-    for (const auto& id : document.at("hiddenProviders")) {
-      if (id.is_string() && id.get<std::string>() != entry_id) {
-        ids.push_back(id.get<std::string>());
+  {
+    std::lock_guard<std::mutex> cfg_guard(platform::config_file_mutex());
+    nlohmann::json document = nlohmann::json::object();
+    {
+      bool found = false;
+      const std::string text = read_text_file(config_path(), &found);
+      if (found && !text.empty()) {
+        const nlohmann::json parsed =
+            nlohmann::json::parse(exec::strip_utf8_bom(text), nullptr, false);
+        if (parsed.is_object()) document = parsed;
       }
     }
-  }
-  if (hidden) ids.push_back(entry_id);
-  document["hiddenProviders"] = ids;
+    if (document.contains("hiddenProviders") &&
+        document.at("hiddenProviders").is_array()) {
+      for (const auto& id : document.at("hiddenProviders")) {
+        if (id.is_string() && id.get<std::string>() != entry_id) {
+          ids.push_back(id.get<std::string>());
+        }
+      }
+    }
+    if (hidden) ids.push_back(entry_id);
+    document["hiddenProviders"] = ids;
 
-  std::string write_error;
-  if (!write_json_atomic(config_path(), document, &write_error)) {
-    return {{"ok", false},
-            {"providerId", entry_id},
-            {"error", short_error(write_error)}};
+    std::string write_error;
+    if (!write_json_atomic(config_path(), document, &write_error)) {
+      return {{"ok", false},
+              {"providerId", entry_id},
+              {"error", short_error(write_error)}};
+    }
   }
   return {{"ok", true},
           {"providerId", entry_id},
@@ -2044,38 +2042,41 @@ nlohmann::json CatalogRpcService::use(const nlohmann::json& params) {
                                                     : provider.auth.env)}};
   }
 
-  nlohmann::json document = nlohmann::json::object();
   {
-    bool found = false;
-    const std::string text = read_text_file(config_path(), &found);
-    if (found && !text.empty()) {
-      const nlohmann::json parsed =
-          nlohmann::json::parse(exec::strip_utf8_bom(text), nullptr, false);
-      if (parsed.is_object()) {
-        document = parsed;
+    std::lock_guard<std::mutex> cfg_guard(platform::config_file_mutex());
+    nlohmann::json document = nlohmann::json::object();
+    {
+      bool found = false;
+      const std::string text = read_text_file(config_path(), &found);
+      if (found && !text.empty()) {
+        const nlohmann::json parsed =
+            nlohmann::json::parse(exec::strip_utf8_bom(text), nullptr, false);
+        if (parsed.is_object()) {
+          document = parsed;
+        }
       }
     }
-  }
-  nlohmann::json provider_node =
-      document.contains("provider") && document.at("provider").is_object()
-          ? document.at("provider")
-          : nlohmann::json::object();
-  provider_node["kind"] = kind;
-  provider_node["baseUrl"] = base_url;
-  provider_node["model"] = model;
-  if (api_key_spec.empty()) {
-    provider_node.erase("apiKeySpec");
-  } else {
-    provider_node["apiKeySpec"] = api_key_spec;
-  }
-  document["provider"] = std::move(provider_node);
-  document["model"] = model;
+    nlohmann::json provider_node =
+        document.contains("provider") && document.at("provider").is_object()
+            ? document.at("provider")
+            : nlohmann::json::object();
+    provider_node["kind"] = kind;
+    provider_node["baseUrl"] = base_url;
+    provider_node["model"] = model;
+    if (api_key_spec.empty()) {
+      provider_node.erase("apiKeySpec");
+    } else {
+      provider_node["apiKeySpec"] = api_key_spec;
+    }
+    document["provider"] = std::move(provider_node);
+    document["model"] = model;
 
-  std::string write_error;
-  if (!write_json_atomic(config_path(), document, &write_error)) {
-    return {{"ok", false},
-            {"providerId", provider_id},
-            {"error", short_error(write_error)}};
+    std::string write_error;
+    if (!write_json_atomic(config_path(), document, &write_error)) {
+      return {{"ok", false},
+              {"providerId", provider_id},
+              {"error", short_error(write_error)}};
+    }
   }
 
   bool applied = false;

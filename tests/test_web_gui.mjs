@@ -4,9 +4,18 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  GraphView,
+  applyPositionOverrides,
+  buildConnectParams,
+  connectionPortOptions,
+  edgeTooltip,
+  isDescendantSession,
   latestOutput,
   layoutSessionGraph,
+  nodePortOptions,
+  normalizePortName,
   parseGraphEndpoint,
+  resolveNodeDropAction,
 } from "../web/js/graph-view.js";
 import {
   planBulkAction,
@@ -107,6 +116,558 @@ test("layoutSessionGraph honours the project filter", () => {
   const { groups } = layoutSessionGraph({ nodes: NODES, edges: EDGES, projectFilter: "P-2" });
   assert.equal(groups.length, 1);
   assert.equal(groups[0].projectId, "P-2");
+});
+
+test("layoutSessionGraph builds parent and port edge models including broken flags", () => {
+  const edges = [
+    { from: "a.out.summary", to: "b.in.instructions", when: "first_publish" },
+    {
+      from: "a.out.spec",
+      to: "b.in.review",
+      when: "every_publish",
+      broken: true,
+      brokenReason: "target port missing",
+    },
+    {
+      from: "a.out.decisions",
+      to: "b.in.instructions",
+      broken: true,
+    },
+    {
+      from: "a.out.artifacts",
+      to: "b.in.instructions",
+      broken: false,
+      brokenReason: "stale reason",
+    },
+    // Cross-project edge should not appear in either single-project group.
+    { from: "a.out.summary", to: "c.in.instructions", broken: true, brokenReason: "cross project" },
+  ];
+  const { groups } = layoutSessionGraph({ nodes: NODES, edges });
+  const group = groups.find((item) => item.projectId === "P-1");
+  const parentEdge = group.edges.find((edge) => edge.kind === "parent");
+  assert.equal(parentEdge.from.id, "a");
+  assert.equal(parentEdge.to.id, "b");
+  assert.equal(parentEdge.label, "");
+  assert.equal(parentEdge.broken, false);
+  assert.equal(parentEdge.brokenReason, "");
+
+  const portEdges = group.edges.filter((edge) => edge.kind === "port");
+  assert.equal(portEdges.length, 4);
+
+  const healthy = portEdges.find((edge) => edge.fromPort === "summary");
+  assert.equal(healthy.toPort, "instructions");
+  assert.equal(healthy.label, "summary→instructions");
+  assert.equal(healthy.when, "first_publish");
+  assert.equal(healthy.broken, false);
+  assert.equal(healthy.brokenReason, "");
+
+  const brokenWithReason = portEdges.find((edge) => edge.fromPort === "spec");
+  assert.equal(brokenWithReason.toPort, "review");
+  assert.equal(brokenWithReason.label, "spec→review");
+  assert.equal(brokenWithReason.broken, true);
+  assert.equal(brokenWithReason.brokenReason, "target port missing");
+
+  const brokenWithoutReason = portEdges.find((edge) => edge.fromPort === "decisions");
+  assert.equal(brokenWithoutReason.broken, true);
+  assert.equal(brokenWithoutReason.brokenReason, "");
+
+  const notBroken = portEdges.find((edge) => edge.fromPort === "artifacts");
+  assert.equal(notBroken.broken, false);
+  assert.equal(notBroken.brokenReason, "");
+
+  assert.equal(
+    edgeTooltip(brokenWithReason, { editable: false }),
+    "Root → Child\nBroken: target port missing",
+  );
+  assert.equal(
+    edgeTooltip(brokenWithReason, { editable: true }),
+    "Root → Child\nBroken: target port missing\nclick to edit / disconnect",
+  );
+  assert.equal(
+    edgeTooltip(brokenWithoutReason, { editable: false }),
+    "Root → Child\nBroken edge",
+  );
+  assert.equal(
+    edgeTooltip(healthy, { editable: true }),
+    "Root → Child\nclick to edit / disconnect",
+  );
+  assert.equal(edgeTooltip(healthy, { editable: false }), "");
+});
+
+test("drag position overrides reposition nodes, clamp negatives and expand bounds", () => {
+  const baseline = layoutSessionGraph({ nodes: NODES, edges: EDGES });
+  const baseGroup = baseline.groups.find((item) => item.projectId === "P-1");
+  const baseRoot = baseGroup.nodes.find((node) => node.id === "a");
+  const baseChild = baseGroup.nodes.find((node) => node.id === "b");
+
+  const { groups } = layoutSessionGraph({
+    nodes: NODES,
+    edges: EDGES,
+    positions: {
+      a: { x: -25, y: 120 },
+      b: { x: 640, y: 310 },
+      unknown: { x: 999, y: 999 },
+    },
+  });
+  const group = groups.find((item) => item.projectId === "P-1");
+  const root = group.nodes.find((node) => node.id === "a");
+  const child = group.nodes.find((node) => node.id === "b");
+  assert.equal(root.x, 0, "negative x clamps to 0");
+  assert.equal(root.y, 120);
+  assert.equal(child.x, 640);
+  assert.equal(child.y, 310);
+  assert.ok(group.width > baseGroup.width, "group width grows to fit dragged node");
+  assert.ok(group.height > baseGroup.height, "group height grows to fit dragged node");
+
+  const portEdge = group.edges.find((edge) => edge.kind === "port");
+  assert.equal(portEdge.from.x, 0);
+  assert.equal(portEdge.from.y, 120);
+  assert.equal(portEdge.to.x, 640);
+  assert.equal(portEdge.to.y, 310);
+
+  // Invalid / non-finite position entries leave computed positions untouched.
+  applyPositionOverrides(baseGroup, {
+    a: { x: Number.NaN, y: 50 },
+    b: { x: 200, y: Number.POSITIVE_INFINITY },
+  });
+  assert.equal(baseGroup.nodes.find((node) => node.id === "a").x, baseRoot.x);
+  assert.equal(baseGroup.nodes.find((node) => node.id === "a").y, baseRoot.y);
+  assert.equal(baseGroup.nodes.find((node) => node.id === "b").x, baseChild.x);
+  assert.equal(baseGroup.nodes.find((node) => node.id === "b").y, baseChild.y);
+});
+
+test("nodePortOptions and connectionPortOptions list node.ports with builtin fallbacks", () => {
+  assert.equal(normalizePortName("out.summary"), "summary");
+  assert.equal(normalizePortName("in.review"), "review");
+  assert.equal(normalizePortName("  custom  "), "custom");
+
+  const fromNode = {
+    id: "sess_a",
+    ports: {
+      in: [],
+      out: [
+        { name: "out.spec", kind: "artifact", description: "Design spec" },
+        { name: "summary", kind: "text" },
+      ],
+    },
+  };
+  const toNode = {
+    id: "sess_b",
+    ports: {
+      in: [{ name: "review", kind: "text" }],
+      out: [],
+    },
+  };
+
+  const outPorts = nodePortOptions(fromNode, "out");
+  assert.deepEqual(
+    outPorts.map((port) => port.value),
+    ["spec", "summary", "decisions", "artifacts", "openIssues"],
+  );
+  assert.equal(outPorts[0].label, "spec (artifact)");
+  assert.equal(outPorts[0].builtin, false);
+  assert.equal(outPorts[1].builtin, false);
+  assert.equal(outPorts[2].builtin, true);
+
+  const options = connectionPortOptions(fromNode, toNode);
+  assert.equal(options.defaultFromPort, "spec");
+  assert.equal(options.defaultToPort, "review");
+  assert.deepEqual(
+    options.toPorts.map((port) => port.value),
+    ["review", "instructions", "children"],
+  );
+
+  // Nodes without declared ports still expose standard builtins.
+  const empty = connectionPortOptions({ id: "x" }, { id: "y" });
+  assert.equal(empty.defaultFromPort, "summary");
+  assert.equal(empty.defaultToPort, "instructions");
+});
+
+test("buildConnectParams passes normalized fromPort and toPort", () => {
+  assert.deepEqual(
+    buildConnectParams("a", "b", { fromPort: "out.spec", toPort: "in.review" }),
+    {
+      fromSession: "a",
+      toSession: "b",
+      fromPort: "spec",
+      toPort: "review",
+      approved: true,
+    },
+  );
+  assert.deepEqual(buildConnectParams("a", "b"), {
+    fromSession: "a",
+    toSession: "b",
+    approved: true,
+  });
+});
+
+test("GraphView right-click on a node invokes onSessionMenu with sessionMenu-compatible node and anchor", () => {
+  class FakeNode {
+    constructor(tag) {
+      this.tagName = tag;
+      this.attributes = new Map();
+      this.children = [];
+      this.listeners = new Map();
+      this.className = "";
+      this.textContent = "";
+      this.dataset = {};
+    }
+    setAttribute(key, value) {
+      this.attributes.set(key, String(value));
+    }
+    getAttribute(key) {
+      return this.attributes.get(key) ?? null;
+    }
+    append(...items) {
+      this.children.push(...items);
+    }
+    replaceChildren(...items) {
+      this.children = [...items];
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    dispatch(type, event) {
+      for (const fn of this.listeners.get(type) || []) fn(event);
+    }
+  }
+
+  const findAll = (root, predicate, out = []) => {
+    if (predicate(root)) out.push(root);
+    for (const child of root.children || []) {
+      if (child instanceof FakeNode) findAll(child, predicate, out);
+    }
+    return out;
+  };
+
+  const prevDocument = globalThis.document;
+  const prevNode = globalThis.Node;
+  globalThis.Node = FakeNode;
+  globalThis.document = {
+    createElement: (tag) => new FakeNode(tag),
+    createElementNS: (_ns, tag) => new FakeNode(tag),
+    createTextNode: (text) => ({ text: String(text) }),
+  };
+
+  try {
+    const container = new FakeNode("div");
+    const calls = [];
+    const view = new GraphView({
+      container,
+      onSessionMenu: (session, anchor, event) => calls.push({ session, anchor, event }),
+    });
+    view.render({
+      nodes: NODES,
+      edges: EDGES,
+      projects: [{ id: "P-1", title: "One" }, { id: "P-2", title: "Two" }],
+      activeSessionId: "a",
+    });
+
+    const graphNodes = findAll(container, (el) => el.getAttribute("data-session-id") !== null);
+    assert.equal(graphNodes.length, 3);
+    const childEl = graphNodes.find((el) => el.getAttribute("data-session-id") === "b");
+    assert.ok(childEl);
+
+    let prevented = false;
+    let stopped = false;
+    const contextEvent = {
+      preventDefault: () => { prevented = true; },
+      stopPropagation: () => { stopped = true; },
+    };
+    childEl.dispatch("contextmenu", contextEvent);
+
+    assert.equal(prevented, true);
+    assert.equal(stopped, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].anchor, childEl);
+    assert.equal(calls[0].session.id, "b");
+    assert.equal(calls[0].session.title, "Child");
+    assert.equal(calls[0].session.parentId, "a");
+    assert.equal(calls[0].session.projectId, "P-1");
+    assert.equal(calls[0].session.pinned, false);
+
+    let keyPrevented = false;
+    childEl.dispatch("keydown", {
+      key: "ContextMenu",
+      shiftKey: false,
+      preventDefault: () => { keyPrevented = true; },
+    });
+    assert.equal(keyPrevented, true);
+    assert.equal(calls.length, 2);
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.Node = prevNode;
+  }
+});
+
+test("resolveNodeDropAction handles Alt+node reparent, project header move, cycles and plain drag", () => {
+  const nodes = new Map([
+    ["a", { id: "a", projectId: "P-1", parentId: "" }],
+    ["b", { id: "b", projectId: "P-1", parentId: "a" }],
+    ["b2", { id: "b2", projectId: "P-1", parentId: "b" }],
+    ["c", { id: "c", projectId: "P-2", parentId: "" }],
+  ]);
+
+  assert.equal(isDescendantSession(nodes, "b2", "a"), true);
+  assert.equal(isDescendantSession(nodes, "b", "a"), true);
+  assert.equal(isDescendantSession(nodes, "a", "b2"), false);
+  assert.equal(isDescendantSession(nodes, "c", "a"), false);
+
+  // Plain drop onto another node stays move-position (returns null).
+  assert.equal(
+    resolveNodeDropAction(nodes.get("c"), { kind: "node", sessionId: "a" }, { altKey: false, nodeById: nodes }),
+    null,
+  );
+
+  // Alt+drop onto another node makes it a child via parentSessionId.
+  assert.deepEqual(
+    resolveNodeDropAction(nodes.get("c"), { kind: "node", sessionId: "a" }, { altKey: true, nodeById: nodes }),
+    { kind: "parent", sessionId: "c", params: { parentSessionId: "a" } },
+  );
+
+  // Self-drop, already-child drop, and cycle-creating drop are ignored.
+  assert.equal(
+    resolveNodeDropAction(nodes.get("a"), { kind: "node", sessionId: "a" }, { altKey: true, nodeById: nodes }),
+    null,
+  );
+  assert.equal(
+    resolveNodeDropAction(nodes.get("b"), { kind: "node", sessionId: "a" }, { altKey: true, nodeById: nodes }),
+    null,
+  );
+  assert.equal(
+    resolveNodeDropAction(nodes.get("a"), { kind: "node", sessionId: "b2" }, { altKey: true, nodeById: nodes }),
+    null,
+  );
+
+  // Dropping onto another project group header moves it there (no Alt needed).
+  assert.deepEqual(
+    resolveNodeDropAction(nodes.get("c"), { kind: "project", projectId: "P-1" }, { altKey: false, nodeById: nodes }),
+    { kind: "project", sessionId: "c", params: { projectId: "P-1" } },
+  );
+  // Dropping onto Unclassified header passes empty projectId.
+  assert.deepEqual(
+    resolveNodeDropAction(nodes.get("c"), { kind: "project", projectId: "" }, { altKey: false, nodeById: nodes }),
+    { kind: "project", sessionId: "c", params: { projectId: "" } },
+  );
+  // Dropping a child onto its own project header detaches it to project root.
+  assert.deepEqual(
+    resolveNodeDropAction(nodes.get("b"), { kind: "project", projectId: "P-1" }, { altKey: false, nodeById: nodes }),
+    { kind: "project", sessionId: "b", params: { projectId: "P-1" } },
+  );
+  // Dropping an already-root node onto its own project header is a no-op.
+  assert.equal(
+    resolveNodeDropAction(nodes.get("a"), { kind: "project", projectId: "P-1" }, { altKey: false, nodeById: nodes }),
+    null,
+  );
+});
+
+test("GraphView drag-and-drop reparents with Alt, moves on project header, and keeps plain drag as position", () => {
+  class FakeClassList {
+    constructor(owner) {
+      this.owner = owner;
+      this.set = new Set();
+    }
+    add(...names) {
+      for (const n of names) this.set.add(n);
+    }
+    remove(...names) {
+      for (const n of names) this.set.delete(n);
+    }
+    contains(name) {
+      return this.set.has(name);
+    }
+  }
+  class FakeNode {
+    constructor(tag) {
+      this.tagName = tag;
+      this.attributes = new Map();
+      this.children = [];
+      this.parent = null;
+      this.listeners = new Map();
+      this._className = "";
+      this.classList = new FakeClassList(this);
+      this.textContent = "";
+      this.dataset = {};
+    }
+    get className() {
+      return this._className;
+    }
+    set className(value) {
+      this._className = String(value || "");
+      this.classList.set = new Set(this._className.split(/\s+/).filter(Boolean));
+    }
+    setAttribute(key, value) {
+      this.attributes.set(key, String(value));
+      if (key === "class") {
+        this.className = String(value);
+      }
+    }
+    getAttribute(key) {
+      return this.attributes.get(key) ?? null;
+    }
+    append(...items) {
+      for (const item of items) {
+        if (item instanceof FakeNode) item.parent = this;
+        this.children.push(item);
+      }
+    }
+    replaceChildren(...items) {
+      this.children = [];
+      this.append(...items);
+    }
+    contains(other) {
+      let cur = other;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parent;
+      }
+      return false;
+    }
+    matches(selector) {
+      if (selector === ".graph-group-head[data-project-id]") {
+        return this.classList.contains("graph-group-head") && this.getAttribute("data-project-id") !== null;
+      }
+      if (selector === ".graph-node[data-session-id]") {
+        return this.classList.contains("graph-node") && this.getAttribute("data-session-id") !== null;
+      }
+      return false;
+    }
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches && cur.matches(selector)) return cur;
+        cur = cur.parent;
+      }
+      return null;
+    }
+    getScreenCTM() {
+      return { a: 1 };
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    removeEventListener(type, fn) {
+      const list = this.listeners.get(type);
+      if (!list) return;
+      this.listeners.set(type, list.filter((item) => item !== fn));
+    }
+    dispatch(type, event) {
+      for (const fn of [...(this.listeners.get(type) || [])]) fn(event);
+    }
+  }
+
+  const findAll = (root, predicate, out = []) => {
+    if (predicate(root)) out.push(root);
+    for (const child of root.children || []) {
+      if (child instanceof FakeNode) findAll(child, predicate, out);
+    }
+    return out;
+  };
+
+  const windowListeners = new Map();
+  const fakeWindow = {
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = windowListeners.get(type);
+      if (!list) return;
+      windowListeners.set(type, list.filter((item) => item !== fn));
+    },
+    dispatch(type, event) {
+      for (const fn of [...(windowListeners.get(type) || [])]) fn(event);
+    },
+  };
+
+  let hitList = [];
+  const prevDocument = globalThis.document;
+  const prevNode = globalThis.Node;
+  const prevWindow = globalThis.window;
+  globalThis.Node = FakeNode;
+  globalThis.window = fakeWindow;
+  globalThis.document = {
+    createElement: (tag) => {
+      const el = new FakeNode(tag);
+      return el;
+    },
+    createElementNS: (_ns, tag) => new FakeNode(tag),
+    createTextNode: (text) => ({ text: String(text) }),
+    elementsFromPoint: () => hitList,
+  };
+
+  try {
+    const container = new FakeNode("div");
+    const moves = [];
+    const view = new GraphView({
+      container,
+      onMoveSession: (sessionId, target) => moves.push({ sessionId, target }),
+    });
+    view.render({
+      nodes: NODES,
+      edges: EDGES,
+      projects: [{ id: "P-1", title: "One" }, { id: "P-2", title: "Two" }],
+      activeSessionId: "a",
+    });
+
+    const nodeEl = (id) =>
+      findAll(container, (el) => el.getAttribute("data-session-id") === id)[0];
+    const headEl = (projectId) =>
+      findAll(
+        container,
+        (el) =>
+          el.classList.contains("graph-group-head") &&
+          el.getAttribute("data-project-id") === projectId,
+      )[0];
+
+    const nodeA = nodeEl("a");
+    const nodeB = nodeEl("b");
+    const nodeC = nodeEl("c");
+    const headP1 = headEl("P-1");
+    assert.ok(nodeA && nodeB && nodeC && headP1);
+
+    // 1. Plain drag of node C over node A (without Alt) stays move-position.
+    hitList = [nodeC, nodeA];
+    nodeC.dispatch("pointerdown", { button: 0, clientX: 10, clientY: 10 });
+    fakeWindow.dispatch("pointermove", { clientX: 60, clientY: 50, altKey: false });
+    assert.equal(nodeA.classList.contains("drop-target"), false);
+    fakeWindow.dispatch("pointerup", { type: "pointerup", clientX: 60, clientY: 50, altKey: false });
+    assert.equal(moves.length, 0);
+    assert.ok(view.positions.c, "plain drag persists moved position");
+
+    // 2. Alt+drag of node C onto node A reparents C under A and clears saved position.
+    hitList = [nodeC, nodeA];
+    nodeC.dispatch("pointerdown", { button: 0, clientX: 10, clientY: 10 });
+    fakeWindow.dispatch("pointermove", { clientX: 80, clientY: 40, altKey: true });
+    assert.equal(nodeA.classList.contains("drop-target"), true);
+    fakeWindow.dispatch("pointerup", { type: "pointerup", clientX: 80, clientY: 40, altKey: true });
+    assert.equal(nodeA.classList.contains("drop-target"), false);
+    assert.deepEqual(moves, [{ sessionId: "c", target: { parentSessionId: "a" } }]);
+    assert.equal(view.positions.c, undefined, "reparent clears stale position override");
+
+    // 3. Dragging node C onto P-1 project header moves it to P-1.
+    hitList = [nodeC, headP1];
+    nodeC.dispatch("pointerdown", { button: 0, clientX: 10, clientY: 10 });
+    fakeWindow.dispatch("pointermove", { clientX: 20, clientY: -20, altKey: false });
+    assert.equal(headP1.classList.contains("drop-target"), true);
+    fakeWindow.dispatch("pointerup", { type: "pointerup", clientX: 20, clientY: -20, altKey: false });
+    assert.equal(headP1.classList.contains("drop-target"), false);
+    assert.deepEqual(moves[1], { sessionId: "c", target: { projectId: "P-1" } });
+
+    // 4. Dragging child node B onto its own project header P-1 detaches it to P-1 root.
+    hitList = [nodeB, headP1];
+    nodeB.dispatch("pointerdown", { button: 0, clientX: 10, clientY: 10 });
+    fakeWindow.dispatch("pointermove", { clientX: 20, clientY: -20, altKey: false });
+    assert.equal(headP1.classList.contains("drop-target"), true);
+    fakeWindow.dispatch("pointerup", { type: "pointerup", clientX: 20, clientY: -20, altKey: false });
+    assert.deepEqual(moves[2], { sessionId: "b", target: { projectId: "P-1" } });
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.Node = prevNode;
+    globalThis.window = prevWindow;
+  }
 });
 
 test("task actions map onto valid lifecycle transitions", () => {

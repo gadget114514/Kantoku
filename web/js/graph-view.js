@@ -95,6 +95,7 @@ export function layoutSessionGraph({
   edges = [],
   projects = [],
   projectFilter = "",
+  positions = null,
 } = {}) {
   const byId = new Map();
   const normalized = nodes.map((raw) => {
@@ -134,12 +135,15 @@ export function layoutSessionGraph({
   const explicitEdges = (edges || []).map((edge) => {
     const from = parseGraphEndpoint(edge.from);
     const to = parseGraphEndpoint(edge.to);
+    const broken = Boolean(edge.broken);
     return {
       fromSession: from.session,
       fromPort: from.port,
       toSession: to.session,
       toPort: to.port,
       when: String(edge.when || ""),
+      broken,
+      brokenReason: broken ? String(edge.brokenReason || "") : "",
     };
   });
 
@@ -197,6 +201,7 @@ export function layoutSessionGraph({
         to: node,
         label: "",
         broken: false,
+        brokenReason: "",
       });
     }
     for (const edge of explicitEdges) {
@@ -211,12 +216,13 @@ export function layoutSessionGraph({
         toPort: edge.toPort,
         label: `${edge.fromPort}→${edge.toPort}`,
         when: edge.when,
-        broken: false,
+        broken: edge.broken,
+        brokenReason: edge.brokenReason,
       });
     }
 
     const project = projectById.get(projectId) || null;
-    groups.push({
+    const group = {
       projectId,
       title: project ? project.title : projectId ? projectId : "Unclassified",
       unclassified: !project,
@@ -225,7 +231,11 @@ export function layoutSessionGraph({
       edges: edgeModels,
       width: maxX + MARGIN_X,
       height: maxY + 20,
-    });
+    };
+    if (positions && typeof positions === "object") {
+      applyPositionOverrides(group, positions);
+    }
+    groups.push(group);
   }
 
   groups.sort((a, b) => {
@@ -234,6 +244,39 @@ export function layoutSessionGraph({
     return a.title.localeCompare(b.title);
   });
   return { groups, nodeCount: normalized.length };
+}
+
+// Applies saved drag position overrides ({ [sessionId]: { x, y } }) to a
+// laid-out group and expands its bounding box so dragged nodes stay visible.
+export function applyPositionOverrides(group, positions = {}) {
+  if (!group || !Array.isArray(group.nodes)) return group;
+  const map = positions && typeof positions === "object" ? positions : {};
+  for (const node of group.nodes) {
+    const saved = map[node.id];
+    if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+      node.x = Math.max(0, saved.x);
+      node.y = Math.max(0, saved.y);
+    }
+    group.width = Math.max(group.width, node.x + NODE_WIDTH + MARGIN_X + 30);
+    group.height = Math.max(group.height, node.y + NODE_HEIGHT + 20);
+  }
+  return group;
+}
+
+export function edgeTooltip(edge, { editable = false } = {}) {
+  if (!edge) return "";
+  const fromTitle = edge.from?.title || edge.from?.id || "";
+  const toTitle = edge.to?.title || edge.to?.id || "";
+  const header = fromTitle || toTitle ? `${fromTitle} → ${toTitle}` : "";
+  const lines = [];
+  if (header) lines.push(header);
+  if (edge.broken) {
+    lines.push(edge.brokenReason ? `Broken: ${edge.brokenReason}` : "Broken edge");
+  }
+  if (editable) {
+    lines.push("click to edit / disconnect");
+  }
+  return edge.broken || editable ? lines.join("\n") : "";
 }
 
 function edgePath(from, to) {
@@ -252,16 +295,183 @@ function edgePath(from, to) {
 
 let markerCounter = 0;
 
+// Node positions the user dragged to, per session id.  Kept in the browser
+// only: layout is a view preference, not part of graph.json.
+const POSITIONS_KEY = "kantoku.graph.positions";
+
+function loadPositions() {
+  try {
+    const value = JSON.parse(globalThis.localStorage?.getItem(POSITIONS_KEY) || "{}");
+    return value && typeof value === "object" ? value : {};
+  } catch {
+    return {};
+  }
+}
+
+function savePositions(positions) {
+  try {
+    globalThis.localStorage?.setItem(POSITIONS_KEY, JSON.stringify(positions));
+  } catch {
+    // Storage full or unavailable: positions just do not persist.
+  }
+}
+
+function labelPoint(edge) {
+  return {
+    x: (edge.from.x + NODE_WIDTH + edge.to.x) / 2,
+    y: (edge.from.y + edge.to.y) / 2 + NODE_HEIGHT / 2 - 4,
+  };
+}
+
+const BUILTIN_OUT_PORTS = [
+  { name: "summary", kind: "summary" },
+  { name: "decisions", kind: "decisions" },
+  { name: "artifacts", kind: "artifact" },
+  { name: "openIssues", kind: "text" },
+];
+
+const BUILTIN_IN_PORTS = [
+  { name: "instructions", kind: "text" },
+  { name: "children", kind: "summary" },
+];
+
+export function normalizePortName(name) {
+  const text = String(name || "").trim();
+  if (text.startsWith("out.")) return text.slice(4);
+  if (text.startsWith("in.")) return text.slice(3);
+  return text;
+}
+
+// Lists selectable port options for one side ("out" or "in") of a graph node:
+// declared node.ports first, followed by standard builtin ports not already listed.
+export function nodePortOptions(node, direction = "out") {
+  const rawList = Array.isArray(node?.ports?.[direction]) ? node.ports[direction] : [];
+  const builtins = direction === "in" ? BUILTIN_IN_PORTS : BUILTIN_OUT_PORTS;
+  const seen = new Set();
+  const options = [];
+  const pushPort = (entry, builtin) => {
+    const rawName = typeof entry === "string" ? entry : entry?.name;
+    const name = normalizePortName(rawName);
+    if (!name || seen.has(name)) return;
+    seen.add(name);
+    const kind = typeof entry === "object" && entry?.kind ? String(entry.kind) : "";
+    const description =
+      typeof entry === "object" && entry?.description ? String(entry.description) : "";
+    options.push({
+      value: name,
+      name,
+      kind,
+      description,
+      builtin,
+      label: kind ? `${name} (${kind})` : name,
+    });
+  };
+  for (const item of rawList) pushPort(item, false);
+  for (const item of builtins) pushPort(item, true);
+  return options;
+}
+
+export function connectionPortOptions(fromNode, toNode) {
+  const fromPorts = nodePortOptions(fromNode, "out");
+  const toPorts = nodePortOptions(toNode, "in");
+  return {
+    fromPorts,
+    toPorts,
+    defaultFromPort: fromPorts[0]?.value || "summary",
+    defaultToPort: toPorts[0]?.value || "instructions",
+  };
+}
+
+export function buildConnectParams(
+  fromSession,
+  toSession,
+  { fromPort = "", toPort = "", approved = true } = {},
+) {
+  const params = { fromSession, toSession, approved };
+  const cleanFrom = normalizePortName(fromPort);
+  const cleanTo = normalizePortName(toPort);
+  if (cleanFrom) params.fromPort = cleanFrom;
+  if (cleanTo) params.toPort = cleanTo;
+  return params;
+}
+
+// Returns true when `candidateId` is a descendant of `ancestorId` in `nodeById`
+// (Map<id, { parentId }> or plain object). Guards against cycles.
+export function isDescendantSession(nodeById, candidateId, ancestorId) {
+  if (!nodeById || !candidateId || !ancestorId) return false;
+  const get = (id) => (nodeById instanceof Map ? nodeById.get(id) : nodeById[id]);
+  const visited = new Set();
+  let current = String(candidateId);
+  const target = String(ancestorId);
+  while (current && !visited.has(current)) {
+    visited.add(current);
+    const entry = get(current);
+    const parentId = String(entry?.parentId ?? entry?.parentSessionId ?? "");
+    if (!parentId) return false;
+    if (parentId === target) return true;
+    current = parentId;
+  }
+  return false;
+}
+
+// Resolves a graph node drag-drop onto either a project group header or
+// another node. Returns `{ kind, sessionId, params }` for a `session.move`
+// RPC, or `null` when the drag should remain a plain position move.
+export function resolveNodeDropAction(
+  node,
+  target,
+  { altKey = false, nodeById = null } = {},
+) {
+  if (!node || !node.id || !target) return null;
+  const sessionId = String(node.id);
+  const currentProjectId = node.projectId == null ? "" : String(node.projectId);
+  const currentParentId = String(node.parentId ?? node.parentSessionId ?? "");
+
+  if (target.kind === "project") {
+    const projectId = target.projectId == null ? "" : String(target.projectId);
+    // Already a root session in this project: nothing to move.
+    if (projectId === currentProjectId && !currentParentId) return null;
+    return { kind: "project", sessionId, params: { projectId } };
+  }
+
+  if (target.kind === "node") {
+    if (!altKey) return null;
+    const parentSessionId = String(target.sessionId || "");
+    if (!parentSessionId || parentSessionId === sessionId) return null;
+    if (parentSessionId === currentParentId) return null;
+    if (nodeById && isDescendantSession(nodeById, parentSessionId, sessionId)) return null;
+    return { kind: "parent", sessionId, params: { parentSessionId } };
+  }
+
+  return null;
+}
+
 export class GraphView {
-  // onConnect(fromSessionId, toSessionId) is called when the user drags from
-  // a node's output handle onto another node; onDisconnect(edge) when a port
-  // edge is clicked.  Both are optional: without them the graph is view-only.
-  constructor({ container, onSelectSession = null, onConnect = null, onDisconnect = null } = {}) {
+  // onConnect(fromSessionId, toSessionId, { fromPort, toPort }) is called when
+  // the user drops a drag-connection onto another node and confirms ports in
+  // the picker; onDisconnect(edge) when a port edge is clicked;
+  // onSessionMenu(node, anchor, event) when a node is right-clicked;
+  // onMoveSession(sessionId, target) when a node is Alt-dropped onto another
+  // node ({ parentSessionId }) or dropped onto a project header ({ projectId }).
+  // All are optional: without them the graph is view-only.
+  constructor({
+    container,
+    onSelectSession = null,
+    onSessionMenu = null,
+    onConnect = null,
+    onDisconnect = null,
+    onMoveSession = null,
+  } = {}) {
     this.container = container;
     this.onSelectSession = onSelectSession;
+    this.onSessionMenu = onSessionMenu;
     this.onConnect = onConnect;
     this.onDisconnect = onDisconnect;
+    this.onMoveSession = onMoveSession;
+    this.positions = loadPositions();
     this.data = { nodes: [], edges: [], projects: [] };
+    this.nodeById = new Map();
+    this.closePicker = null;
     this.projectFilter = "";
   }
 
@@ -279,6 +489,10 @@ export class GraphView {
   paint() {
     this.container.replaceChildren();
     const { groups } = layoutSessionGraph({ ...this.data, projectFilter: this.projectFilter });
+    this.nodeById = new Map();
+    for (const group of groups) {
+      for (const node of group.nodes) this.nodeById.set(node.id, node);
+    }
     if (this.projectFilter) {
       const project = (this.data.projects || []).find((item) => item.id === this.projectFilter);
       const clear = h("button", {
@@ -308,21 +522,31 @@ export class GraphView {
       );
       return;
     }
+    const hasBrokenEdges = groups.some((group) => group.edges.some((edge) => edge.broken));
     const legend = h(
       "div",
       { class: "graph-legend" },
       h("span", { class: "chip", text: "node = session" }),
       h("span", { class: "chip", text: "solid = port edge" }),
       h("span", { class: "chip", text: "dashed = parent" }),
+      hasBrokenEdges ? h("span", { class: "chip bad", text: "red = broken edge" }) : null,
       this.onConnect ? h("span", { class: "chip", text: "drag ● → node = connect" }) : null,
       this.onDisconnect ? h("span", { class: "chip", text: "click edge = edit" }) : null,
+      this.onSessionMenu ? h("span", { class: "chip", text: "right-click node = actions" }) : null,
+      this.onMoveSession
+        ? h("span", { class: "chip", text: "Alt+drag → node = child · drag → header = move" })
+        : null,
+      Object.keys(this.positions).length ? this.resetButton() : null,
     );
     this.container.append(legend);
     for (const group of groups) this.container.append(this.renderGroup(group));
   }
 
   renderGroup(group) {
+    applyPositionOverrides(group, this.positions);
+    const edgeViews = [];
     const markerId = `graph-arrow-${++markerCounter}`;
+    const brokenMarkerId = `graph-arrow-broken-${markerCounter}`;
     const canvas = svg(
       "svg",
       {
@@ -349,20 +573,40 @@ export class GraphView {
           },
           svg("path", { d: "M 0 0 L 10 5 L 0 10 z", class: "graph-arrow-head" }),
         ),
+        svg(
+          "marker",
+          {
+            id: brokenMarkerId,
+            viewBox: "0 0 10 10",
+            refX: 9,
+            refY: 5,
+            markerWidth: 6,
+            markerHeight: 6,
+            orient: "auto-start-reverse",
+          },
+          svg("path", { d: "M 0 0 L 10 5 L 0 10 z", class: "graph-arrow-head broken" }),
+        ),
       ),
     );
 
     for (const edge of group.edges) {
+      const editable = edge.kind === "port" && Boolean(this.onDisconnect);
+      const tooltip = edgeTooltip(edge, { editable });
       const path = svg("path", {
         d: edgePath(edge.from, edge.to),
-        class: `graph-edge ${edge.kind}`,
-        "marker-end": `url(#${markerId})`,
+        class: `graph-edge ${edge.kind}${edge.broken ? " broken" : ""}`,
+        "marker-end": `url(#${edge.broken ? brokenMarkerId : markerId})`,
       });
+      if (tooltip && !editable) {
+        path.append(svg("title", {}, tooltip));
+      }
       canvas.append(path);
-      if (edge.kind === "port" && this.onDisconnect) {
+      const view = { edge, paths: [path], label: null };
+      edgeViews.push(view);
+      if (editable) {
         // A wide invisible stroke makes the thin edge easy to hit.
         const hit = svg("path", { d: edgePath(edge.from, edge.to), class: "graph-edge-hit" });
-        hit.append(svg("title", {}, `${edge.from.title} → ${edge.to.title}\nclick to edit / disconnect`));
+        if (tooltip) hit.append(svg("title", {}, tooltip));
         hit.addEventListener("click", (event) => {
           event.stopPropagation();
           this.onDisconnect(
@@ -372,22 +616,31 @@ export class GraphView {
               fromPort: edge.fromPort,
               toPort: edge.toPort,
               when: edge.when,
+              broken: edge.broken,
+              brokenReason: edge.brokenReason,
             },
             event,
           );
         });
         canvas.append(hit);
+        view.paths.push(hit);
       }
       if (edge.label) {
-        const midX = (edge.from.x + NODE_WIDTH + edge.to.x) / 2;
-        const midY = (edge.from.y + edge.to.y) / 2 + NODE_HEIGHT / 2 - 4;
-        canvas.append(
-          svg(
-            "text",
-            { x: midX, y: midY, class: "graph-edge-label", "text-anchor": "middle" },
-            edge.label,
-          ),
+        const point = labelPoint(edge);
+        view.label = svg(
+          "text",
+          {
+            x: point.x,
+            y: point.y,
+            class: `graph-edge-label${edge.broken ? " broken" : ""}`,
+            "text-anchor": "middle",
+          },
+          edge.label,
         );
+        if (edge.broken && tooltip) {
+          view.label.append(svg("title", {}, tooltip));
+        }
+        canvas.append(view.label);
       }
     }
 
@@ -430,6 +683,9 @@ export class GraphView {
         }
         if (this.onSelectSession) this.onSelectSession(node.id);
       });
+      element.addEventListener("pointerdown", (event) =>
+        this.startNodeDrag(event, canvas, element, node, edgeViews),
+      );
       if (this.onConnect) {
         const handle = svg("circle", {
           class: "graph-node-handle",
@@ -441,10 +697,24 @@ export class GraphView {
         handle.addEventListener("pointerdown", (event) => this.startConnectDrag(event, canvas, node));
         element.append(handle);
       }
+      element.addEventListener("contextmenu", (event) => {
+        if (!this.onSessionMenu) return;
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeConnectPicker();
+        this.onSessionMenu(node, element, event);
+      });
       element.addEventListener("keydown", (event) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
           if (this.onSelectSession) this.onSelectSession(node.id);
+        } else if (
+          this.onSessionMenu &&
+          (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey))
+        ) {
+          event.preventDefault();
+          this.closeConnectPicker();
+          this.onSessionMenu(node, element, event);
         }
       });
       const title = svg("title", {}, `${node.title}\n${node.id}\nports: ${(node.ports.in || []).length} in / ${(node.ports.out || []).length} out`);
@@ -457,7 +727,10 @@ export class GraphView {
       { class: `graph-group${group.unclassified ? " unclassified" : ""}` },
       h(
         "header",
-        { class: "graph-group-head" },
+        {
+          class: "graph-group-head",
+          "data-project-id": group.unclassified ? "" : group.projectId,
+        },
         h("span", { class: "graph-group-title", text: group.title }),
         h("span", { class: "chip muted", text: `${group.nodes.length} session${group.nodes.length === 1 ? "" : "s"}` }),
       ),
@@ -465,9 +738,176 @@ export class GraphView {
     );
   }
 
+  // Moves a node with the pointer; every edge touching it is re-routed live.
+  // A press that does not move past a few pixels stays a click (select).
+  // Dropping onto a project group header moves the session to that project;
+  // Alt-dropping onto another node makes it a child of that node. Plain drag
+  // elsewhere keeps move-position.
+  startNodeDrag(event, canvas, element, node, edgeViews) {
+    if (event.button !== 0) return;
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const originX = node.x;
+    const originY = node.y;
+    const originCanvasWidth = Number(canvas.getAttribute("width")) || 0;
+    const originCanvasHeight = Number(canvas.getAttribute("height")) || 0;
+    const matrix = canvas.getScreenCTM();
+    const scale = matrix && matrix.a ? matrix.a : 1;
+    let dragging = false;
+    let lastClientX = startX;
+    let lastClientY = startY;
+    let dropTargetEl = null;
+    const touching = edgeViews.filter((view) => view.edge.from === node || view.edge.to === node);
+
+    const syncGeometry = () => {
+      element.setAttribute("transform", `translate(${node.x}, ${node.y})`);
+      for (const view of touching) {
+        const d = edgePath(view.edge.from, view.edge.to);
+        for (const path of view.paths) path.setAttribute("d", d);
+        if (view.label) {
+          const point = labelPoint(view.edge);
+          view.label.setAttribute("x", point.x);
+          view.label.setAttribute("y", point.y);
+        }
+      }
+    };
+
+    const hitDropTarget = (clientX, clientY) => {
+      if (!this.onMoveSession) return null;
+      const hits =
+        typeof document.elementsFromPoint === "function"
+          ? document.elementsFromPoint(clientX, clientY)
+          : typeof document.elementFromPoint === "function"
+            ? [document.elementFromPoint(clientX, clientY)].filter(Boolean)
+            : [];
+      for (const hit of hits) {
+        if (!hit || element.contains(hit)) continue;
+        const head = hit.closest ? hit.closest(".graph-group-head[data-project-id]") : null;
+        if (head && this.container.contains(head)) {
+          return {
+            kind: "project",
+            projectId: head.getAttribute("data-project-id") ?? "",
+            element: head,
+          };
+        }
+        const groupEl = hit.closest ? hit.closest(".graph-node[data-session-id]") : null;
+        if (groupEl && groupEl !== element && this.container.contains(groupEl)) {
+          return {
+            kind: "node",
+            sessionId: groupEl.getAttribute("data-session-id") || "",
+            element: groupEl,
+          };
+        }
+      }
+      return null;
+    };
+
+    const setDropHighlight = (nextEl) => {
+      if (nextEl === dropTargetEl) return;
+      if (dropTargetEl) dropTargetEl.classList.remove("drop-target");
+      dropTargetEl = nextEl;
+      if (dropTargetEl) dropTargetEl.classList.add("drop-target");
+    };
+
+    const updateDropTarget = (clientX, clientY, altKey) => {
+      const rawTarget = hitDropTarget(clientX, clientY);
+      const action = resolveNodeDropAction(node, rawTarget, {
+        altKey: Boolean(altKey),
+        nodeById: this.nodeById,
+      });
+      setDropHighlight(action ? rawTarget.element : null);
+    };
+
+    const move = (moveEvent) => {
+      lastClientX = moveEvent.clientX;
+      lastClientY = moveEvent.clientY;
+      const dx = (moveEvent.clientX - startX) / scale;
+      const dy = (moveEvent.clientY - startY) / scale;
+      if (!dragging && Math.hypot(dx, dy) < 4) return;
+      if (!dragging) {
+        dragging = true;
+        element.classList.add("dragging");
+      }
+      node.x = Math.max(0, originX + dx);
+      node.y = Math.max(0, originY + dy);
+      syncGeometry();
+      // Grow the canvas so a node dragged right or down stays visible.
+      const width = Math.max(Number(canvas.getAttribute("width")) || 0, node.x + NODE_WIDTH + 40);
+      const height = Math.max(Number(canvas.getAttribute("height")) || 0, node.y + NODE_HEIGHT + 20);
+      canvas.setAttribute("width", width);
+      canvas.setAttribute("height", height);
+      canvas.setAttribute("viewBox", `0 0 ${width} ${height}`);
+      updateDropTarget(moveEvent.clientX, moveEvent.clientY, moveEvent.altKey);
+    };
+
+    const onModifierKey = (keyEvent) => {
+      if (!dragging || keyEvent.key !== "Alt") return;
+      keyEvent.preventDefault();
+      updateDropTarget(lastClientX, lastClientY, keyEvent.altKey);
+    };
+
+    const finish = (upEvent) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      window.removeEventListener("keydown", onModifierKey);
+      window.removeEventListener("keyup", onModifierKey);
+      if (!dragging) return;
+      element.classList.remove("dragging");
+      setDropHighlight(null);
+      this.suppressClick = true;
+      setTimeout(() => (this.suppressClick = false), 0);
+
+      if (upEvent && upEvent.type === "pointerup" && this.onMoveSession) {
+        const rawTarget = hitDropTarget(upEvent.clientX, upEvent.clientY);
+        const action = resolveNodeDropAction(node, rawTarget, {
+          altKey: Boolean(upEvent.altKey),
+          nodeById: this.nodeById,
+        });
+        if (action) {
+          node.x = originX;
+          node.y = originY;
+          syncGeometry();
+          if (originCanvasWidth && originCanvasHeight) {
+            canvas.setAttribute("width", originCanvasWidth);
+            canvas.setAttribute("height", originCanvasHeight);
+            canvas.setAttribute("viewBox", `0 0 ${originCanvasWidth} ${originCanvasHeight}`);
+          }
+          if (Object.prototype.hasOwnProperty.call(this.positions, node.id)) {
+            delete this.positions[node.id];
+            savePositions(this.positions);
+          }
+          this.onMoveSession(action.sessionId, action.params);
+          return;
+        }
+      }
+
+      this.positions[node.id] = { x: Math.round(node.x), y: Math.round(node.y) };
+      savePositions(this.positions);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+    window.addEventListener("keydown", onModifierKey);
+    window.addEventListener("keyup", onModifierKey);
+  }
+
+  resetButton() {
+    const button = h("button", { type: "button", class: "chip", title: "Forget dragged positions", text: "reset layout" });
+    button.addEventListener("click", () => this.resetLayout());
+    return button;
+  }
+
+  resetLayout() {
+    this.positions = {};
+    savePositions(this.positions);
+    this.paint();
+  }
+
   // Rubber-band line from a node's output handle; dropping it on another
   // node (in any project group) asks the host to connect the two.
   startConnectDrag(event, canvas, node) {
+    if (event.button !== 0) return;
     event.preventDefault();
     event.stopPropagation();
     const toLocal = (clientX, clientY) => {
@@ -511,11 +951,135 @@ export class GraphView {
       if (dropped) {
         this.suppressClick = true;
         setTimeout(() => (this.suppressClick = false), 0);
-        this.onConnect(node.id, dropped.getAttribute("data-session-id"));
+        const toId = dropped.getAttribute("data-session-id");
+        const toNode = this.nodeById.get(toId) || {
+          id: toId,
+          title: toId,
+          ports: { in: [], out: [] },
+        };
+        this.openConnectPicker(node, toNode, {
+          clientX: upEvent.clientX,
+          clientY: upEvent.clientY,
+          anchor: dropped,
+        });
       }
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", finish);
     window.addEventListener("pointercancel", finish);
+  }
+
+  closeConnectPicker() {
+    if (this.closePicker) {
+      const cleanup = this.closePicker;
+      this.closePicker = null;
+      cleanup();
+    }
+  }
+
+  // Small floating popover shown on drag-connection drop so the user can pick
+  // the source output port and target input port before calling onConnect.
+  openConnectPicker(fromNode, toNode, { clientX, clientY, anchor = null } = {}) {
+    this.closeConnectPicker();
+    if (!this.onConnect || !fromNode || !toNode) return;
+    const { fromPorts, toPorts, defaultFromPort, defaultToPort } = connectionPortOptions(
+      fromNode,
+      toNode,
+    );
+    const fromSelect = h(
+      "select",
+      { class: "select", name: "fromPort", "aria-label": "Source output port" },
+      fromPorts.map((port) =>
+        h("option", {
+          value: port.value,
+          text: port.label,
+          selected: port.value === defaultFromPort,
+          title: port.description || null,
+        }),
+      ),
+    );
+    const toSelect = h(
+      "select",
+      { class: "select", name: "toPort", "aria-label": "Target input port" },
+      toPorts.map((port) =>
+        h("option", {
+          value: port.value,
+          text: port.label,
+          selected: port.value === defaultToPort,
+          title: port.description || null,
+        }),
+      ),
+    );
+    const cancelBtn = h("button", { type: "button", class: "ghost small", text: "Cancel" });
+    const connectBtn = h("button", { type: "submit", class: "primary small", text: "Connect" });
+    const picker = h(
+      "form",
+      {
+        class: "graph-port-picker",
+        role: "dialog",
+        "aria-label": `Connect ${fromNode.title} to ${toNode.title}`,
+      },
+      h(
+        "div",
+        {
+          class: "graph-port-picker-head",
+          title: `${fromNode.title} → ${toNode.title}`,
+          text: `${fromNode.title} → ${toNode.title}`,
+        },
+      ),
+      h(
+        "label",
+        { class: "field" },
+        h("span", { class: "field-label", text: "From (out)" }),
+        fromSelect,
+      ),
+      h(
+        "label",
+        { class: "field" },
+        h("span", { class: "field-label", text: "To (in)" }),
+        toSelect,
+      ),
+      h("div", { class: "graph-port-picker-actions" }, cancelBtn, connectBtn),
+    );
+
+    const host = document.body || this.container;
+    host.append(picker);
+
+    const rect = anchor?.getBoundingClientRect ? anchor.getBoundingClientRect() : null;
+    const rawLeft = Number.isFinite(clientX) ? clientX + 8 : (rect ? rect.left : 16);
+    const rawTop = Number.isFinite(clientY) ? clientY + 8 : (rect ? rect.bottom + 4 : 16);
+    const width = picker.offsetWidth || 248;
+    const height = picker.offsetHeight || 170;
+    const maxLeft = Math.max(8, (window.innerWidth || 800) - width - 8);
+    const maxTop = Math.max(8, (window.innerHeight || 600) - height - 8);
+    picker.style.left = `${Math.round(Math.min(Math.max(8, rawLeft), maxLeft))}px`;
+    picker.style.top = `${Math.round(Math.min(Math.max(8, rawTop), maxTop))}px`;
+
+    const onPointerDown = (event) => {
+      if (!picker.contains(event.target)) this.closeConnectPicker();
+    };
+    const onKeyDown = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeConnectPicker();
+      }
+    };
+    this.closePicker = () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      picker.remove();
+    };
+    cancelBtn.addEventListener("click", () => this.closeConnectPicker());
+    picker.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const fromPort = fromSelect.value;
+      const toPort = toSelect.value;
+      this.closeConnectPicker();
+      this.onConnect(fromNode.id, toNode.id, { fromPort, toPort });
+    });
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    fromSelect.focus();
   }
 }

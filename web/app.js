@@ -20,7 +20,7 @@ import { ChatView } from "./js/chat.js";
 import { SessionsView } from "./js/sessions.js";
 import { TasksView } from "./js/tasks.js";
 import { ResourcesView } from "./js/resources.js";
-import { GraphView } from "./js/graph-view.js";
+import { GraphView, buildConnectParams } from "./js/graph-view.js";
 import { createPtyPanel } from "./js/pty.js";
 import { createPaneController } from "./js/splitters.js";
 import { openMenu } from "./js/menu.js";
@@ -730,7 +730,10 @@ function openWorkspaceMenu(anchor) {
 function requestWorkspaceSwitch(path = "", { create = false } = {}) {
   if (rpc.available) {
     return rpc
-      .request("gui.workspace.open", { create })
+      .request("gui.workspace.open", {
+        create,
+        initialDir: state.workspace?.workspace || "",
+      })
       .then((result) => {
         if (result && result.opened) {
           showToast(`Opening Workspace ${result.path || path}…`, { kind: "info" });
@@ -3396,9 +3399,6 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       }
     }
 
-    return h(
-      "div",
-      { class: "catalog-provider-row" },
     // Remove (hide) a provider from the session provider pickers, or put it
     // back. The catalog data and any saved key are left alone.
     const listHidden = Boolean(providerEntryById(provider.id)?.hidden);
@@ -3426,6 +3426,9 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       ),
     );
 
+    return h(
+      "div",
+      { class: "catalog-provider-row" },
       h(
         "div",
         { class: "catalog-provider-head" },
@@ -3901,7 +3904,6 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     subtitle: current.apiKeyResolved
       ? "API key is currently resolved."
       : "API key is not resolved yet — set a reference or paste a key.",
-    width: "min(980px, 94vw)",
     className: "settings-modal",
     body,
     onClose: () => unsubscribeCatalogProgress(),
@@ -5409,10 +5411,11 @@ const resourcesView = new ResourcesView({
 const graphView = new GraphView({
   container: $("graph-view"),
   onSelectSession: (id) => selectSession(id),
-  onConnect: (fromSession, toSession) =>
-    runAction("session.connect", { fromSession, toSession, approved: true }),
+  onSessionMenu: (session, anchor) => sessionMenu(session, anchor),
+  onConnect: (fromSession, toSession, ports) =>
+    runAction("session.connect", buildConnectParams(fromSession, toSession, ports)),
   onDisconnect: (edge, event) => editGraphEdge(edge, event?.target),
-
+  onMoveSession: (sessionId, target) => moveSession(sessionId, target),
 });
 
 const ptyPanel = createPtyPanel($("pty-host"), {

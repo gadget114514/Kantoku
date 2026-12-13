@@ -145,7 +145,7 @@ std::string generate_session_title(llm::ILlmProvider& provider,
   llm::LlmMessage message;
   message.role = "user";
   // Keep the request small: the opening of the prompt is enough to name it.
-  message.content = prompt.size() > 4000 ? prompt.substr(0, 4000) : prompt;
+  message.content = platform::truncate_utf8_bytes(prompt, 4000);
   request.messages.push_back(std::move(message));
   std::string text;
   provider.stream(

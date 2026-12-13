@@ -765,6 +765,8 @@ export function installDemoBridge() {
           }
           if (params.parentSessionId !== undefined) {
             session.parentSessionId = params.parentSessionId;
+            const parent = sessions.find((item) => item.sessionId === params.parentSessionId);
+            if (parent) session.projectId = parent.projectId;
           }
         }
         return { ok: true, sessionId: params.sessionId, data: {} };

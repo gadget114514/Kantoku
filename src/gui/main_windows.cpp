@@ -364,58 +364,62 @@ std::optional<std::string> handle_gui_async_message(
 
     const std::filesystem::path cfg_path =
         dispatcher.data_dir() / "config.json";
-    nlohmann::json doc = nlohmann::json::object();
-    std::error_code io_err;
-    if (std::filesystem::exists(cfg_path, io_err)) {
-      std::ifstream in(cfg_path, std::ios::binary);
-      if (in) {
-        auto parsed = nlohmann::json::parse(in, nullptr, false);
-        if (parsed.is_object()) {
-          doc = std::move(parsed);
+    {
+      std::lock_guard<std::mutex> cfg_guard(
+          kantoku::platform::config_file_mutex());
+      nlohmann::json doc = nlohmann::json::object();
+      std::error_code io_err;
+      if (std::filesystem::exists(cfg_path, io_err)) {
+        std::ifstream in(cfg_path, std::ios::binary);
+        if (in) {
+          auto parsed = nlohmann::json::parse(in, nullptr, false);
+          if (parsed.is_object()) {
+            doc = std::move(parsed);
+          }
         }
       }
-    }
 
-    nlohmann::json provider_node =
-        doc.contains("provider") && doc["provider"].is_object()
-            ? doc["provider"]
-            : nlohmann::json::object();
-    provider_node["kind"] = kind;
-    if (!base_url.empty()) {
-      provider_node["baseUrl"] = base_url;
-    } else {
-      provider_node.erase("baseUrl");
-    }
-    if (!model.empty()) {
-      provider_node["model"] = model;
-      doc["model"] = model;
-    }
-    if (!raw_key.empty()) {
-      kantoku::secrets::KeyStore key_store;
-      kantoku::secrets::ProviderSecrets provider_secrets(key_store);
-      const kantoku::secrets::ProviderKeySave saved =
-          provider_secrets.save_key(kind, raw_key);
-      if (!saved.ok) {
-        reply_error(-32000,
-                    saved.error.empty() ? "failed to store API key"
-                                        : saved.error);
+      nlohmann::json provider_node =
+          doc.contains("provider") && doc["provider"].is_object()
+              ? doc["provider"]
+              : nlohmann::json::object();
+      provider_node["kind"] = kind;
+      if (!base_url.empty()) {
+        provider_node["baseUrl"] = base_url;
+      } else {
+        provider_node.erase("baseUrl");
+      }
+      if (!model.empty()) {
+        provider_node["model"] = model;
+        doc["model"] = model;
+      }
+      if (!raw_key.empty()) {
+        kantoku::secrets::KeyStore key_store;
+        kantoku::secrets::ProviderSecrets provider_secrets(key_store);
+        const kantoku::secrets::ProviderKeySave saved =
+            provider_secrets.save_key(kind, raw_key);
+        if (!saved.ok) {
+          reply_error(-32000,
+                      saved.error.empty() ? "failed to store API key"
+                                          : saved.error);
+          return reply;
+        }
+        if (!saved.api_key_spec.empty()) {
+          provider_node["apiKeySpec"] = saved.api_key_spec;
+        }
+      }
+      doc["provider"] = std::move(provider_node);
+      if (params.contains("autoTitle") && params["autoTitle"].is_boolean()) {
+        doc["autoTitle"] = params["autoTitle"].get<bool>();
+      }
+
+      std::string write_err;
+      if (!kantoku::platform::write_file_atomic(cfg_path, doc.dump(2) + "\n",
+                                                &write_err)) {
+        reply_error(-32000, write_err.empty() ? "failed to write config.json"
+                                              : write_err);
         return reply;
       }
-      if (!saved.api_key_spec.empty()) {
-        provider_node["apiKeySpec"] = saved.api_key_spec;
-      }
-    }
-    doc["provider"] = std::move(provider_node);
-    if (params.contains("autoTitle") && params["autoTitle"].is_boolean()) {
-      doc["autoTitle"] = params["autoTitle"].get<bool>();
-    }
-
-    std::string write_err;
-    if (!kantoku::platform::write_file_atomic(cfg_path, doc.dump(2) + "\n",
-                                              &write_err)) {
-      reply_error(-32000, write_err.empty() ? "failed to write config.json"
-                                            : write_err);
-      return reply;
     }
 
     const auto reloaded =
@@ -669,8 +673,10 @@ std::optional<std::string> handle_gui_async_message(
       return reply;
     }
     const bool in_workspace =
-        path_is_within_root(dispatcher.workspace(), base_dir) ||
-        path_is_within_root(dispatcher.data_dir().parent_path(), base_dir);
+        (path_is_within_root(dispatcher.workspace(), base_dir) &&
+         path_is_within_root(dispatcher.workspace(), claude_path)) ||
+        (path_is_within_root(dispatcher.data_dir().parent_path(), base_dir) &&
+         path_is_within_root(dispatcher.data_dir().parent_path(), claude_path));
     if (!in_workspace) {
       nlohmann::json response = {
           {"jsonrpc", "2.0"},
@@ -692,7 +698,7 @@ std::optional<std::string> handle_gui_async_message(
         buf << in.rdbuf();
         content = buf.str();
         if (content.size() > 16384) {
-          content.resize(16384);
+          content = kantoku::platform::truncate_utf8_bytes(content, 16384);
           content += "\n... [truncated]";
         }
         found = true;
@@ -783,9 +789,15 @@ bool handle_gui_dialog_message(const std::string& message, HWND hwnd,
   }
 
   const bool create_mode = params.value("create", false);
+  const std::filesystem::path workspace_initial_dir =
+      params.contains("initialDir") && params["initialDir"].is_string()
+          ? kantoku::platform::path_from_utf8(
+                params["initialDir"].get<std::string>())
+          : std::filesystem::path{};
 
   const std::filesystem::path chosen = pick_folder_dialog(
-      hwnd, create_mode ? L"New Workspace folder" : L"Open Workspace folder");
+      hwnd, create_mode ? L"New Workspace folder" : L"Open Workspace folder",
+      workspace_initial_dir);
 
   nlohmann::json response = {{"jsonrpc", "2.0"}, {"id", id}};
   if (chosen.empty()) {
