@@ -1806,6 +1806,11 @@ function renderActivity() {
       : t("chat.activity.title.idle", "The agent is idle in this session");
   }
 
+  const progress = $("chat-progress");
+  if (progress) {
+    progress.hidden = !running;
+  }
+
   const interrupt = $("interrupt-button");
   if (interrupt) {
     interrupt.hidden = !running;

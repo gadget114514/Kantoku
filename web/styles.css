@@ -1109,6 +1109,36 @@ button.tiny:hover {
   color: var(--text);
 }
 
+/* Indeterminate activity bar: visible while the active session's LLM is
+   working, including long tool calls where no tokens are arriving. */
+.chat-progress {
+  flex: none;
+  height: 2px;
+  overflow: hidden;
+  background: transparent;
+}
+
+.chat-progress[hidden] {
+  display: none;
+}
+
+.chat-progress span {
+  display: block;
+  width: 34%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  animation: kantoku-progress 1.1s ease-in-out infinite;
+}
+
+@keyframes kantoku-progress {
+  from {
+    transform: translateX(-120%);
+  }
+  to {
+    transform: translateX(340%);
+  }
+}
+
 .chat-meta {
   margin-left: auto;
   color: var(--faint);
@@ -1312,6 +1342,13 @@ button.tiny:hover {
 .streaming-chip {
   color: var(--accent);
   border-color: rgb(110 168 254 / 35%);
+  animation: kantoku-streaming-pulse 1.3s ease-in-out infinite;
+}
+
+@keyframes kantoku-streaming-pulse {
+  50% {
+    opacity: 0.45;
+  }
 }
 
 .chip.status-completed {
