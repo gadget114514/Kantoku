@@ -88,12 +88,32 @@ tools::ToolRegistry without_tool(const tools::ToolRegistry& source,
   return filtered;
 }
 
-// Readonly mode: also drop shell tools that could modify files indirectly.
+// Readonly mode: drop every tool that can modify files, spawn processes or
+// publish/mutate session or MCP state.
 tools::ToolRegistry without_mutating_tools(const tools::ToolRegistry& source) {
   tools::ToolRegistry filtered;
   for (const auto& tool : source.tools()) {
     if (tool.name == "write" || tool.name == "edit" ||
-        tool.name == "bash" || tool.name == "exec") {
+        tool.name == "bash" || tool.name == "exec" ||
+        tool.name == "comfyui" || tool.name == "session" ||
+        tool.name == "mcp") {
+      continue;
+    }
+    filtered.add(tool);
+  }
+  return filtered;
+}
+
+// Plan mode: write/edit are still allowed but confined to the plan folder.
+// Shell execution and other side-effect tools could escape that scope, so they
+// are removed as well.
+tools::ToolRegistry without_shell_and_side_effects(
+    const tools::ToolRegistry& source) {
+  tools::ToolRegistry filtered;
+  for (const auto& tool : source.tools()) {
+    if (tool.name == "bash" || tool.name == "exec" ||
+        tool.name == "comfyui" || tool.name == "session" ||
+        tool.name == "mcp") {
       continue;
     }
     filtered.add(tool);
@@ -353,14 +373,16 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
         resolved->permissions.write_scope_empty) {
       run_tools = without_write_tools(run_tools);
     }
-    if (session_mode == "readonly") {
-      run_tools = without_mutating_tools(run_tools);
-    }
     effective_config.compaction.trigger_ratio =
         resolved->compaction.trigger_ratio;
     effective_config.compaction.keep_recent_messages =
         resolved->compaction.keep_recent_messages;
     effective_config.compaction.harness_scoped = true;
+  }
+  if (session_mode == "readonly") {
+    run_tools = without_mutating_tools(run_tools);
+  } else if (session_mode == "plan") {
+    run_tools = without_shell_and_side_effects(run_tools);
   }
 
   agent::AgentRunOptions run_options;

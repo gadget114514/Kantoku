@@ -68,7 +68,7 @@ void enable_binary_stdio() {
 int run_rpc_mode(const std::string& data_dir_arg,
                  const std::string& workspace_arg,
                  const std::string& model_override,
-                 const std::string& session_selector) {
+                 const std::string& session_selector, bool trust_workspace) {
   enable_binary_stdio();
 
   const std::filesystem::path data_dir =
@@ -90,10 +90,11 @@ int run_rpc_mode(const std::string& data_dir_arg,
   agent::AgentConfig config = loaded.ok ? loaded.config
                                         : agent::default_agent_config(data_dir);
   std::string config_error = loaded.ok ? std::string() : loaded.error;
+  const bool workspace_trusted = config.trust_workspace || trust_workspace;
 
   std::vector<std::string> harness_errors;
   harness::HarnessRegistry harness_registry = harness::HarnessRegistry::load(
-      {data_dir, workspace, true}, &harness_errors);
+      {data_dir, workspace, workspace_trusted}, &harness_errors);
 
   std::unique_ptr<platform::IHttpClient> http;
   std::shared_ptr<llm::ILlmProvider> provider;
@@ -159,7 +160,7 @@ int run_rpc_mode(const std::string& data_dir_arg,
   mcp_options.user_config_dir = platform::resolve_config_dir();
   mcp_options.workspace = workspace;
   mcp_options.data_dir = data_dir;
-  mcp_options.workspace_trusted = true;
+  mcp_options.workspace_trusted = workspace_trusted;
   mcp::McpManager mcp_manager(mcp_options);
   mcp::register_mcp_tools(tool_registry, mcp_manager);
 
@@ -182,6 +183,7 @@ int run_rpc_mode(const std::string& data_dir_arg,
   }
   options.mcp = &mcp_manager;
   options.recall = recall.get();
+  options.workspace_trusted = workspace_trusted;
   options.harness_registry = harness_registry;
   rpc::RpcDispatcher dispatcher(options);
 

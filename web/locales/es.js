@@ -563,4 +563,6 @@ export default {
   "settings.proxy.mode.anthropic": "Compatible con Anthropic (/v1/messages)",
   "settings.proxy.bind": "Endpoint local (solo 127.0.0.1)",
   "settings.proxy.stats": "Solicitudes: {total} (ok: {ok}, fallidas: {failed}, alternativas: {fallbacks}){last}{error}",
+  "settings.trustWorkspace": "Confiar en servidores MCP y anulaciones de harness locales del espacio",
+  "settings.trustWorkspace.hint": "Carga .kantoku/mcp.json y .kantoku/harnesses/*.json del espacio actual. Desactivado por defecto; se aplica al reiniciar o cambiar de espacio.",
 };

@@ -1,9 +1,11 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -121,6 +123,14 @@ class LlmProxyServer {
   std::atomic<int> bound_port_{0};
   std::uintptr_t listen_socket_ = static_cast<std::uintptr_t>(-1);
   std::thread accept_thread_;
+
+  // Tracks detached client handlers so stop()/the destructor cannot return
+  // while a handler still touches this object, and so shutdown can interrupt
+  // blocking recv/send calls.
+  std::mutex clients_mutex_;
+  std::condition_variable clients_cv_;
+  std::set<std::uintptr_t> client_sockets_;
+  std::size_t active_clients_ = 0;
 };
 
 }  // namespace kantoku::proxy

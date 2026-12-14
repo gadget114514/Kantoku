@@ -26,12 +26,19 @@
 namespace kantoku::proxy {
 namespace {
 
+constexpr std::size_t kMaxConcurrentClients = 64;
+
 #ifdef _WIN32
 using NativeSocket = SOCKET;
 constexpr NativeSocket kInvalidSocket = INVALID_SOCKET;
 void close_native_socket(NativeSocket s) {
   if (s != kInvalidSocket) {
     ::closesocket(s);
+  }
+}
+void shutdown_native_socket(NativeSocket s) {
+  if (s != kInvalidSocket) {
+    ::shutdown(s, SD_BOTH);
   }
 }
 bool ensure_winsock_initialized() {
@@ -47,6 +54,11 @@ constexpr NativeSocket kInvalidSocket = -1;
 void close_native_socket(NativeSocket s) {
   if (s >= 0) {
     ::close(s);
+  }
+}
+void shutdown_native_socket(NativeSocket s) {
+  if (s >= 0) {
+    ::shutdown(s, SHUT_RDWR);
   }
 }
 bool ensure_winsock_initialized() { return true; }
@@ -663,6 +675,16 @@ void LlmProxyServer::stop() {
   if (accept_thread_.joinable()) {
     accept_thread_.join();
   }
+  // No new clients can be accepted now. Interrupt every active handler and
+  // wait for it to finish so this object can be destroyed safely.
+  {
+    std::unique_lock<std::mutex> lock(clients_mutex_);
+    for (const auto raw : client_sockets_) {
+      shutdown_native_socket(static_cast<NativeSocket>(raw));
+    }
+    clients_cv_.wait(lock, [this] { return active_clients_ == 0; });
+    client_sockets_.clear();
+  }
   running_.store(false);
   bound_port_.store(0);
 }
@@ -715,9 +737,24 @@ void LlmProxyServer::accept_loop() {
       if (stop_requested_.load()) break;
       continue;
     }
-    std::thread(&LlmProxyServer::handle_client, this,
-                static_cast<std::uintptr_t>(client))
-        .detach();
+    {
+      std::lock_guard<std::mutex> lock(clients_mutex_);
+      if (active_clients_ >= kMaxConcurrentClients) {
+        close_native_socket(client);
+        continue;
+      }
+      ++active_clients_;
+      client_sockets_.insert(static_cast<std::uintptr_t>(client));
+    }
+    std::thread([this, client] {
+      handle_client(static_cast<std::uintptr_t>(client));
+      {
+        std::lock_guard<std::mutex> lock(clients_mutex_);
+        client_sockets_.erase(static_cast<std::uintptr_t>(client));
+        --active_clients_;
+      }
+      clients_cv_.notify_all();
+    }).detach();
   }
 }
 

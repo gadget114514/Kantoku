@@ -114,13 +114,13 @@ std::string url_encode(std::string_view value) {
 }
 
 bool path_within(const fs::path& root, const fs::path& candidate) {
-  std::error_code ec;
-  const fs::path canonical_root = fs::weakly_canonical(root, ec);
-  if (ec) {
+  const fs::path canonical_root = platform::canonicalize_for_security(root);
+  if (canonical_root.empty()) {
     return false;
   }
-  const fs::path canonical_candidate = fs::weakly_canonical(candidate, ec);
-  if (ec) {
+  const fs::path canonical_candidate =
+      platform::canonicalize_for_security(candidate);
+  if (canonical_candidate.empty()) {
     return false;
   }
   std::string root_text = lower(platform::path_to_utf8(canonical_root));
@@ -428,6 +428,7 @@ std::string configured_base_url(const ToolContext& context) {
     return {};
   }
   const fs::path path = context.data_dir / "config.json";
+  std::lock_guard<std::mutex> guard(platform::config_file_mutex());
   std::ifstream stream(path, std::ios::binary);
   if (!stream) {
     return {};

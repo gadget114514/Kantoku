@@ -69,6 +69,9 @@ struct RpcDispatcherOptions {
   // Default session used when a request omits sessionId.
   std::string session_id;
   std::string model;
+  // Allow loading workspace-local MCP servers and harness overrides. Off by
+  // default: a cloned repository must be trusted explicitly.
+  bool workspace_trusted = false;
   mcp::McpManager* mcp = nullptr;
   recall::RecallService* recall = nullptr;
   // Optional externally owned gate; the dispatcher owns one when null.

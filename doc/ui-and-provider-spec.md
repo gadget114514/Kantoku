@@ -60,6 +60,8 @@
     - `Session folders` / `Session mode` / `Attached files` / `Session info` / `Timestamp` / `CLAUDE.md` / `Custom auto-sent text`
 - **タブ 3：File Permissions（全体設定）**
   - ワークスペース全体に対する読み取り・書き込み・拒否フォルダを遅延ロード式ツリービューで設定し、`gui-state.json`（`globalPermissions`）へ保存する。
+- **Display タブ**
+  - UI 言語、チャット表示、ComfyUI ツールの有効化、および **ワークスペース内の MCP サーバー／ハーネス上書きを信頼するか**（`config.json` の `trustWorkspace`、既定オフ）を設定する。信頼は再起動またはワークスペース切り替え時に反映される。
 - **プロジェクト設定（Project Settings…）**
   - 左ペインのプロジェクトメニューから `Project Settings…` を開き、プロジェクト単位のタイトルとフォルダ単位 Read/Write/Deny 権限を `gui-state.json`（`projectSettings`）へ保存する。
 

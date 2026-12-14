@@ -123,6 +123,7 @@
     {
       "name": "role separation: custom harness extends design with read-only permissions",
       "kind": "rpc",
+      "trustWorkspace": true,
       "fixture": {
         ".kantoku/harnesses/reviewer.json": {
           "schema_version": 1,

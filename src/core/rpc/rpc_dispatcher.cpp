@@ -762,7 +762,8 @@ RpcDispatcher::RpcDispatcher(RpcDispatcherOptions options)
 
   if (harness_registry_.size() == 0) {
     harness_registry_ = harness::HarnessRegistry::load(
-        {options_.data_dir, options_.workspace, true}, &harness_errors_);
+        {options_.data_dir, options_.workspace, options_.workspace_trusted},
+        &harness_errors_);
   }
 
   std::string error;

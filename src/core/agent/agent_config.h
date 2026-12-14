@@ -80,6 +80,10 @@ struct AgentConfig {
   // Exposes the local ComfyUI image tool. config.json: "comfyuiEnabled": true.
   // Off by default.
   bool comfyui_enabled = false;
+  // Load workspace-local .kantoku/mcp.json and .kantoku/harnesses/*.json.
+  // config.json: "trustWorkspace": true. Off by default so a cloned
+  // repository cannot add MCP servers or harness overrides silently.
+  bool trust_workspace = false;
   int max_turns = 0;
 };
 

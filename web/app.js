@@ -4028,6 +4028,17 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       "Exposes the comfyui tool for the native ComfyUI API. Off by default.",
     ),
   );
+  const chkTrustWorkspace = mkCheck(
+    t(
+      "settings.trustWorkspace",
+      "Trust workspace-local MCP servers and harness overrides",
+    ),
+    current.trustWorkspace === true,
+    t(
+      "settings.trustWorkspace.hint",
+      "Loads .kantoku/mcp.json and .kantoku/harnesses/*.json from the current workspace. Off by default; apply on restart or workspace switch.",
+    ),
+  );
   const chkFolders = mkCheck("Session folders ([Session folders])", autoCfg.includeWorkspaceFolders);
   const chkMode = mkCheck("Session harness & Design writable folder ([Session harness])", autoCfg.includeMode);
   const chkAttach = mkCheck("Attached file paths ([Attached files])", autoCfg.includeAttachments);
@@ -5604,6 +5615,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     { class: "modal-form", hidden: true },
     h("div", { class: "field" }, h("label", { class: "field-label", text: t("settings.language", "UI Language") }), langSelect),
     chkComfyui.node,
+    chkTrustWorkspace.node,
     h(
       "div",
       { class: "field" },
@@ -5729,6 +5741,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
               apiKeyInput: keyInput.value.trim(),
               autoTitle: chkAutoTitle.input.checked,
               comfyuiEnabled: chkComfyui.input.checked,
+              trustWorkspace: chkTrustWorkspace.input.checked,
             });
             state.providerConfig = saved;
             if (state.workspace) {

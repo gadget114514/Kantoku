@@ -337,6 +337,8 @@ def run_rpc_case(case, cli_exe, work_root, verbose):
         "--dir",
         workspace,
     ]
+    if case.get("trustWorkspace"):
+        argv.append("--trust-workspace")
     if verbose:
         print("    $ " + " ".join(argv))
     process = RpcProcess(argv, cwd=workspace, env=env)

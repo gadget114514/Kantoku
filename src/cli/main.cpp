@@ -77,6 +77,7 @@ void print_usage() {
          "      --model <model>     Override the supervisor model\n"
          "      --data-dir [dir]    Use <dir>/.kantoku as the data directory\n"
          "      --dir [workspace]   Workspace root (data dir is <workspace>/.kantoku)\n"
+         "      --trust-workspace   Load workspace .kantoku/mcp.json and harnesses\n"
          "      --demo              Seed the TUI with example content\n"
          "      --max-turns <n>     Maximum LLM calls for this run\n"
          "      --confirm-plan      Ask before creating planned sessions\n"
@@ -1091,6 +1092,7 @@ int main(int argc, char** argv) {
   bool tui_mode = false;
   bool demo_mode = false;
   bool confirm_plan = false;
+  bool trust_workspace = false;
   std::string mode;
 
   for (std::size_t i = 0; i < args.size(); ++i) {
@@ -1118,6 +1120,11 @@ int main(int argc, char** argv) {
 
     if (arg == "--demo") {
       demo_mode = true;
+      continue;
+    }
+
+    if (arg == "--trust-workspace") {
+      trust_workspace = true;
       continue;
     }
 
@@ -1267,7 +1274,7 @@ int main(int argc, char** argv) {
   if (!mode.empty()) {
     if (mode == "rpc") {
       return kantoku::cli::run_rpc_mode(data_dir_arg, workspace_arg, model,
-                                       session_selector);
+                                       session_selector, trust_workspace);
     }
     std::cerr << "unknown mode: " << mode << " (supported: rpc)\n";
     return 2;
