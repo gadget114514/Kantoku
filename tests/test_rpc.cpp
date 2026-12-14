@@ -584,6 +584,135 @@ void test_sessions(rpc::RpcDispatcher& dispatcher, RpcClient& client) {
   CHECK(error_envelope.contains("error"));
 }
 
+void test_session_io_regression(rpc::RpcDispatcher& dispatcher,
+                                RpcClient& client) {
+  const json producer = result_of(client.call(
+      "session.create", {{"purpose", "io producer"}}));
+  const json consumer = result_of(client.call(
+      "session.create", {{"purpose", "io consumer"}}));
+  const std::string producer_id = producer.value("sessionId", std::string());
+  const std::string consumer_id = consumer.value("sessionId", std::string());
+  CHECK(!producer_id.empty());
+  CHECK(!consumer_id.empty());
+
+  // --- input: session.send -> session.read(session_input) + port.list -----
+  const json sent = result_of(client.call(
+      "session.send",
+      {{"sessionId", consumer_id}, {"message", "IO-INPUT-MESSAGE"}}));
+  CHECK(sent.value("ok", false));
+
+  const json input_read = result_of(client.call(
+      "session.read",
+      {{"sessionId", consumer_id},
+       {"types", json::array({"session_input"})}}));
+  bool saw_input = false;
+  for (const auto& entry : input_read.at("entries")) {
+    const std::string content = entry.value("content", std::string());
+    if (content.find("IO-INPUT-MESSAGE") != std::string::npos) {
+      CHECK_EQ(entry.value("port", std::string()),
+               std::string("in.instructions"));
+      saw_input = true;
+    }
+  }
+  CHECK(saw_input);
+
+  const json consumer_ports =
+      result_of(client.call("port.list", {{"sessionId", consumer_id}}));
+  CHECK(consumer_ports.at("inValues").contains("instructions"));
+  const json& instructions = consumer_ports.at("inValues").at("instructions");
+  CHECK(instructions.is_array());
+  CHECK(!instructions.empty());
+  CHECK_EQ(instructions.back().value("value", std::string()),
+           std::string("IO-INPUT-MESSAGE"));
+
+  // Connect before the first publish so the first delivery is a full value
+  // and the second publish is a diff.
+  result_of(client.call("session.connect",
+                        {{"fromSession", producer_id},
+                         {"toSession", consumer_id},
+                         {"fromPort", "summary"},
+                         {"toPort", "instructions"}}));
+
+  // --- output: publish -> session.output + port.list(outValues) -----------
+  const json first_publish = result_of(client.call(
+      "session.publish",
+      {{"sessionId", producer_id},
+       {"output",
+        {{"summary", "IO-OUTPUT-1"},
+         {"decisions",
+          json::array({{{"key", "io"}, {"summary", "first decision"}}})},
+         {"openIssues", "none"}}}}));
+  CHECK(first_publish.value("ok", false));
+  CHECK_EQ(first_publish.at("data").value("version", 0), 1);
+
+  const json first_output = result_of(
+      client.call("session.output", {{"sessionId", producer_id}}));
+  CHECK(first_output.value("found", false));
+  CHECK_EQ(first_output.value("version", 0), 1);
+  CHECK_EQ(first_output.at("output").value("summary", std::string()),
+           std::string("IO-OUTPUT-1"));
+
+  const json producer_ports =
+      result_of(client.call("port.list", {{"sessionId", producer_id}}));
+  CHECK(producer_ports.at("outValues").contains("summary"));
+  CHECK_EQ(producer_ports.at("outValues").at("summary").value("version", 0), 1);
+  CHECK_EQ(producer_ports.at("outValues").at("summary").at("value").get<std::string>(),
+           std::string("IO-OUTPUT-1"));
+
+  // --- output -> input delivery: second publish is a diff ----------------
+  const json second_publish = result_of(client.call(
+      "session.publish",
+      {{"sessionId", producer_id}, {"output", {{"summary", "IO-OUTPUT-2"}}}}));
+  CHECK(second_publish.value("ok", false));
+  CHECK_EQ(second_publish.at("data").value("version", 0), 2);
+
+  const json delivered = result_of(client.call(
+      "session.read",
+      {{"sessionId", consumer_id},
+       {"types", json::array({"session_input"})}}));
+  bool saw_delivery = false;
+  for (const auto& entry : delivered.at("entries")) {
+    const std::string content = entry.value("content", std::string());
+    if (content.find("IO-OUTPUT-2") == std::string::npos) {
+      continue;
+    }
+    CHECK_EQ(entry.value("fromSession", std::string()), producer_id);
+    CHECK_EQ(entry.value("port", std::string()), std::string("in.instructions"));
+    CHECK_EQ(entry.value("version", 0), 2);
+    CHECK(entry.value("diff", false));
+    saw_delivery = true;
+  }
+  CHECK(saw_delivery);
+
+  const json consumer_ports_after =
+      result_of(client.call("port.list", {{"sessionId", consumer_id}}));
+  const json& instructions_after =
+      consumer_ports_after.at("inValues").at("instructions");
+  bool saw_delivered_value = false;
+  for (const auto& item : instructions_after) {
+    if (item.value("fromSession", std::string()) == producer_id &&
+        item.value("version", 0) == 2) {
+      saw_delivered_value = true;
+    }
+  }
+  CHECK(saw_delivered_value);
+
+  const json second_output = result_of(
+      client.call("session.output", {{"sessionId", producer_id}}));
+  CHECK_EQ(second_output.value("version", 0), 2);
+  CHECK_EQ(second_output.at("output").value("summary", std::string()),
+           std::string("IO-OUTPUT-2"));
+
+  // A missing session must fail both input and output reads.
+  const json missing_input = client.call(
+      "session.read",
+      {{"sessionId", "sess_missing"}, {"types", json::array({"session_input"})}});
+  CHECK(error_code(missing_input) == -32001);
+  const json missing_output =
+      client.call("session.output", {{"sessionId", "sess_missing"}});
+  CHECK(error_code(missing_output) == -32001);
+}
+
 void test_tasks(rpc::RpcDispatcher& dispatcher, RpcClient& client) {
   const json first =
       result_of(client.call("task.create", {{"title", "first task"}}));
@@ -2052,6 +2181,7 @@ int main() {
     test_workspace_and_projects(dispatcher, client, ws);
 
     test_sessions(dispatcher, client);
+    test_session_io_regression(dispatcher, client);
 
     test_tasks(dispatcher, client);
 

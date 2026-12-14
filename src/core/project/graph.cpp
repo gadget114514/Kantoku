@@ -1159,7 +1159,7 @@ PublishOutcome WorkspaceGraph::publish(
     delivery.fromSession = from_session;
     delivery.fromPort = from_port;
     delivery.toSession = to_session;
-    delivery.toPort = to_def->name;
+    delivery.toPort = strip_direction(to_def->name);
     delivery.when = when;
     delivery.version = source_value.version;
     delivery.diff = prior_version > 0;
