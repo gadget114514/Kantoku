@@ -136,7 +136,7 @@
      - `edit`：ワークスペース内ファイルの一意一致テキスト置換（`oldText` → `newText`）
      - `bash`：ワークスペース内でのシェルコマンド実行（Windows は `powershell.exe -NoProfile -NonInteractive -Command` + UTF-8 出力変換、POSIX は `/bin/sh -c`、生ログ保存＋末尾優先投影）
      - `session`：`action: "publish"` で自セッションの構造化出力（`summary` / `decisions` / `artifacts` / `openIssues`、または `output.ports`）をセッショングラフへ publish し、接続先セッションへ配送・必要なら wake する。ポート検証・バージョン更新・差分配送は `SessionManager` の `publish_output` を再利用する
-     - `comfyui`：`action: "workflows"` で `misc/comfyui-workflows/` の workflow 一覧、`action: "generate"` で native ComfyUI API（`POST /prompt` → `/history/{id}` → `/view`）を実行し、生成画像を `out/comfyui/` に保存する（loopback URL のみ）
+     - `comfyui`：`action: "config"` で接続先 URL の取得／変更（`config.json` の `comfyuiBaseUrl`）、`action: "workflows"` で `misc/comfyui-workflows/` の workflow 一覧、`action: "generate"` で native ComfyUI API（`POST /prompt` → `/history/{id}` → `/view`）を実行し、生成画像を `out/comfyui/` に保存する（loopback URL のみ）
      - `mcp`：`action`（`list` / `enable` / `disable` / `register`）で MCP サーバーの登録・有効化・無効化・一覧取得を行う
 2. **MCP ツール登録（`src/gui/main_windows.cpp`）**
    - GUI 起動時に `McpManager`（`workspace_trusted = true`）を初期化し、`kantoku::mcp::register_mcp_tools(tool_registry, mcp_manager)` により `mcp` ツールおよび設定済み MCP サーバーの展開ツール群をエージェントへ登録する。

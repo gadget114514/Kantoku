@@ -44,6 +44,17 @@ ComfyUI は LLM provider ではなく、`comfyui` ツールで native API
 ```
 
 ```json
+{ "action": "config" }
+```
+
+```json
+{ "action": "config", "baseUrl": "http://127.0.0.1:8188" }
+```
+
+`action: "config"` で接続先を取得／変更できます（`config.json` の
+`comfyuiBaseUrl` に保存）。
+
+```json
 {
   "action": "generate",
   "prompt": "a red apple on a wooden table",

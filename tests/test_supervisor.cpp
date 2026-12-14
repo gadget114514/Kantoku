@@ -1009,11 +1009,23 @@ void test_comfyui_tool() {
 
   kantoku::tools::ToolContext context;
   context.workspace = root;
+  context.data_dir = root;
 
   const auto workflows =
       registry.invoke("comfyui", {{"action", "workflows"}}, context);
   CHECK(workflows.ok);
   CHECK(contains(workflows.content, "test"));
+
+  const auto configured = registry.invoke(
+      "comfyui",
+      {{"action", "config"}, {"baseUrl", "http://127.0.0.1:9999"}},
+      context);
+  CHECK(configured.ok);
+  CHECK(contains(configured.content, "9999"));
+  const auto read_config =
+      registry.invoke("comfyui", {{"action", "config"}}, context);
+  CHECK(read_config.ok);
+  CHECK(contains(read_config.content, "9999"));
 
   const auto generated = registry.invoke(
       "comfyui",
@@ -1028,6 +1040,7 @@ void test_comfyui_tool() {
   for (const auto& request : http.requests) {
     if (request.url.find("/prompt") != std::string::npos) {
       saw_prompt = true;
+      CHECK(request.url.find("127.0.0.1:9999") != std::string::npos);
       CHECK(contains(request.body, "a red apple"));
       CHECK(contains(request.body, "256"));
     }
@@ -1053,7 +1066,9 @@ void test_comfyui_tool() {
 
   const auto remote = registry.invoke(
       "comfyui",
-      {{"action", "workflows"}, {"baseUrl", "http://example.com"}},
+      {{"action", "generate"},
+       {"prompt", "remote"},
+       {"baseUrl", "http://example.com"}},
       context);
   CHECK(!remote.ok);
   CHECK_EQ(remote.error_class, std::string("invalid_arguments"));

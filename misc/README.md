@@ -17,6 +17,12 @@ Kantoku の `comfyui` ツールは、`prompt` / `negativePrompt` / `size` / `n` 
 { "action": "generate", "prompt": "a red apple", "workflow": "z-image-turbo" }
 ```
 
+接続先は `comfyui` ツールで変更できます（`config.json` の `comfyuiBaseUrl` に保存）。
+
+```json
+{ "action": "config", "baseUrl": "http://127.0.0.1:8188" }
+```
+
 生成画像は `out/comfyui/` に保存されます。`action: "workflows"` で利用できる
 ワークフロー一覧を確認できます。
 

@@ -7,6 +7,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -422,6 +423,58 @@ std::vector<nlohmann::json> workflow_list(const ToolContext& context) {
   return result;
 }
 
+std::string configured_base_url(const ToolContext& context) {
+  if (context.data_dir.empty()) {
+    return {};
+  }
+  const fs::path path = context.data_dir / "config.json";
+  std::ifstream stream(path, std::ios::binary);
+  if (!stream) {
+    return {};
+  }
+  const nlohmann::json document =
+      nlohmann::json::parse(stream, nullptr, false);
+  if (!document.is_object() || !document.contains("comfyuiBaseUrl") ||
+      !document.at("comfyuiBaseUrl").is_string()) {
+    return {};
+  }
+  return document.at("comfyuiBaseUrl").get<std::string>();
+}
+
+bool save_base_url(const ToolContext& context, const std::string& base_url,
+                   std::string* error) {
+  if (context.data_dir.empty()) {
+    if (error != nullptr) {
+      *error = "data directory is not configured";
+    }
+    return false;
+  }
+  std::error_code ec;
+  fs::create_directories(context.data_dir, ec);
+  const fs::path path = context.data_dir / "config.json";
+  std::lock_guard<std::mutex> guard(platform::config_file_mutex());
+  nlohmann::json document = nlohmann::json::object();
+  std::ifstream stream(path, std::ios::binary);
+  if (stream) {
+    const nlohmann::json parsed =
+        nlohmann::json::parse(stream, nullptr, false);
+    if (parsed.is_object()) {
+      document = parsed;
+    }
+  }
+  document["comfyuiBaseUrl"] = base_url;
+  std::string write_error;
+  if (!platform::write_file_atomic(path, document.dump(2) + "\n",
+                                   &write_error)) {
+    if (error != nullptr) {
+      *error = write_error.empty() ? "failed to write config.json"
+                                   : write_error;
+    }
+    return false;
+  }
+  return true;
+}
+
 ToolResult comfyui_action(const nlohmann::json& arguments,
                           const ToolContext& context,
                           const ComfyUiToolDeps& deps) {
@@ -434,14 +487,28 @@ ToolResult comfyui_action(const nlohmann::json& arguments,
                                "invalid_arguments");
   }
   const std::string action = string_field(arguments, "action", "generate");
-  std::string base_url =
-      string_field(arguments, "baseUrl", deps.default_base_url);
-  if (!is_loopback_url(base_url)) {
-    return ToolResult::failure(
-        "comfyui baseUrl must be a loopback URL (127.0.0.1 / localhost / [::1])",
-        "invalid_arguments");
+  if (action == "config") {
+    const std::string requested = string_field(arguments, "baseUrl");
+    std::string current = configured_base_url(context);
+    if (current.empty()) {
+      current = deps.default_base_url;
+    }
+    if (requested.empty()) {
+      return ToolResult::success(
+          nlohmann::json({{"ok", true}, {"baseUrl", current}}).dump(2));
+    }
+    if (!is_loopback_url(requested)) {
+      return ToolResult::failure(
+          "comfyui baseUrl must be a loopback URL (127.0.0.1 / localhost / [::1])",
+          "invalid_arguments");
+    }
+    std::string error;
+    if (!save_base_url(context, requested, &error)) {
+      return ToolResult::failure(error, "io_error");
+    }
+    return ToolResult::success(
+        nlohmann::json({{"ok", true}, {"baseUrl", requested}}).dump(2));
   }
-
   if (action == "workflows") {
     return ToolResult::success(
         nlohmann::json({{"ok", true},
@@ -451,7 +518,20 @@ ToolResult comfyui_action(const nlohmann::json& arguments,
   if (action != "generate") {
     return ToolResult::failure("unknown comfyui action: " + action,
                                "invalid_arguments",
-                               {"use action='workflows' or action='generate'"});
+                               {"use action='config', 'workflows' or 'generate'"});
+  }
+
+  std::string base_url = string_field(arguments, "baseUrl");
+  if (base_url.empty()) {
+    base_url = configured_base_url(context);
+  }
+  if (base_url.empty()) {
+    base_url = deps.default_base_url;
+  }
+  if (!is_loopback_url(base_url)) {
+    return ToolResult::failure(
+        "comfyui baseUrl must be a loopback URL (127.0.0.1 / localhost / [::1])",
+        "invalid_arguments");
   }
 
   const std::string prompt = string_field(arguments, "prompt");
@@ -707,15 +787,16 @@ std::vector<ToolDefinition> make_comfyui_tools(ComfyUiToolDeps deps) {
   comfyui.description =
       "Run a local ComfyUI workflow through the native API: POST /prompt, "
       "poll /history, download /view, and save images under out/comfyui. "
-      "action='workflows' lists the bundled API-format workflows; "
-      "action='generate' injects prompt/size/seed/steps/cfg/sampler into the "
-      "workflow. Only loopback base URLs are accepted.";
+      "action='config' gets or sets the ComfyUI base URL (persisted in "
+      "config.json); action='workflows' lists the bundled API-format "
+      "workflows; action='generate' injects prompt/size/seed/steps/cfg/"
+      "sampler into the workflow. Only loopback base URLs are accepted.";
   comfyui.parameters = {
       {"type", "object"},
       {"properties",
        {{"action",
          {{"type", "string"},
-          {"enum", nlohmann::json::array({"workflows", "generate"})},
+          {"enum", nlohmann::json::array({"config", "workflows", "generate"})},
           {"description", "Operation to run."}}},
         {"prompt",
          {{"type", "string"},
@@ -743,7 +824,8 @@ std::vector<ToolDefinition> make_comfyui_tools(ComfyUiToolDeps deps) {
         {"baseUrl",
          {{"type", "string"},
           {"description",
-           "Loopback ComfyUI URL (default http://127.0.0.1:8188)."}}}}},
+           "Loopback ComfyUI URL. For action='config', omit to read or set to "
+           "persist (default http://127.0.0.1:8188)."}}}}},
       {"required", nlohmann::json::array({"action"})},
       {"additionalProperties", false}};
   ComfyUiToolDeps handler_deps = std::move(deps);
