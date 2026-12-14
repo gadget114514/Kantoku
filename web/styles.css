@@ -155,7 +155,7 @@ button:disabled {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  max-width: 320px;
+  max-width: min(52vw, 760px);
   padding: 4px 8px;
   background: var(--panel);
   border: 1px solid var(--border);
@@ -177,8 +177,12 @@ button:disabled {
 
 .workspace-name {
   overflow: hidden;
+  direction: ltr;
+  font-family: var(--mono);
+  font-size: 11px;
   font-weight: 600;
   text-overflow: ellipsis;
+  unicode-bidi: plaintext;
 }
 
 .chevron {

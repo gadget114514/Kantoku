@@ -1306,8 +1306,12 @@ function sessionMetaSummary() {
 
 function renderHeader() {
   const workspacePath = state.workspace?.workspace || "";
-  $("workspace-name").textContent = basename(workspacePath) || "Workspace";
+  $("workspace-name").textContent = workspacePath || "Workspace";
   $("workspace-button").title = workspacePath || "Workspace";
+  $("workspace-button").setAttribute(
+    "aria-label",
+    workspacePath ? `Workspace: ${workspacePath}` : "Workspace",
+  );
   syncWorkspacePin();
   $("header-project").textContent = activeProjectTitle();
   $("header-project").title = activeProjectId() || "No project";
