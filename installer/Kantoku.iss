@@ -104,6 +104,7 @@ Source: "free-llm-list.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "awesome-free-ai-apis.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "predefined-ai-apis.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "builtin-providers.json"; DestDir: "{app}"; Flags: ignoreversion
+Source: "local-llm-apis.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "skills\*"; DestDir: "{app}\skills"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 

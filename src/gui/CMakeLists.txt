@@ -109,6 +109,9 @@ if(TARGET free-llm-list AND TARGET awesome-free-ai-apis AND TARGET predefined-ai
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_SOURCE_DIR}/config/builtin-providers.json"
             "$<TARGET_FILE_DIR:kantoku>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/config/local-llm-apis.json"
+            "$<TARGET_FILE_DIR:kantoku>"
     COMMENT "Staging catalog loader executables and builtin-providers.json next to kantoku.exe")
 endif()
 

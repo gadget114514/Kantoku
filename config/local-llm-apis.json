@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "providers": [
+    {
+      "id": "ollama",
+      "name": "Ollama (local)",
+      "tier": "local",
+      "api_key_spec": "",
+      "endpoints": {
+        "openai": "http://127.0.0.1:11434/v1",
+        "anthropic": null
+      },
+      "auth": {
+        "type": "bearer",
+        "anonymous": true,
+        "env": "",
+        "key_url": "",
+        "signup": "local",
+        "card": false,
+        "phone": false
+      },
+      "models": [
+        { "id": "llama3.1", "tools": true, "vision": false },
+        { "id": "qwen2.5-coder", "tools": true, "vision": false },
+        { "id": "deepseek-r1", "tools": true, "vision": false }
+      ],
+      "trust": { "source": "local-llm-apis", "flags": [] },
+      "display_notes": "Ollama OpenAI-compatible endpoint. Start with `ollama serve` and pull a model first."
+    },
+    {
+      "id": "comfyui",
+      "name": "ComfyUI (local, OpenAI-compatible)",
+      "tier": "local",
+      "api_key_spec": "",
+      "endpoints": {
+        "openai": "http://127.0.0.1:8188/v1",
+        "anthropic": null
+      },
+      "auth": {
+        "type": "bearer",
+        "anonymous": true,
+        "env": "",
+        "key_url": "",
+        "signup": "local",
+        "card": false,
+        "phone": false
+      },
+      "models": [
+        { "id": "comfyui", "tools": false, "vision": false }
+      ],
+      "trust": {
+        "source": "local-llm-apis",
+        "flags": ["requires-openai-compatible-extension"]
+      },
+      "display_notes": "Requires an OpenAI-compatible ComfyUI extension (native ComfyUI exposes /prompt, not /v1/chat/completions)."
+    }
+  ]
+}

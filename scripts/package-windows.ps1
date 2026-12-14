@@ -148,6 +148,7 @@ foreach ($helper in @('free-llm-list.exe', 'awesome-free-ai-apis.exe', 'predefin
     Copy-Item -LiteralPath (Find-Artifact $helper) -Destination $StageDir
 }
 Copy-Item -LiteralPath (Join-Path $RootDir 'config/builtin-providers.json') -Destination $StageDir
+Copy-Item -LiteralPath (Join-Path $RootDir 'config/local-llm-apis.json') -Destination $StageDir
 $replay = @(
     (Join-Path $BuildDir "$Configuration\kantoku-replay.exe"),
     (Join-Path $BuildDir 'kantoku-replay.exe')

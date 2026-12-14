@@ -444,16 +444,19 @@ void test_default_catalog_loaders_json() {
   CHECK(!document.is_discarded());
   const LoaderDefsResult parsed = parse_loader_defs(document);
   CHECK(parsed.ok());
-  CHECK_EQ(parsed.loaders.size(), std::size_t{3});
-  if (parsed.loaders.size() == 3) {
+  CHECK_EQ(parsed.loaders.size(), std::size_t{4});
+  if (parsed.loaders.size() == 4) {
     CHECK_EQ(parsed.loaders[0].name, std::string("builtin-providers"));
     CHECK_EQ(parsed.loaders[0].program,
              std::string("{app_dir}/predefined-ai-apis"));
-    CHECK_EQ(parsed.loaders[1].name, std::string("free-llm"));
+    CHECK_EQ(parsed.loaders[1].name, std::string("local-llm-apis"));
     CHECK_EQ(parsed.loaders[1].program,
+             std::string("{app_dir}/predefined-ai-apis"));
+    CHECK_EQ(parsed.loaders[2].name, std::string("free-llm"));
+    CHECK_EQ(parsed.loaders[2].program,
              std::string("{app_dir}/free-llm-list"));
-    CHECK(parsed.loaders[1].enabled);
-    CHECK_EQ(parsed.loaders[2].name, std::string("awesome-free-ai-apis"));
+    CHECK(parsed.loaders[2].enabled);
+    CHECK_EQ(parsed.loaders[3].name, std::string("awesome-free-ai-apis"));
   }
 }
 

@@ -876,14 +876,68 @@ std::filesystem::path CatalogRpcService::loaders_path() const {
 void CatalogRpcService::ensure_default_loader_defs() {
   const std::filesystem::path path = loaders_path();
   std::error_code ec;
-  if (std::filesystem::exists(path, ec) && !ec) {
+  if (!std::filesystem::exists(path, ec) || ec) {
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::string error;
+    platform::write_file_atomic(
+        path, std::string(catalog::default_catalog_loaders_json()), &error,
+        false);
     return;
   }
-  std::filesystem::create_directories(path.parent_path(), ec);
-  std::string error;
-  platform::write_file_atomic(
-      path, std::string(catalog::default_catalog_loaders_json()), &error,
-      false);
+
+  // Existing installations keep their catalog_loaders.json.  Add loaders that
+  // were introduced by a newer build without overwriting user edits.
+  bool found = false;
+  const std::string text = read_text_file(path, &found);
+  if (!found) {
+    return;
+  }
+  nlohmann::json existing = nlohmann::json::parse(
+      exec::strip_utf8_bom(text), nullptr, false);
+  const nlohmann::json defaults = nlohmann::json::parse(
+      std::string(catalog::default_catalog_loaders_json()), nullptr, false);
+  if (!existing.is_object() || !existing.contains("loaders") ||
+      !existing.at("loaders").is_array() || !defaults.is_object() ||
+      !defaults.contains("loaders") || !defaults.at("loaders").is_array()) {
+    return;
+  }
+  std::set<std::string> names;
+  for (const auto& entry : existing.at("loaders")) {
+    if (entry.is_object() && entry.contains("name") &&
+        entry.at("name").is_string()) {
+      names.insert(entry.at("name").get<std::string>());
+    }
+  }
+  // Only migrate files that look like the seeded default set.  A fully custom
+  // catalog_loaders.json (for example a test or a user-managed list) is left
+  // untouched.
+  const std::set<std::string> default_names = {
+      "builtin-providers", "free-llm", "awesome-free-ai-apis"};
+  bool default_derived = false;
+  for (const auto& name : names) {
+    if (default_names.count(name) > 0) {
+      default_derived = true;
+      break;
+    }
+  }
+  if (!default_derived) {
+    return;
+  }
+  bool changed = false;
+  for (const auto& entry : defaults.at("loaders")) {
+    if (!entry.is_object() || !entry.contains("name") ||
+        !entry.at("name").is_string()) {
+      continue;
+    }
+    if (names.insert(entry.at("name").get<std::string>()).second) {
+      existing["loaders"].push_back(entry);
+      changed = true;
+    }
+  }
+  if (changed) {
+    std::string error;
+    platform::write_file_atomic(path, existing.dump(2) + "\n", &error, false);
+  }
 }
 
 std::filesystem::path CatalogRpcService::catalog_dir() const {
