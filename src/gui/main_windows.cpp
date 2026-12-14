@@ -52,7 +52,13 @@ namespace {
 constexpr wchar_t kWindowClass[] = L"KantokuMainWindow";
 constexpr UINT kBridgeOutputMessage = WM_APP + 1;
 constexpr UINT kSmokePassMessage = WM_APP + 2;
+constexpr UINT kSwitchWorkspaceMessage = WM_APP + 3;
 constexpr UINT_PTR kSmokeTimerId = 1;
+
+struct WorkspaceSwitchRequest {
+  std::filesystem::path path;
+  bool create = false;
+};
 
 // GUI-only JSON-RPC methods handled by the native host before the message
 // reaches the core dispatcher (which knows nothing about windows or dialogs):
@@ -262,7 +268,7 @@ std::optional<std::string> handle_gui_async_message(
       method != "gui.state.save" && method != "gui.claude_md.read" &&
       method != "gui.models.list" && method != "gui.context.prune" &&
       method != "gui.session.label" && method != "gui.md.list" &&
-      method != "gui.md.read") {
+      method != "gui.md.read" && method != "gui.locale.get") {
     return std::nullopt;
   }
 
@@ -335,6 +341,32 @@ std::optional<std::string> handle_gui_async_message(
                           {"sessionId", session_id},
                           {"targetId", target_id},
                           {"entryId", entry_id}};
+    host.post_message(dump_json_safe(response));
+    return reply;
+  }
+
+  if (method == "gui.locale.get") {
+    wchar_t locale_name[LOCALE_NAME_MAX_LENGTH]{};
+    GetUserDefaultLocaleName(locale_name, LOCALE_NAME_MAX_LENGTH);
+    const LANGID language = GetUserDefaultUILanguage();
+    std::string locale = "en";
+    switch (PRIMARYLANGID(language)) {
+      case LANG_JAPANESE:
+        locale = "ja";
+        break;
+      case LANG_SPANISH:
+        locale = "es";
+        break;
+      default:
+        break;
+    }
+    nlohmann::json response = {
+        {"jsonrpc", "2.0"},
+        {"id", id},
+        {"result",
+         {{"ok", true},
+          {"locale", locale},
+          {"language", kantoku::platform::path_to_utf8(locale_name)}}}};
     host.post_message(dump_json_safe(response));
     return reply;
   }
@@ -957,6 +989,184 @@ std::optional<std::string> handle_gui_async_message(
   return std::nullopt;
 }
 
+// All workspace-bound services, rebuilt when the window switches to another
+// workspace in place (no process relaunch).
+struct GuiRuntime {
+  std::filesystem::path workspace;
+  std::filesystem::path data_dir;
+  kantoku::agent::AgentConfig config;
+  kantoku::harness::HarnessRegistry harness_registry;
+  std::unique_ptr<kantoku::platform::IHttpClient> http;
+  std::shared_ptr<kantoku::llm::ILlmProvider> provider;
+  std::shared_ptr<kantoku::llm::ILlmProvider> compaction_provider;
+  std::unique_ptr<kantoku::agent::HybridCompactor> compactor;
+  kantoku::tools::ToolRegistry tool_registry;
+  std::unique_ptr<kantoku::mcp::McpManager> mcp_manager;
+  std::shared_ptr<kantoku::recall::RecallService> recall;
+  kantoku::rpc::RpcDispatcherOptions options;
+  std::unique_ptr<kantoku::rpc::RpcDispatcher> dispatcher;
+  std::unique_ptr<kantoku::rpc::SessionAgentService> agent_service;
+  std::string model;
+};
+
+std::unique_ptr<GuiRuntime> build_gui_runtime(
+    const std::filesystem::path& workspace,
+    const std::filesystem::path& data_dir, const std::string& session_selector,
+    const std::string& provider_override, const std::string& model_override) {
+  auto runtime = std::make_unique<GuiRuntime>();
+  runtime->workspace = workspace;
+  runtime->data_dir = data_dir;
+
+  const auto loaded = kantoku::agent::load_agent_config(data_dir);
+  runtime->config = loaded.ok
+                        ? loaded.config
+                        : kantoku::agent::default_agent_config(data_dir);
+  if (!provider_override.empty()) {
+    kantoku::agent::apply_provider_override(
+        runtime->config, provider_override, false, false,
+        !model_override.empty());
+  }
+
+  std::vector<std::string> harness_errors;
+  runtime->harness_registry = kantoku::harness::HarnessRegistry::load(
+      {data_dir, workspace, true}, &harness_errors);
+
+  if (loaded.ok) {
+    runtime->http = kantoku::platform::make_http_client();
+    if (runtime->http != nullptr) {
+      auto created = kantoku::llm::make_provider(runtime->config.provider.provider,
+                                                 *runtime->http);
+      if (created != nullptr) {
+        runtime->provider =
+            std::shared_ptr<kantoku::llm::ILlmProvider>(std::move(created));
+        runtime->compaction_provider = runtime->provider;
+        if (runtime->config.compaction.has_endpoint) {
+          auto separate = kantoku::llm::make_provider(
+              runtime->config.compaction.endpoint.provider, *runtime->http);
+          if (separate != nullptr) {
+            runtime->compaction_provider =
+                std::shared_ptr<kantoku::llm::ILlmProvider>(
+                    std::move(separate));
+          }
+        }
+      }
+    }
+  }
+
+  if (runtime->http != nullptr) {
+    std::string compaction_model =
+        runtime->config.roles.model_for(kantoku::agent::Role::Compaction);
+    if (compaction_model.empty()) {
+      compaction_model = runtime->config.provider.model;
+    }
+    std::shared_ptr<kantoku::agent::ILlmSummarizer> summarizer;
+    if (runtime->config.compaction.enable_llm &&
+        runtime->compaction_provider != nullptr) {
+      summarizer = std::make_shared<kantoku::agent::ProviderSummarizer>(
+          runtime->compaction_provider, compaction_model);
+    }
+    kantoku::agent::HybridCompactionConfig compaction_config;
+    compaction_config.keep_recent_messages =
+        runtime->config.compaction.keep_recent_messages;
+    compaction_config.max_summary_lines =
+        runtime->config.compaction.max_summary_lines;
+    runtime->compactor = std::make_unique<kantoku::agent::HybridCompactor>(
+        compaction_config, summarizer);
+
+    kantoku::tools::BuiltinToolOptions tool_options;
+    tool_options.read_max_lines = runtime->config.tools.read_max_lines;
+    tool_options.skills_dir = runtime->config.tools.skills_dir;
+    if (tool_options.skills_dir.empty()) {
+      tool_options.skills_dir = data_dir / "skills";
+    }
+    kantoku::tools::register_builtin_tools(runtime->tool_registry,
+                                           tool_options);
+  }
+
+  kantoku::mcp::McpManagerOptions mcp_options;
+  mcp_options.user_config_dir = kantoku::platform::resolve_config_dir();
+  mcp_options.workspace = workspace;
+  mcp_options.data_dir = data_dir;
+  mcp_options.workspace_trusted = true;
+  runtime->mcp_manager =
+      std::make_unique<kantoku::mcp::McpManager>(mcp_options);
+  kantoku::mcp::register_mcp_tools(runtime->tool_registry,
+                                   *runtime->mcp_manager);
+
+  runtime->recall =
+      std::make_shared<kantoku::recall::RecallService>(data_dir);
+  runtime->recall->refresh();
+  kantoku::tools::register_memory_query(runtime->tool_registry,
+                                        runtime->recall);
+
+  runtime->options.workspace = workspace;
+  runtime->options.data_dir = data_dir;
+  runtime->options.session_id = session_selector;
+  runtime->options.model = model_override;
+  if (runtime->options.model.empty()) {
+    runtime->options.model =
+        runtime->config.roles.model_for(kantoku::agent::Role::Supervisor);
+    if (runtime->options.model.empty()) {
+      runtime->options.model = runtime->config.provider.model;
+    }
+  }
+  runtime->model = runtime->options.model;
+  runtime->options.mcp = runtime->mcp_manager.get();
+  runtime->options.recall = runtime->recall.get();
+  runtime->options.harness_registry = runtime->harness_registry;
+  runtime->dispatcher =
+      std::make_unique<kantoku::rpc::RpcDispatcher>(runtime->options);
+  kantoku::tools::SessionToolDeps session_tool_deps;
+  session_tool_deps.handle = [dispatcher_ptr = runtime->dispatcher.get()](
+                                 const std::string& action,
+                                 const nlohmann::json& params) {
+    return dispatcher_ptr->session_action(action, params);
+  };
+  kantoku::tools::register_session_tools(runtime->tool_registry,
+                                         std::move(session_tool_deps));
+  kantoku::tools::ComfyUiToolDeps comfyui_deps;
+  comfyui_deps.http = runtime->http.get();
+  kantoku::tools::register_comfyui_tools(runtime->tool_registry,
+                                         std::move(comfyui_deps));
+  if (runtime->http != nullptr) {
+    std::filesystem::path skills_dir = runtime->config.tools.skills_dir;
+    if (skills_dir.empty()) {
+      skills_dir = data_dir / "skills";
+    }
+    const auto skills = kantoku::tools::scan_skills(skills_dir);
+    kantoku::rpc::SessionAgentServiceOptions agent_options;
+    agent_options.data_dir = data_dir;
+    agent_options.workspace = workspace;
+    agent_options.http = runtime->http.get();
+    agent_options.provider = runtime->provider;
+    agent_options.config = runtime->config;
+    agent_options.tools = runtime->tool_registry;
+    agent_options.harness_registry = runtime->harness_registry;
+    agent_options.skill_index_lines = kantoku::tools::skill_index_lines(skills);
+    agent_options.compactor = runtime->compactor.get();
+    agent_options.system_prefix = kantoku::agent::build_static_system_prefix(
+        kantoku::platform::path_to_utf8(workspace),
+        kantoku::tools::skill_index_lines(skills));
+    runtime->agent_service =
+        std::make_unique<kantoku::rpc::SessionAgentService>(
+            std::move(agent_options));
+    runtime->dispatcher->set_agent_service(runtime->agent_service.get());
+  }
+  gui_log(data_dir, "config",
+          "provider=" + provider_kind_label(runtime->config) +
+              " base_url=" + runtime->config.provider.provider.base_url +
+              " model=" + runtime->options.model +
+              " api_key_spec=" +
+              runtime->config.provider.provider.api_key_spec +
+              " agent_ready=" +
+              (runtime->agent_service != nullptr ? "true" : "false"));
+#if defined(KANTOKU_ENABLE_PTY)
+  runtime->dispatcher->set_pty_host_factory(
+      [] { return kantoku::gui::make_pty_host(); });
+#endif
+  return runtime;
+}
+
 bool handle_gui_dialog_message(const std::string& message, HWND hwnd,
                                const std::filesystem::path& current_workspace,
                                kantoku::gui::WebViewHost& host) {
@@ -1073,34 +1283,20 @@ bool handle_gui_dialog_message(const std::string& message, HWND hwnd,
     return true;
   }
 
+  // The window stays alive: the UI thread builds a new workspace runtime,
+  // swaps the RPC bridge and reloads the embedded page (no process relaunch).
   std::error_code path_error;
   if (create_mode) {
     std::filesystem::create_directories(chosen, path_error);
   }
-  const std::wstring workspace = chosen.wstring();
-  std::wstring executable(MAX_PATH, L'\0');
-  const DWORD length =
-      GetModuleFileNameW(nullptr, executable.data(),
-                         static_cast<DWORD>(executable.size()));
-  executable.resize(length);
-  std::wstring command_line =
-      L"\"" + executable + L"\" --dir \"" + workspace + L"\"";
-
-  STARTUPINFOW startup{};
-  startup.cb = sizeof(startup);
-  PROCESS_INFORMATION process{};
-  const BOOL started =
-      CreateProcessW(nullptr, command_line.data(), nullptr, nullptr, FALSE, 0,
-                     nullptr, nullptr, &startup, &process);
-  if (started) {
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-  }
-  response["result"] = {{"opened", started != FALSE},
-                        {"path", kantoku::platform::path_to_utf8(chosen)}};
+  auto* switch_request = new WorkspaceSwitchRequest{chosen, create_mode};
+  response["result"] = {{"opened", true},
+                        {"path", kantoku::platform::path_to_utf8(chosen)},
+                        {"reloading", true}};
   host.post_message(dump_json_safe(response));
-  if (started) {
-    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+  if (PostMessageW(hwnd, kSwitchWorkspaceMessage, 0,
+                   reinterpret_cast<LPARAM>(switch_request)) == 0) {
+    delete switch_request;
   }
   return true;
 }
@@ -1108,11 +1304,95 @@ bool handle_gui_dialog_message(const std::string& message, HWND hwnd,
 
 struct AppState {
   kantoku::gui::WebViewHost host;
+  std::unique_ptr<GuiRuntime> runtime;
   std::unique_ptr<kantoku::gui::NativeBridge> bridge;
   std::filesystem::path data_dir;
+  // Set when --data-dir was supplied: keep that location when switching
+  // workspaces instead of resolving <workspace>/.kantoku again.
+  bool data_dir_explicit = false;
+  std::string provider_override;
+  std::string model_override;
   bool smoke_test = false;
   bool smoke_ok = false;
 };
+
+void attach_bridge(AppState& state, HWND hwnd) {
+  if (!state.runtime || !state.runtime->dispatcher) {
+    return;
+  }
+  state.bridge = std::make_unique<kantoku::gui::NativeBridge>(
+      *state.runtime->dispatcher, hwnd, kBridgeOutputMessage,
+      [&state, hwnd](const std::string& message) {
+        if (should_log_rpc_message(message)) {
+          gui_log(state.data_dir, "rpc.out", message);
+        }
+        if (state.smoke_test &&
+            message.find("\"name\":\"kantoku-core-rpc\"") !=
+                std::string::npos) {
+          PostMessageW(hwnd, kSmokePassMessage, 0, 0);
+        }
+      },
+      [&state](const std::string& message) -> std::optional<std::string> {
+        if (!state.runtime || !state.runtime->dispatcher) {
+          return std::nullopt;
+        }
+        return handle_gui_async_message(message, *state.runtime->dispatcher);
+      });
+  state.bridge->start();
+  state.host.set_message_handler([&state, hwnd](std::string message) {
+    if (should_log_rpc_message(message)) {
+      gui_log(state.data_dir, "rpc.in", redact_gui_log_payload(message));
+    }
+    const std::filesystem::path current_workspace =
+        state.runtime ? state.runtime->workspace : std::filesystem::path{};
+    if (handle_gui_dialog_message(message, hwnd, current_workspace,
+                                  state.host)) {
+      return;
+    }
+    if (state.bridge) {
+      state.bridge->submit(std::move(message));
+    }
+  });
+}
+
+void switch_workspace(AppState& state, HWND hwnd,
+                      const WorkspaceSwitchRequest& request) {
+  if (request.path.empty()) {
+    return;
+  }
+  std::filesystem::path next_data_dir;
+  if (state.data_dir_explicit) {
+    next_data_dir = state.data_dir;
+  } else {
+    next_data_dir = kantoku::platform::resolve_data_dir(request.path);
+  }
+  if (next_data_dir.empty()) {
+    return;
+  }
+  kantoku::platform::ensure_directory(next_data_dir);
+
+  if (state.bridge) {
+    state.bridge->stop();
+    state.bridge.reset();
+  }
+  auto runtime = build_gui_runtime(request.path, next_data_dir, "",
+                                   state.provider_override,
+                                   state.model_override);
+  if (!runtime) {
+    attach_bridge(state, hwnd);
+    return;
+  }
+
+  state.runtime = std::move(runtime);
+  state.data_dir = next_data_dir;
+  attach_bridge(state, hwnd);
+  gui_log(state.data_dir, "workspace",
+          "switched to " + kantoku::platform::path_to_utf8(request.path));
+
+  // Same window and WebView: reload only the embedded page so it boots
+  // against the new workspace runtime.
+  state.host.reload();
+}
 
 void save_window_placement(HWND hwnd, const std::filesystem::path& data_dir) {
   if (hwnd == nullptr || data_dir.empty()) {
@@ -1205,6 +1485,14 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam,
       }
       return 0;
     }
+    case kSwitchWorkspaceMessage: {
+      std::unique_ptr<WorkspaceSwitchRequest> request(
+          reinterpret_cast<WorkspaceSwitchRequest*>(lparam));
+      if (state != nullptr && request != nullptr) {
+        switch_workspace(*state, hwnd, *request);
+      }
+      return 0;
+    }
     case kSmokePassMessage:
       if (state != nullptr && state->smoke_test && !state->smoke_ok) {
         state->smoke_ok = true;
@@ -1246,6 +1534,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
   std::filesystem::path workspace = std::filesystem::current_path();
   std::filesystem::path data_dir;
+  bool data_dir_explicit = false;
   std::string session_selector;
   std::string provider_override;
   std::string model_override;
@@ -1271,6 +1560,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
       data_dir = explicit_dir.filename() == L".kantoku"
                      ? explicit_dir
                      : kantoku::platform::resolve_data_dir(explicit_dir);
+      data_dir_explicit = true;
     } else if (arg == L"--help" || arg == L"-h") {
       show_usage();
       if (argv != nullptr) {
@@ -1330,147 +1620,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   const HRESULT com_result =
       CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
-  const auto loaded = kantoku::agent::load_agent_config(data_dir);
-  kantoku::agent::AgentConfig config =
-      loaded.ok ? loaded.config : kantoku::agent::default_agent_config(data_dir);
-  if (!provider_override.empty()) {
-    kantoku::agent::apply_provider_override(config, provider_override, false,
-                                            false, !model_override.empty());
-  }
-
-  std::vector<std::string> harness_errors;
-  kantoku::harness::HarnessRegistry harness_registry =
-      kantoku::harness::HarnessRegistry::load(
-          {data_dir, workspace, true}, &harness_errors);
-
-  std::unique_ptr<kantoku::platform::IHttpClient> http;
-  std::shared_ptr<kantoku::llm::ILlmProvider> provider;
-  std::shared_ptr<kantoku::llm::ILlmProvider> compaction_provider;
-  std::unique_ptr<kantoku::agent::HybridCompactor> compactor;
-  std::unique_ptr<kantoku::rpc::SessionAgentService> agent_service;
-  kantoku::tools::ToolRegistry tool_registry;
-
-  if (loaded.ok) {
-    http = kantoku::platform::make_http_client();
-    if (http != nullptr) {
-      auto created =
-          kantoku::llm::make_provider(config.provider.provider, *http);
-      if (created != nullptr) {
-        provider =
-            std::shared_ptr<kantoku::llm::ILlmProvider>(std::move(created));
-        compaction_provider = provider;
-        if (config.compaction.has_endpoint) {
-          auto separate = kantoku::llm::make_provider(
-              config.compaction.endpoint.provider, *http);
-          if (separate != nullptr) {
-            compaction_provider = std::shared_ptr<kantoku::llm::ILlmProvider>(
-                std::move(separate));
-          }
-        }
-      }
-    }
-  }
-
-  if (http != nullptr) {
-    std::string compaction_model =
-        config.roles.model_for(kantoku::agent::Role::Compaction);
-    if (compaction_model.empty()) {
-      compaction_model = config.provider.model;
-    }
-    std::shared_ptr<kantoku::agent::ILlmSummarizer> summarizer;
-    if (config.compaction.enable_llm && compaction_provider != nullptr) {
-      summarizer = std::make_shared<kantoku::agent::ProviderSummarizer>(
-          compaction_provider, compaction_model);
-    }
-    kantoku::agent::HybridCompactionConfig compaction_config;
-    compaction_config.keep_recent_messages =
-        config.compaction.keep_recent_messages;
-    compaction_config.max_summary_lines = config.compaction.max_summary_lines;
-    compactor = std::make_unique<kantoku::agent::HybridCompactor>(
-        compaction_config, summarizer);
-
-    kantoku::tools::BuiltinToolOptions tool_options;
-    tool_options.read_max_lines = config.tools.read_max_lines;
-    tool_options.skills_dir = config.tools.skills_dir;
-    if (tool_options.skills_dir.empty()) {
-      tool_options.skills_dir = data_dir / "skills";
-    }
-    kantoku::tools::register_builtin_tools(tool_registry, tool_options);
-  }
-
-  kantoku::mcp::McpManagerOptions mcp_options;
-  mcp_options.user_config_dir = kantoku::platform::resolve_config_dir();
-  mcp_options.workspace = workspace;
-  mcp_options.data_dir = data_dir;
-  mcp_options.workspace_trusted = true;
-  kantoku::mcp::McpManager mcp_manager(mcp_options);
-  kantoku::mcp::register_mcp_tools(tool_registry, mcp_manager);
-
-  auto recall = std::make_shared<kantoku::recall::RecallService>(data_dir);
-  recall->refresh();
-  kantoku::tools::register_memory_query(tool_registry, recall);
-
-  kantoku::rpc::RpcDispatcherOptions options;
-  options.workspace = workspace;
-  options.data_dir = data_dir;
-  options.session_id = session_selector;
-  options.model = model_override;
-  if (options.model.empty()) {
-    options.model = config.roles.model_for(kantoku::agent::Role::Supervisor);
-    if (options.model.empty()) {
-      options.model = config.provider.model;
-    }
-  }
-  options.mcp = &mcp_manager;
-  options.recall = recall.get();
-  options.harness_registry = harness_registry;
-  auto dispatcher = std::make_unique<kantoku::rpc::RpcDispatcher>(options);
-  kantoku::tools::SessionToolDeps session_tool_deps;
-  session_tool_deps.handle = [dispatcher_ptr = dispatcher.get()](
-                                 const std::string& action,
-                                 const nlohmann::json& params) {
-    return dispatcher_ptr->session_action(action, params);
-  };
-  kantoku::tools::register_session_tools(tool_registry,
-                                         std::move(session_tool_deps));
-  kantoku::tools::ComfyUiToolDeps comfyui_deps;
-  comfyui_deps.http = http.get();
-  kantoku::tools::register_comfyui_tools(tool_registry,
-                                        std::move(comfyui_deps));
-  if (http != nullptr) {
-    std::filesystem::path skills_dir = config.tools.skills_dir;
-    if (skills_dir.empty()) {
-      skills_dir = data_dir / "skills";
-    }
-    const auto skills = kantoku::tools::scan_skills(skills_dir);
-    kantoku::rpc::SessionAgentServiceOptions agent_options;
-    agent_options.data_dir = data_dir;
-    agent_options.workspace = workspace;
-    agent_options.http = http.get();
-    agent_options.provider = provider;
-    agent_options.config = config;
-    agent_options.tools = tool_registry;
-    agent_options.harness_registry = harness_registry;
-    agent_options.skill_index_lines =
-        kantoku::tools::skill_index_lines(skills);
-    agent_options.compactor = compactor.get();
-    agent_options.system_prefix = kantoku::agent::build_static_system_prefix(
-        kantoku::platform::path_to_utf8(workspace),
-        kantoku::tools::skill_index_lines(skills));
-    agent_service = std::make_unique<kantoku::rpc::SessionAgentService>(
-        std::move(agent_options));
-    dispatcher->set_agent_service(agent_service.get());
-  }
-  gui_log(data_dir, "config",
-          "provider=" + provider_kind_label(config) +
-              " base_url=" + config.provider.provider.base_url +
-              " model=" + options.model +
-              " api_key_spec=" + config.provider.provider.api_key_spec +
-              " agent_ready=" + (agent_service != nullptr ? "true" : "false"));
-#if defined(KANTOKU_ENABLE_PTY)
-  dispatcher->set_pty_host_factory(
-      [] { return kantoku::gui::make_pty_host(); });
-#endif
+  auto runtime = build_gui_runtime(workspace, data_dir, session_selector,
+                                   provider_override, model_override);
 
   WNDCLASSEXW window_class{};
   window_class.cbSize = sizeof(window_class);
@@ -1505,38 +1656,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   }
 
   AppState state;
+  state.runtime = std::move(runtime);
   state.data_dir = data_dir;
+  state.data_dir_explicit = data_dir_explicit;
+  state.provider_override = provider_override;
+  state.model_override = model_override;
   state.smoke_test = smoke_test;
   SetWindowLongPtrW(hwnd, GWLP_USERDATA,
                     reinterpret_cast<LONG_PTR>(&state));
-  state.bridge = std::make_unique<kantoku::gui::NativeBridge>(
-      *dispatcher, hwnd, kBridgeOutputMessage,
-      [hwnd, smoke_test, data_dir](const std::string& message) {
-        if (should_log_rpc_message(message)) {
-          gui_log(data_dir, "rpc.out", message);
-        }
-        if (smoke_test &&
-            message.find("\"name\":\"kantoku-core-rpc\"") !=
-                std::string::npos) {
-          PostMessageW(hwnd, kSmokePassMessage, 0, 0);
-        }
-      },
-      [&dispatcher](const std::string& message) {
-        return handle_gui_async_message(message, *dispatcher);
-      });
-  state.bridge->start();
-  state.host.set_message_handler(
-      [&state, hwnd, data_dir, workspace](std::string message) {
-        if (should_log_rpc_message(message)) {
-          gui_log(data_dir, "rpc.in", redact_gui_log_payload(message));
-        }
-        if (handle_gui_dialog_message(message, hwnd, workspace, state.host)) {
-          return;
-        }
-        if (state.bridge) {
-          state.bridge->submit(std::move(message));
-        }
-      });
+  attach_bridge(state, hwnd);
 
   const std::filesystem::path user_data = data_dir / L"webview2";
   if (!state.host.initialize(hwnd, user_data.wstring())) {
@@ -1563,8 +1691,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   }
 
   state.bridge->stop();
+  state.bridge.reset();
+  state.runtime.reset();
   state.host.close();
-  dispatcher.reset();
   if (SUCCEEDED(com_result)) {
     CoUninitialize();
   }

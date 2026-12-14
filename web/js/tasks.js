@@ -5,6 +5,7 @@ import { h } from "./dom.js";
 import { filterTaskForest, taskStatusKind } from "./task-tree.js";
 import { TASK_ACTIONS, taskActionPlan } from "./task-actions.js";
 import { naturalCompare, truncate } from "./format.js";
+import { t } from "./i18n.js";
 
 const STATUS_SYMBOL = {
   running: "●",
@@ -15,6 +16,11 @@ const STATUS_SYMBOL = {
   ready: "○",
   idle: "·",
 };
+
+function taskStatusLabel(status) {
+  const key = String(status || "");
+  return t(`tasks.status.${key}`, key);
+}
 
 function jsonFold(title, value) {
   if (value == null || (typeof value === "object" && Object.keys(value).length === 0)) {
@@ -88,9 +94,12 @@ export class TasksView {
       const current = this.statusSelect.value;
       const statuses = Object.keys(forest.summary.byStatus || {}).sort();
       this.statusSelect.replaceChildren(
-        h("option", { value: "", text: "All statuses" }),
+        h("option", { value: "", text: t("tasks.filter.all", "All statuses") }),
         ...statuses.map((status) =>
-          h("option", { value: status, text: `${status} (${forest.summary.byStatus[status]})` }),
+          h("option", {
+            value: status,
+            text: `${taskStatusLabel(status)} (${forest.summary.byStatus[status]})`,
+          }),
         ),
       );
       this.statusSelect.value = statuses.includes(current) ? current : "";
@@ -137,10 +146,31 @@ export class TasksView {
       const summary = forest.summary;
       this.summaryLabel.textContent =
         summary.count === 0
-          ? "No tasks"
-          : `${summary.count} tasks · ${summary.open} open${
-              summary.running ? ` · ${summary.running} running` : ""
-            }${summary.blocked ? ` · ${summary.blocked} blocked` : ""}`;
+          ? t("tasks.summary.empty", "No tasks")
+          : t(
+              "tasks.summary",
+              "{count} tasks · {open} open{running}{blocked}",
+            )
+              .replace("{count}", String(summary.count))
+              .replace("{open}", String(summary.open))
+              .replace(
+                "{running}",
+                summary.running
+                  ? t("tasks.summary.running", " · {count} running").replace(
+                      "{count}",
+                      String(summary.running),
+                    )
+                  : "",
+              )
+              .replace(
+                "{blocked}",
+                summary.blocked
+                  ? t("tasks.summary.blocked", " · {count} blocked").replace(
+                      "{count}",
+                      String(summary.blocked),
+                    )
+                  : "",
+              );
     }
     this.container.replaceChildren();
     if (forest.summary.count === 0) {
@@ -149,8 +179,11 @@ export class TasksView {
         h(
           "div",
           { class: "empty-state" },
-          h("div", { class: "empty-title", text: "No tasks yet" }),
-          h("div", { class: "empty-hint", text: "Create a task or import a Markdown card list to get started." }),
+          h("div", { class: "empty-title", text: t("tasks.empty", "No tasks yet") }),
+          h("div", {
+            class: "empty-hint",
+            text: t("tasks.empty.hint", "Create a task or import a Markdown card list to get started."),
+          }),
         ),
       );
       return;
@@ -170,7 +203,7 @@ export class TasksView {
     if (filtered.roots.length === 0) {
       this.paintBulkBar();
       this.container.append(
-        h("div", { class: "empty-state" }, h("div", { class: "empty-hint", text: "No tasks match the filter." })),
+        h("div", { class: "empty-state" }, h("div", { class: "empty-hint", text: t("tasks.filter.empty", "No tasks match the filter.") })),
       );
       return;
     }
@@ -190,8 +223,10 @@ export class TasksView {
       type: "checkbox",
       class: "task-check",
       checked: allVisibleSelected,
-      title: allVisibleSelected ? "Clear selection" : "Select all visible tasks",
-      "aria-label": "Select all visible tasks",
+      title: allVisibleSelected
+        ? t("tasks.bulk.clear", "Clear selection")
+        : t("tasks.bulk.selectAll", "Select all visible tasks"),
+      "aria-label": t("tasks.bulk.selectAll", "Select all visible tasks"),
     });
     selectAll.addEventListener("change", () => {
       if (selectAll.checked) {
@@ -204,20 +239,29 @@ export class TasksView {
     const clear = h("button", {
       type: "button",
       class: "tiny",
-      title: "Clear selection",
+      title: t("tasks.bulk.clear", "Clear selection"),
       text: "×",
     });
     clear.addEventListener("click", () => this.clearSelection());
     this.bulkBar.append(
       selectAll,
-      h("span", { class: "toolbar-label", text: `${selected.length} selected` }),
+      h("span", {
+        class: "toolbar-label",
+        text: t("tasks.bulk.selected", "{count} selected").replace("{count}", String(selected.length)),
+      }),
       ...TASK_ACTIONS.map((action) => {
         const count = selected.filter((task) => taskActionPlan(action.id, task)).length;
+        const label = t(`tasks.action.${action.id}.label`, action.label);
+        const actionTitle = t(`tasks.action.${action.id}.title`, action.title);
         const button = h("button", {
           type: "button",
           class: `small ghost${action.danger ? " danger" : ""}`,
-          title: `${action.title}${count ? ` (${count} of ${selected.length})` : " (no selected task applies)"}`,
-          text: action.label,
+          title: `${actionTitle}${count
+            ? t("tasks.bulk.applies", " ({count} of {total})")
+                .replace("{count}", String(count))
+                .replace("{total}", String(selected.length))
+            : t("tasks.bulk.notApplicable", " (no selected task applies)")}`,
+          text: label,
         });
         button.disabled = count === 0;
         button.addEventListener("click", () => {
@@ -234,10 +278,18 @@ export class TasksView {
     const summary = h(
       "div",
       { class: "dag-summary" },
-      h("span", { class: "chip", text: `DAG · ${edges.length} edge${edges.length === 1 ? "" : "s"}` }),
-      forest.hasCycle ? h("span", { class: "chip bad", text: "cycle detected" }) : null,
+      h("span", {
+        class: "chip",
+        text: t("tasks.dag.edges", "DAG · {count} edges").replace("{count}", String(edges.length)),
+      }),
+      forest.hasCycle
+        ? h("span", { class: "chip bad", text: t("tasks.dag.cycle", "cycle detected") })
+        : null,
       forest.blockers.size
-        ? h("span", { class: "chip warn", text: `${forest.blockers.size} blocked` })
+        ? h("span", {
+            class: "chip warn",
+            text: t("tasks.dag.blocked", "{count} blocked").replace("{count}", String(forest.blockers.size)),
+          })
         : null,
     );
     if (edges.length === 0) return summary;
@@ -281,8 +333,8 @@ export class TasksView {
         type: "checkbox",
         class: "task-select",
         checked: selected,
-        title: "Select for bulk actions",
-        "aria-label": `Select ${task.id}`,
+        title: t("tasks.selectForBulk", "Select for bulk actions"),
+        "aria-label": t("tasks.selectTask", "Select {id}").replace("{id}", task.id),
         onclick: (event) => {
           event.stopPropagation();
           if (event.target.checked) this.selected.add(task.id);
@@ -294,8 +346,8 @@ export class TasksView {
         type: "checkbox",
         class: "task-check",
         checked: task.status === "done",
-        title: task.status === "done" ? "Reopen task" : "Mark task done",
-        "aria-label": `Mark ${task.id} done`,
+        title: task.status === "done" ? t("tasks.reopen", "Reopen task") : t("tasks.markDone", "Mark task done"),
+        "aria-label": t("tasks.markDone.id", "Mark {id} done").replace("{id}", task.id),
         onclick: (event) => {
           event.stopPropagation();
           if (this.onToggle) this.onToggle(task, event.target.checked);
@@ -307,13 +359,13 @@ export class TasksView {
         text: STATUS_SYMBOL[kind] || "○",
       }),
       h("span", { class: "task-id", text: task.id }),
-      h("span", { class: "task-title", text: truncate(task.title || "(untitled)", 70) }),
-      h("span", { class: `chip status-chip ${kind}`, text: task.status }),
+      h("span", { class: "task-title", text: truncate(task.title || t("tasks.untitled", "(untitled)"), 70) }),
+      h("span", { class: `chip status-chip ${kind}`, text: taskStatusLabel(task.status) }),
       task.priority ? h("span", { class: "chip", text: `P${task.priority}` }) : null,
       blockers.length
         ? h("span", {
             class: "chip bad",
-            title: `Blocked by ${blockers.join(", ")}`,
+            title: t("tasks.blockedBy", "Blocked by {list}").replace("{list}", blockers.join(", ")),
             text: `⛓ ${blockers.length}`,
           })
         : (task.dependsOn || []).length
@@ -326,8 +378,8 @@ export class TasksView {
       h("button", {
         type: "button",
         class: "icon-button row-menu",
-        title: "Task actions",
-        "aria-label": "Task actions",
+        title: t("tasks.actions", "Task actions"),
+        "aria-label": t("tasks.actions", "Task actions"),
         text: "⋯",
         onclick: (event) => {
           event.stopPropagation();
@@ -368,12 +420,12 @@ export class TasksView {
     const detail = h("div", { class: "task-detail" });
     detail.style.setProperty("--depth", String(Math.min(depth, 10)));
     const meta = [];
-    if (task.projectId) meta.push(`project ${task.projectId}`);
-    if (task.parentId) meta.push(`parent ${task.parentId}`);
+    if (task.projectId) meta.push(`${t("tasks.detail.project", "project")} ${task.projectId}`);
+    if (task.parentId) meta.push(`${t("tasks.detail.parent", "parent")} ${task.parentId}`);
     if (task.linkedSessions && task.linkedSessions.length) {
-      meta.push(`sessions ${task.linkedSessions.join(", ")}`);
+      meta.push(`${t("tasks.detail.sessions", "sessions")} ${task.linkedSessions.join(", ")}`);
     }
-    if (task.updatedAt) meta.push(`updated ${task.updatedAt}`);
+    if (task.updatedAt) meta.push(`${t("tasks.detail.updated", "updated")} ${task.updatedAt}`);
     if (meta.length) detail.append(h("div", { class: "task-meta", text: meta.join(" · ") }));
     if (task.labels && task.labels.length) {
       detail.append(
@@ -389,7 +441,7 @@ export class TasksView {
         h(
           "div",
           { class: "task-deps" },
-          h("span", { class: "muted", text: "depends on " }),
+          h("span", { class: "muted", text: t("tasks.detail.dependsOn", "depends on ") }),
           task.dependsOn.map((id) => h("span", { class: "chip", text: id })),
         ),
       );
@@ -404,8 +456,8 @@ export class TasksView {
             const button = h("button", {
               type: "button",
               class: `small ghost${action.danger ? " danger" : ""}`,
-              title: action.title,
-              text: `${action.icon} ${action.label}`,
+              title: t(`tasks.action.${action.id}.title`, action.title),
+              text: `${action.icon} ${t(`tasks.action.${action.id}.label`, action.label)}`,
             });
             button.addEventListener("click", () => {
               if (this.onTaskAction) this.onTaskAction(action.id, task);
@@ -416,8 +468,8 @@ export class TasksView {
             ? h("button", {
                 type: "button",
                 class: "small ghost",
-                title: "Create a child task",
-                text: "＋ Child",
+                title: t("tasks.createChild.title", "Create a child task"),
+                text: t("tasks.createChild", "＋ Child"),
                 onclick: () => this.onCreateChild(task),
               })
             : null,
@@ -425,16 +477,16 @@ export class TasksView {
       );
     }
     const folds = [
-      jsonFold("Spec", task.spec),
-      jsonFold("Success criteria", task.success),
-      jsonFold("Execution", task.execution),
-      jsonFold("Backend", task.backend),
-      jsonFold("Artifacts", task.artifacts),
+      jsonFold(t("tasks.fold.spec", "Spec"), task.spec),
+      jsonFold(t("tasks.fold.success", "Success criteria"), task.success),
+      jsonFold(t("tasks.fold.execution", "Execution"), task.execution),
+      jsonFold(t("tasks.fold.backend", "Backend"), task.backend),
+      jsonFold(t("tasks.fold.artifacts", "Artifacts"), task.artifacts),
       task.notes && task.notes.length
         ? h(
             "details",
             { class: "fold task-fold" },
-            h("summary", {}, h("span", { class: "fold-icon", text: "▸" }), h("span", { class: "fold-title", text: `Notes (${task.notes.length})` })),
+            h("summary", {}, h("span", { class: "fold-icon", text: "▸" }), h("span", { class: "fold-title", text: t("tasks.fold.notes", "Notes ({count})").replace("{count}", String(task.notes.length)) })),
             h(
               "div",
               { class: "fold-body" },
@@ -445,7 +497,7 @@ export class TasksView {
     ].filter(Boolean);
     detail.append(...folds);
     if (folds.length === 0) {
-      detail.append(h("div", { class: "muted small", text: "No extra details recorded." }));
+      detail.append(h("div", { class: "muted small", text: t("tasks.fold.empty", "No extra details recorded.") }));
     }
     return detail;
   }

@@ -3,6 +3,7 @@
 
 import { h, copyText, showToast } from "./dom.js";
 import { cacheRate, formatCost, formatTokens, percent, relativeTime, shortenPath, truncate } from "./format.js";
+import { t } from "./i18n.js";
 
 function section(title, count, children, { open = true, className = "" } = {}) {
   return h(
@@ -27,12 +28,17 @@ function copyRow(label, value, { title = "" } = {}) {
   const button = h("button", {
     type: "button",
     class: "copy-chip",
-    title: title || `Copy ${label}`,
+    title: title || t("resources.copy.label", "Copy {label}").replace("{label}", label),
     text: "⧉",
   });
   button.addEventListener("click", async () => {
     const ok = await copyText(value);
-    showToast(ok ? `${label} copied` : "Copy failed", { kind: ok ? "info" : "error" });
+    showToast(
+      ok
+        ? t("resources.copied", "{label} copied").replace("{label}", label)
+        : t("resources.copyFailed", "Copy failed"),
+      { kind: ok ? "info" : "error" },
+    );
   });
   return h(
     "div",
@@ -102,8 +108,8 @@ export class ResourcesView {
       const ptyJump = h("button", {
         type: "button",
         class: "small ghost pty-jump",
-        text: "PTY ↗",
-        title: "Open a PTY for this agent run",
+        text: t("resources.pty", "PTY ↗"),
+        title: t("resources.pty.agent.title", "Open a PTY for this agent run"),
       });
       ptyJump.addEventListener("click", () => {
         if (this.onOpenPty) {
@@ -118,8 +124,8 @@ export class ResourcesView {
           "div",
           { class: "worker-row running" },
           h("span", { class: "status-dot running", text: "●" }),
-          h("span", { class: "worker-name", text: agentStatus.sessionId || "agent run" }),
-          h("span", { class: "chip", text: agentStatus.runId || `run ${runs}` }),
+          h("span", { class: "worker-name", text: agentStatus.sessionId || t("resources.worker.agentRun", "agent run") }),
+          h("span", { class: "chip", text: agentStatus.runId || t("resources.worker.run", "run {id}").replace("{id}", String(runs)) }),
           ptyJump,
         ),
       );
@@ -131,7 +137,7 @@ export class ResourcesView {
         {
           type: "button",
           class: "worker-main",
-          title: "Open this session",
+          title: t("resources.worker.open", "Open this session"),
         },
         h("span", {
           class: `status-dot ${session.attention ? "attention" : session.unread ? "unread" : "running"}`,
@@ -146,28 +152,28 @@ export class ResourcesView {
       const ptyJump = h("button", {
         type: "button",
         class: "small ghost pty-jump",
-        text: "PTY ↗",
-        title: "Open a PTY for this worker",
+        text: t("resources.pty", "PTY ↗"),
+        title: t("resources.pty.worker.title", "Open a PTY for this worker"),
       });
       ptyJump.addEventListener("click", () => {
         if (this.onOpenPty) this.onOpenPty(session);
       });
       body.push(h("div", { class: "worker-row clickable" }, open, ptyJump));
     }
-    if (body.length === 0) body.push(empty("No workers running."));
-    return section("WORKERS", running.length, body, { className: "workers" });
+    if (body.length === 0) body.push(empty(t("resources.workers.empty", "No workers running.")));
+    return section(t("resources.section.workers", "WORKERS"), running.length, body, { className: "workers" });
   }
 
   renderApprovals(approvals) {
     const body = [];
     if (!approvals || approvals.length === 0) {
-      body.push(empty("No pending approvals."));
+      body.push(empty(t("resources.approvals.empty", "No pending approvals.")));
     } else {
       for (const request of approvals) {
         const review = h("button", {
           type: "button",
           class: "small ghost",
-          text: "Review",
+          text: t("resources.approvals.review", "Review"),
         });
         review.addEventListener("click", () => {
           if (this.onReviewApproval) this.onReviewApproval(request);
@@ -189,7 +195,7 @@ export class ResourcesView {
         );
       }
     }
-    return section("APPROVALS", (approvals || []).length, body, {
+    return section(t("resources.section.approvals", "APPROVALS"), (approvals || []).length, body, {
       className: "approvals",
       open: (approvals || []).length > 0,
     });
@@ -197,12 +203,12 @@ export class ResourcesView {
 
   renderTriage(cards) {
     const body = [];
-    if (cards.length === 0) body.push(empty("No triage cards."));
+    if (cards.length === 0) body.push(empty(t("resources.triage.empty", "No triage cards.")));
     for (const card of cards) {
       const rationale = h("input", {
         type: "text",
         class: "text-input small-input",
-        placeholder: "Rationale (optional)",
+        placeholder: t("resources.triage.rationale", "Rationale (optional)"),
       });
       const actions = h(
         "div",
@@ -249,21 +255,28 @@ export class ResourcesView {
         ),
       );
     }
-    return section("TRIAGE", cards.length, body, { className: "triage" });
+    return section(t("resources.section.triage", "TRIAGE"), cards.length, body, { className: "triage" });
   }
 
   renderMcp(mcp) {
     const body = [];
     const servers = mcp.servers || [];
     if (!mcp.available) {
-      body.push(empty(mcp.error ? `MCP unavailable: ${mcp.error}` : "MCP manager is not connected."));
+      body.push(empty(mcp.error
+        ? t("resources.mcp.unavailable", "MCP unavailable: {error}").replace("{error}", String(mcp.error))
+        : t("resources.mcp.notConnected", "MCP manager is not connected.")));
     } else if (servers.length === 0) {
-      body.push(empty("No MCP servers configured."));
+      body.push(empty(t("resources.mcp.empty", "No MCP servers configured.")));
     }
     const tools = servers.reduce((sum, server) => sum + (Number(server.toolCount) || 0), 0);
     if (servers.length > 0) {
       body.push(
-        h("div", { class: "mcp-total", text: `${servers.length} servers · ${tools} tools enabled` }),
+        h("div", {
+          class: "mcp-total",
+          text: t("resources.mcp.total", "{servers} servers · {tools} tools enabled")
+            .replace("{servers}", String(servers.length))
+            .replace("{tools}", String(tools)),
+        }),
       );
     }
     for (const server of servers) {
@@ -271,8 +284,12 @@ export class ResourcesView {
       const toggle = h("button", {
         type: "button",
         class: `small ghost mcp-toggle${server.enabled ? " on" : ""}`,
-        text: server.enabled ? "Disable" : "Enable",
-        title: server.enabled ? "Disconnect this MCP server" : "Connect this MCP server",
+        text: server.enabled
+          ? t("resources.mcp.disable", "Disable")
+          : t("resources.mcp.enable", "Enable"),
+        title: server.enabled
+          ? t("resources.mcp.disconnect.title", "Disconnect this MCP server")
+          : t("resources.mcp.connect.title", "Connect this MCP server"),
       });
       toggle.addEventListener("click", async () => {
         toggle.disabled = true;
@@ -294,7 +311,7 @@ export class ResourcesView {
             h("div", { class: "mcp-name", text: server.name }),
             h("div", {
               class: "mcp-meta",
-              text: `${server.transport || "stdio"} · ${server.toolCount || 0} tools${
+              text: `${server.transport || "stdio"} · ${t("resources.mcp.tools", "{count} tools").replace("{count}", String(server.toolCount || 0))}${
                 server.processId ? ` · pid ${server.processId}` : ""
               }${server.error ? ` · ${server.error}` : ""}`,
             }),
@@ -303,26 +320,26 @@ export class ResourcesView {
         ),
       );
     }
-    return section("MCP SERVERS", servers.length, body, { className: "mcp" });
+    return section(t("resources.section.mcp", "MCP SERVERS"), servers.length, body, { className: "mcp" });
   }
 
   renderUsage(usage) {
     const body = [];
     const totals = usage?.totals || null;
     if (!totals) {
-      body.push(empty("Usage is not available yet."));
+      body.push(empty(t("resources.usage.empty", "Usage is not available yet.")));
     } else {
       body.push(
         h(
           "div",
           { class: "usage-grid" },
-          h("span", { class: "muted", text: "Total" }),
+          h("span", { class: "muted", text: t("resources.usage.total", "Total") }),
           h("span", { class: "mono", text: formatTokens(totals.totalTokens) }),
-          h("span", { class: "muted", text: "Cache" }),
+          h("span", { class: "muted", text: t("resources.usage.cache", "Cache") }),
           h("span", { class: "mono", text: `${cacheRate(totals)}%` }),
-          h("span", { class: "muted", text: "Cost" }),
+          h("span", { class: "muted", text: t("resources.usage.cost", "Cost") }),
           h("span", { class: "mono", text: formatCost(totals.cost) }),
-          h("span", { class: "muted", text: "Sessions" }),
+          h("span", { class: "muted", text: t("resources.usage.sessions", "Sessions") }),
           h("span", { class: "mono", text: String(usage.sessions ?? 0) }),
         ),
       );
@@ -342,27 +359,27 @@ export class ResourcesView {
           ),
         );
       }
-      if (roles.length === 0) body.push(empty("No role breakdown recorded."));
+      if (roles.length === 0) body.push(empty(t("resources.usage.roles.empty", "No role breakdown recorded.")));
     }
-    return section("USAGE", null, body, { className: "usage" });
+    return section(t("resources.section.usage", "USAGE"), null, body, { className: "usage" });
   }
 
   renderLogs(activeSession, workspace) {
     const body = [
-      copyRow("session", activeSession?.path),
-      copyRow("data dir", workspace?.dataDir),
-      copyRow("workspace", workspace?.workspace),
+      copyRow(t("resources.logs.session", "session"), activeSession?.path),
+      copyRow(t("resources.logs.dataDir", "data dir"), workspace?.dataDir),
+      copyRow(t("resources.logs.workspace", "workspace"), workspace?.workspace),
     ].filter(Boolean);
-    if (body.length === 0) body.push(empty("No log paths resolved."));
+    if (body.length === 0) body.push(empty(t("resources.logs.empty", "No log paths resolved.")));
     else {
       body.push(
         h("div", {
           class: "res-note",
-          text: "Raw process logs live under <data-dir>/logs/.",
+          text: t("resources.logs.note", "Raw process logs live under <data-dir>/logs/."),
         }),
       );
     }
-    return section("LOGS", null, body, { open: false, className: "logs" });
+    return section(t("resources.section.logs", "LOGS"), null, body, { open: false, className: "logs" });
   }
 
   renderFiles(activeSession, tasks, workspace) {
@@ -388,8 +405,8 @@ export class ResourcesView {
     const body = [...files.entries()].slice(0, 24).map(([path, label]) =>
       copyRow(label, path),
     );
-    if (body.length === 0) body.push(empty("No related files recorded."));
-    return section("FILES", files.size, body, { open: false, className: "files" });
+    if (body.length === 0) body.push(empty(t("resources.files.empty", "No related files recorded.")));
+    return section(t("resources.section.files", "FILES"), files.size, body, { open: false, className: "files" });
   }
 
   renderMemory(tasks, memoryHits = []) {
@@ -414,8 +431,8 @@ export class ResourcesView {
         h("span", { class: "memory-text", text: truncate(item.text, 160) }),
       ),
     );
-    if (body.length === 0) body.push(empty("No memory notes yet."));
-    return section("MEMORY", entries.length, body, { open: false, className: "memory" });
+    if (body.length === 0) body.push(empty(t("resources.memory.empty", "No memory notes yet.")));
+    return section(t("resources.section.memory", "MEMORY"), entries.length, body, { open: false, className: "memory" });
   }
 
   renderSkills(skills = []) {
@@ -428,8 +445,8 @@ export class ResourcesView {
         h("span", { class: "memory-text", text: truncate(item.description || "", 160) }),
       ),
     );
-    if (body.length === 0) body.push(empty("No skills loaded."));
-    return section("SKILLS", list.length, body, {
+    if (body.length === 0) body.push(empty(t("resources.skills.empty", "No skills loaded.")));
+    return section(t("resources.section.skills", "SKILLS"), list.length, body, {
       open: list.length > 0,
       className: "skills",
     });

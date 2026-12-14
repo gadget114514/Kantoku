@@ -322,6 +322,12 @@ void WebViewHost::navigate(const std::wstring& url) {
   }
 }
 
+void WebViewHost::reload() {
+  if (webview_) {
+    webview_->Reload();
+  }
+}
+
 void WebViewHost::resize() {
   if (!controller_ || hwnd_ == nullptr) {
     return;

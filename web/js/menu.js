@@ -44,7 +44,14 @@ export function openMenu(anchor, items, { align = "start" } = {}) {
         title: item.title || "",
       },
       h("span", { class: "menu-icon", text: item.icon || "" }),
-      h("span", { class: "menu-label", text: item.label }),
+      item.detail
+        ? h(
+            "span",
+            { class: "menu-text" },
+            h("span", { class: "menu-label", text: item.label }),
+            h("span", { class: "menu-detail", text: item.detail }),
+          )
+        : h("span", { class: "menu-label", text: item.label }),
       item.hint ? h("span", { class: "menu-hint", text: item.hint }) : null,
       item.submenu ? h("span", { class: "menu-arrow", text: "›" }) : null,
     );

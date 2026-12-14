@@ -33,6 +33,8 @@ class WebViewHost {
   bool initialize(HWND hwnd, const std::wstring& user_data_dir);
   void set_message_handler(MessageHandler handler);
   void post_message(const std::string& json);
+  // Reloads the embedded page without recreating the WebView/window.
+  void reload();
   void resize();
   void close();
 

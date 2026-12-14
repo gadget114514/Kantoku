@@ -22,12 +22,22 @@ export function getLocale() {
   return detectDefaultLocale();
 }
 
-export function setLocale(lang) {
-  const next = LOCALES[lang] ? lang : "en";
+export function hasSavedLocale() {
   try {
-    localStorage.setItem(STORAGE_KEY, next);
+    return Boolean(localStorage.getItem(STORAGE_KEY));
   } catch {
-    // Storage unavailable.
+    return false;
+  }
+}
+
+export function setLocale(lang, { persist = true } = {}) {
+  const next = LOCALES[lang] ? lang : "en";
+  if (persist) {
+    try {
+      localStorage.setItem(STORAGE_KEY, next);
+    } catch {
+      // Storage unavailable.
+    }
   }
   applyTranslations(document);
   return next;

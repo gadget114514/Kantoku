@@ -28,7 +28,7 @@ import { confirmDialog, formModal, openModal } from "./js/modal.js";
 import { ShortcutRegistry } from "./js/shortcuts.js";
 import { reorderIds } from "./js/order.js";
 import { installDemoBridge } from "./js/demo.js";
-import { t, getLocale, setLocale, applyTranslations } from "./js/i18n.js";
+import { t, getLocale, setLocale, applyTranslations, hasSavedLocale } from "./js/i18n.js";
 import { renderMarkdown } from "./js/markdown.js";
 import {
   cycleHarnessId,
@@ -730,21 +730,27 @@ function syncWorkspacePin() {
   const pinned = Boolean(entry?.pinned);
   button.textContent = pinned ? "★" : "☆";
   button.classList.toggle("pinned", pinned);
-  button.title = pinned ? "Unpin workspace" : "Pin workspace";
-  button.setAttribute("aria-label", pinned ? "Unpin workspace" : "Pin workspace");
+  button.title = pinned
+    ? t("workspace.unpinPin", "Unpin workspace")
+    : t("workspace.pinPin", "Pin workspace");
+  button.setAttribute(
+    "aria-label",
+    pinned ? t("workspace.unpinPin", "Unpin workspace") : t("workspace.pinPin", "Pin workspace"),
+  );
   button.disabled = !path;
 }
 
 function openWorkspaceMenu(anchor) {
   const { current, entries } = orderedWorkspaces();
   const items = [
-    { heading: "Workspace" },
+    { heading: t("workspace.heading", "Workspace") },
     ...entries.map((entry) => ({
       icon: entry.pinned ? "★" : "•",
       label: basename(entry.path) || entry.path,
-      hint: entry.path === current ? "current" : relativeTime(entry.lastOpenedAt),
+      detail: entry.path,
+      hint: entry.path === current ? t("workspace.current", "current") : relativeTime(entry.lastOpenedAt),
       title: entry.pinned
-        ? `${entry.path}\nDrag onto another pinned workspace to reorder`
+        ? t("workspace.reorder.title", "{path}\nDrag onto another pinned workspace to reorder").replace("{path}", entry.path)
         : entry.path,
       draggable: Boolean(entry.pinned),
       dragKey: `ws:${entry.path}`,
@@ -757,12 +763,13 @@ function openWorkspaceMenu(anchor) {
           ? []
           : [
               {
-                label: "Open",
+                label: t("workspace.open", "Open"),
+                detail: entry.path,
                 onSelect: () => requestWorkspaceSwitch(entry.path),
               },
             ]),
         {
-          label: entry.pinned ? "Unpin" : "Pin to top",
+          label: entry.pinned ? t("workspace.unpin", "Unpin") : t("workspace.pin", "Pin to top"),
           onSelect: () => {
             setWorkspacePinned(entry.path, !entry.pinned);
             openWorkspaceMenu(anchor);
@@ -772,7 +779,7 @@ function openWorkspaceMenu(anchor) {
           ? []
           : [
               {
-                label: "Remove from recents",
+                label: t("workspace.removeRecent", "Remove from recents"),
                 danger: true,
                 onSelect: () => {
                   const registry = loadWorkspaceRegistry();
@@ -786,13 +793,13 @@ function openWorkspaceMenu(anchor) {
     "separator",
     {
       icon: "＋",
-      label: "Open folder…",
+      label: t("workspace.openFolder", "Open folder…"),
       hint: "webview",
       onSelect: () => requestWorkspaceSwitch(""),
     },
     {
       icon: "＋",
-      label: "New workspace…",
+      label: t("workspace.newFolder", "New workspace…"),
       hint: "webview",
       onSelect: () => requestWorkspaceSwitch("", { create: true }),
     },
@@ -814,7 +821,13 @@ function requestWorkspaceSwitch(path = "", { create = false } = {}) {
       })
       .then((result) => {
         if (result && result.opened) {
-          showToast(`Opening Workspace ${result.path || target}…`, { kind: "info" });
+          showToast(
+            t("workspace.opening", "Opening workspace {path}…").replace(
+              "{path}",
+              result.path || target,
+            ),
+            { kind: "info" },
+          );
           return;
         }
         if (result && result.opened === false) return; // cancelled
@@ -838,8 +851,14 @@ function requestWorkspaceSwitch(path = "", { create = false } = {}) {
 function fallbackWorkspaceNotice(path) {
   showToast(
     path
-      ? `Switching Workspace needs a restart: kantoku.exe --dir "${path}"`
-      : "Opening another folder needs a restart: kantoku.exe --dir <path>",
+      ? t(
+          "workspace.restart.path",
+          'Switching workspace needs a restart: kantoku.exe --dir "{path}"',
+        ).replace("{path}", path)
+      : t(
+          "workspace.restart",
+          "Opening another folder needs a restart: kantoku.exe --dir <path>",
+        ),
     { kind: "info", timeout: 6500 },
   );
 }
@@ -1310,7 +1329,12 @@ function sessionMetaSummary() {
 
 function renderHeader() {
   const workspacePath = state.workspace?.workspace || "";
-  $("workspace-name").textContent = workspacePath || "Workspace";
+  const workspaceShort = workspacePath ? basename(workspacePath) || workspacePath : "";
+  const workspaceLabel = workspacePath
+    ? `${workspaceShort} · ${workspacePath}`
+    : t("topbar.workspace.prefix", "Workspace");
+  $("workspace-name").textContent = workspaceLabel;
+  $("workspace-name").title = workspacePath;
   $("workspace-button").title = workspacePath || "Workspace";
   $("workspace-button").setAttribute(
     "aria-label",
@@ -7265,7 +7289,16 @@ function setupShortcuts() {
     .install(document);
 }
 
+async function initializeLocale() {
+  if (hasSavedLocale()) return;
+  const res = await attempt("gui.locale.get");
+  if (res.ok && res.value?.locale) {
+    setLocale(res.value.locale, { persist: false });
+  }
+}
+
 async function boot() {
+  await initializeLocale();
   loadSelectedProviderModel();
   loadCollapsed();
   loadTheme();

@@ -16,6 +16,13 @@ import {
 } from "./chat-model.js";
 import { formatClock, formatTokens } from "./format.js";
 import { formatHarnessChange } from "./harness.js";
+import { t } from "./i18n.js";
+
+function actorLabel(role) {
+  return role === "user"
+    ? t("chat.actor.user", "USER")
+    : t("chat.actor.supervisor", "SUPERVISOR");
+}
 
 function jsonBlock(value) {
   let text;
@@ -113,14 +120,16 @@ function renderUrlFold(source) {
         type: "button",
         class: "tiny",
         "data-copy-text": url,
-        text: "Copy",
+        text: t("chat.copy", "Copy"),
       }),
     ),
   );
   return fold({
     className: "url-fold",
     title: "🔗",
-    tooltip: urls.length === 1 ? "URL" : `URLs (${urls.length})`,
+    tooltip: urls.length === 1
+      ? t("chat.urls.one", "URL")
+      : t("chat.urls.many", "URLs ({count})").replace("{count}", String(urls.length)),
     hint: urls[0],
     body: h("div", { class: "url-fold-list" }, ...rows),
     open: false,
@@ -144,7 +153,7 @@ function renderContextFolds(contexts) {
   return fold({
     className: "context-fold context-group",
     title: "📎",
-    tooltip: `Context (${contexts.length})`,
+    tooltip: t("chat.context.count", "Context ({count})").replace("{count}", String(contexts.length)),
     hint: contexts.map((ctx) => ctx.title).join(", "),
     body: h("div", { class: "tool-group-body" }, ...contexts.map(buildFold)),
     open: false,
@@ -198,9 +207,11 @@ export class ChatView {
       const code = holder ? holder.querySelector("pre code") : null;
       if (code) {
         copyText(code.textContent).then((ok) => {
-          copyButton.textContent = ok ? "Copied" : "Copy failed";
+          copyButton.textContent = ok
+            ? t("chat.copied", "Copied")
+            : t("chat.copyFailed", "Copy failed");
           window.setTimeout(() => {
-            copyButton.textContent = "Copy";
+            copyButton.textContent = t("chat.copy", "Copy");
           }, 1400);
         });
       }
@@ -210,9 +221,11 @@ export class ChatView {
     if (copyRawButton) {
       const text = copyRawButton.dataset.copyText || "";
       copyText(text).then((ok) => {
-        copyRawButton.textContent = ok ? "Copied" : "Copy failed";
+        copyRawButton.textContent = ok
+          ? t("chat.copied", "Copied")
+          : t("chat.copyFailed", "Copy failed");
         window.setTimeout(() => {
-          copyRawButton.textContent = "Copy";
+          copyRawButton.textContent = t("chat.copy", "Copy");
         }, 1400);
       });
       return;
@@ -242,7 +255,7 @@ export class ChatView {
       const article = copyMessage.closest(".message");
       const text = article ? article.innerText : "";
       copyText(text).then((ok) => {
-        if (ok) showToast("Message copied");
+        if (ok) showToast(t("chat.messageCopied", "Message copied"));
       });
     }
   }
@@ -250,7 +263,7 @@ export class ChatView {
   setTitle(text, meta = "") {
     const title = document.getElementById("chat-title");
     const metaElement = document.getElementById("chat-meta");
-    if (title) title.textContent = text || "No session selected";
+    if (title) title.textContent = text || t("chat.noSession", "No session selected");
     if (metaElement) metaElement.textContent = meta || "";
   }
 
@@ -274,8 +287,8 @@ export class ChatView {
     this.setTitle(title, header?.createdAt ? formatClock(header.createdAt) : "");
     if (entries.length === 0) {
       this.showEmpty(
-        "No transcript yet",
-        "Send a message below to start the session.",
+        t("chat.empty", "No transcript yet"),
+        t("chat.empty.hint", "Send a message below to start the session."),
       );
     }
     const isToolEntry = (model) => {
@@ -363,8 +376,8 @@ export class ChatView {
         ?.append(
           h("span", {
             class: "chip warn pruned-chip",
-            title: "Excluded from the model context (context_edit)",
-            text: "✂ pruned",
+            title: t("chat.pruned.title", "Excluded from the model context (context_edit)"),
+            text: t("chat.pruned", "✂ pruned"),
           }),
         );
     }
@@ -399,12 +412,17 @@ export class ChatView {
           h(
             "div",
             { class: "notice-head" },
-            h("span", { class: "notice-title", text: "Earlier entries hidden" }),
+            h("span", { class: "notice-title", text: t("chat.truncated", "Earlier entries hidden") }),
             path ? h("span", { class: "notice-meta", text: path }) : null,
           ),
           h("div", {
             class: "notice-text",
-            text: `Showing the latest ${shown} of ${matched} entries. The full transcript is in the session log.`,
+            text: t(
+              "chat.truncated.detail",
+              "Showing the latest {shown} of {matched} entries. The full transcript is in the session log.",
+            )
+              .replace("{shown}", String(shown))
+              .replace("{matched}", String(matched)),
           }),
         ),
       ),
@@ -435,7 +453,7 @@ export class ChatView {
         return fold({
           className: "raw",
           title: "📄",
-          tooltip: model.title || model.type || "Entry",
+          tooltip: model.title || model.type || t("chat.entry", "Entry"),
           hint: model.ts ? formatClock(model.ts) : "",
           body: jsonBlock(model.value),
         });
@@ -653,7 +671,7 @@ export class ChatView {
       body.append(node);
       prev.open = true;
       const title = prev.querySelector(".fold-title");
-      if (title) title.textContent = `[Chat] (${countOf(prev)})`;
+      if (title) title.textContent = `[${t("chat.label", "Chat")}] (${countOf(prev)})`;
       return prev;
     }
     if (!isAssistant(prev)) return null;
@@ -661,8 +679,8 @@ export class ChatView {
     const body = h("div", { class: "assistant-run-body" });
     const run = fold({
       className: "assistant-run",
-      title: "[Chat] (2)",
-      tooltip: "Responses",
+      title: `[${t("chat.label", "Chat")}] (2)`,
+      tooltip: t("chat.responses", "Responses"),
       hint: "",
       body,
       open: reveal,
@@ -674,7 +692,7 @@ export class ChatView {
 
   renderToolMarkerText(text, role = "") {
     const value = String(text || "");
-    const actor = role === "user" ? "USER" : "SUPERVISOR";
+    const actor = actorLabel(role);
     const calls = value.match(/^\[tool calls?:\s*([^\]]*)\]\s*([\s\S]*)$/i);
     if (calls) {
       const names = calls[1]
@@ -684,14 +702,14 @@ export class ChatView {
       const payload = calls[2].trim();
       return fold({
         className: "tool",
-        title: `[${actor}] 🔧 ${names.join(", ") || "tool"}`,
-        tooltip: `Tool calls (${actor})`,
+        title: `[${actor}] 🔧 ${names.join(", ") || t("chat.tool", "tool")}`,
+        tooltip: t("chat.tool.calls", "Tool calls ({actor})").replace("{actor}", actor),
         hint: payload ? markdownToText(payload, 90) : names.join(", "),
         body: payload
           ? h("pre", { class: "json" }, h("code", { text: payload }))
           : h("div", {
               class: "field-hint",
-              text: "No tool arguments were recorded for this step.",
+              text: t("chat.tool.noArgs", "No tool arguments were recorded for this step."),
             }),
         open: true,
       });
@@ -703,13 +721,15 @@ export class ChatView {
       return fold({
         className: "tool",
         title: `[${actor}] 🔧 ${name}`,
-        tooltip: `Tool: ${name} (${actor})`,
+        tooltip: t("chat.tool.call", "Tool: {name} ({actor})")
+          .replace("{name}", name)
+          .replace("{actor}", actor),
         hint: markdownToText(payload, 90),
         body: payload
           ? h("pre", { class: "json" }, h("code", { text: payload }))
           : h("div", {
               class: "field-hint",
-              text: "No tool arguments were recorded for this step.",
+              text: t("chat.tool.noArgs", "No tool arguments were recorded for this step."),
             }),
         open: true,
       });
@@ -721,7 +741,9 @@ export class ChatView {
       return fold({
         className: "tool-result",
         title: `[${actor}] 📦 ${name}`,
-        tooltip: `Result: ${name} (${actor})`,
+        tooltip: t("chat.tool.result", "Result: {name} ({actor})")
+          .replace("{name}", name)
+          .replace("{actor}", actor),
         hint: markdownToText(payload, 90),
         body: h("pre", { class: "json" }, h("code", { text: payload })),
         open: true,
@@ -747,12 +769,12 @@ export class ChatView {
           ? h(
               "div",
               { class: "fold-nested-wrap" },
-              h("div", { class: "field-hint", text: summarizeToolInput(block.input) || "Arguments" }),
+              h("div", { class: "field-hint", text: summarizeToolInput(block.input) || t("chat.arguments", "Arguments") }),
               fold({
                 className: "raw",
                 title: "🧾",
-                tooltip: "Arguments JSON",
-                hint: `${rawJson.length} chars`,
+                tooltip: t("chat.arguments.json", "Arguments JSON"),
+                hint: t("chat.chars", "{count} chars").replace("{count}", String(rawJson.length)),
                 body: jsonBlock(block.input),
                 open: false,
               }),
@@ -760,8 +782,8 @@ export class ChatView {
           : jsonBlock(block.input);
         return fold({
           className: "tool",
-          title: `[${role === "user" ? "USER" : "SUPERVISOR"}] 🔧 ${block.name}`,
-          tooltip: `Tool: ${block.name}`,
+          title: `[${actorLabel(role)}] 🔧 ${block.name}`,
+          tooltip: t("chat.tool.name", "Tool: {name}").replace("{name}", block.name),
           hint: summarizeToolInput(block.input),
           body,
           open: true,
@@ -779,8 +801,10 @@ export class ChatView {
               fold({
                 className: "raw",
                 title: "📄",
-                tooltip: "Full output",
-                hint: `${lines.length} lines · ${text.length} chars`,
+                tooltip: t("chat.fullOutput", "Full output"),
+                hint: t("chat.linesChars", "{lines} lines · {chars} chars")
+                  .replace("{lines}", String(lines.length))
+                  .replace("{chars}", String(text.length)),
                 body: h("pre", { class: "json" }, h("code", { text })),
                 open: false,
               }),
@@ -788,8 +812,8 @@ export class ChatView {
           : h("pre", { class: "json" }, h("code", { text }));
         return fold({
           className: `tool-result${block.error ? " error" : ""}`,
-          title: `[${role === "user" ? "USER" : "SUPERVISOR"}] 📦 ${block.name}`,
-          tooltip: `Result: ${block.name}`,
+          title: `[${actorLabel(role)}] 📦 ${block.name}`,
+          tooltip: t("chat.tool.resultName", "Result: {name}").replace("{name}", block.name),
           hint: markdownToText(text, 90),
           body,
           open: true,
@@ -799,17 +823,17 @@ export class ChatView {
         return fold({
           className: "thinking",
           title: "🧠",
-          tooltip: "Reasoning",
+          tooltip: t("chat.reasoning", "Reasoning"),
           hint: markdownToText(block.text, 90),
           body: h("div", { class: "md", html: renderMarkdown(block.text) }),
         });
       case "image":
-        return h("div", { class: "chip muted", text: `[image ${block.media}]` });
+        return h("div", { class: "chip muted", text: t("chat.image", "[image {media}]").replace("{media}", String(block.media)) });
       default:
         return fold({
           className: "raw",
           title: "🧱",
-          tooltip: "Raw block",
+          tooltip: t("chat.rawBlock", "Raw block"),
           body: jsonBlock(block.value),
         });
     }
@@ -857,14 +881,14 @@ export class ChatView {
           class: "tiny msg-collapse",
           text: "▾",
           hidden: true,
-          title: "Collapse message",
+          title: t("chat.collapse", "Collapse message"),
         })
       : null;
     const kindLabel = canCollapse
       ? h("span", {
           class: "kind-label",
-          text: isPrompt ? "[Prompt]" : "[Chat]",
-          title: isPrompt ? "Prompt" : "Chat reply",
+          text: isPrompt ? `[${t("chat.kind.prompt", "Prompt")}]` : `[${t("chat.label", "Chat")}]`,
+          title: isPrompt ? t("chat.kind.prompt", "Prompt") : t("chat.kind.reply", "Chat reply"),
         })
       : null;
     const headerContext = h("span", { class: "message-context" });
@@ -880,7 +904,11 @@ export class ChatView {
         modelChip ? h("span", { class: "chip", text: modelChip }) : null,
         model.ts ? h("time", { class: "time", text: formatClock(model.ts) }) : null,
         model.usage
-          ? h("span", { class: "chip", title: "Token usage", text: usageSummary(model.usage) })
+          ? h("span", {
+              class: "chip",
+              title: t("chat.tokenUsage", "Token usage"),
+              text: usageSummary(model.usage),
+            })
           : null,
         h(
           "span",
@@ -890,8 +918,8 @@ export class ChatView {
                 type: "button",
                 class: "tiny",
                 "data-branch": model.id,
-                title: "Switch this session's active leaf to this message (in-place branch)",
-                text: "Branch here",
+                title: t("chat.action.branch.title", "Switch this session's active leaf to this message (in-place branch)"),
+                text: t("chat.action.branch", "Branch here"),
               })
             : null,
           model.id
@@ -899,8 +927,8 @@ export class ChatView {
                 type: "button",
                 class: "tiny",
                 "data-fork-entry": model.id,
-                title: "Fork a new session file from this message",
-                text: "Fork",
+                title: t("chat.action.fork.title", "Fork a new session file from this message"),
+                text: t("chat.action.fork", "Fork"),
               })
             : null,
           model.id
@@ -908,8 +936,8 @@ export class ChatView {
                 type: "button",
                 class: "tiny",
                 "data-label": model.id,
-                title: "Add a label to this message",
-                text: "Label",
+                title: t("chat.action.label.title", "Add a label to this message"),
+                text: t("chat.action.label", "Label"),
               })
             : null,
           model.id
@@ -917,16 +945,16 @@ export class ChatView {
                 type: "button",
                 class: "tiny warn",
                 "data-prune": model.id,
-                title: "Exclude this entry from the model context (context_edit)",
-                text: "Prune",
+                title: t("chat.action.prune.title", "Exclude this entry from the model context (context_edit)"),
+                text: t("chat.action.prune", "Prune"),
               })
             : null,
           h("button", {
             type: "button",
             class: "tiny",
             "data-copy-message": "",
-            title: "Copy this message",
-            text: "Copy",
+            title: t("chat.action.copy.title", "Copy this message"),
+            text: t("chat.copy", "Copy"),
           }),
         ),
       ),
@@ -966,7 +994,7 @@ export class ChatView {
             text = first.split(/[\\/]/).filter(Boolean).pop() || first;
           } else if (ctx.title === "[SESSION PURPOSE]") {
             icon = "🎯";
-            text = text.split("\n")[0] || "purpose";
+            text = text.split("\n")[0] || t("chat.purpose", "purpose");
           }
           headerContext.append(
             h("span", {
@@ -1006,7 +1034,7 @@ export class ChatView {
         fold({
           className: "tool-group",
           title: `🛠️ (${toolNodes.length})`,
-          tooltip: "Tools",
+          tooltip: t("chat.tools", "Tools"),
           hint: [...new Set(toolNames)].join(", "),
           body: h("div", { class: "tool-group-body" }, ...toolNodes),
           open: false,
@@ -1020,7 +1048,9 @@ export class ChatView {
       const setCollapsed = (collapsed) => {
         body.hidden = collapsed;
         collapseBtn.textContent = collapsed ? "▸" : "▾";
-        collapseBtn.title = collapsed ? "Expand message" : "Collapse message";
+        collapseBtn.title = collapsed
+          ? t("chat.expand", "Expand message")
+          : t("chat.collapse", "Collapse message");
         article.classList.toggle("message-collapsed", collapsed);
       };
       setCollapsed(false);
@@ -1031,7 +1061,7 @@ export class ChatView {
         fold({
           className: "system-message",
           title: "⚙️",
-          tooltip: model.roleLabel || "System",
+          tooltip: model.roleLabel || t("chat.system", "System"),
           hint: markdownToText(model.text, 90),
           body,
           open: false,
@@ -1049,9 +1079,12 @@ export class ChatView {
       h(
         "header",
         { class: "message-head" },
-        h("span", { class: "role", text: "Input" }),
+        h("span", { class: "role", text: t("chat.input", "Input") }),
         model.fromSession
-          ? h("span", { class: "chip", text: `from ${model.fromSession}` })
+          ? h("span", {
+              class: "chip",
+              text: t("chat.input.from", "from {session}").replace("{session}", String(model.fromSession)),
+            })
           : null,
         model.port ? h("span", { class: "chip", text: `${model.port}@v${model.version}` }) : null,
         model.ts ? h("time", { class: "time", text: formatClock(model.ts) }) : null,
@@ -1059,7 +1092,7 @@ export class ChatView {
       fold({
         className: "input-body",
         title: "📥",
-        tooltip: "Input payload",
+        tooltip: t("chat.input.payload", "Input payload"),
         hint: markdownToText(model.text, 90),
         body: h("div", { class: "message-body md", html: renderMarkdown(model.text) }),
         open: false,
@@ -1072,7 +1105,7 @@ export class ChatView {
     return fold({
       className: "output",
       title: "📤",
-      tooltip: `Session output v${model.version}`,
+      tooltip: t("chat.output.version", "Session output v{version}").replace("{version}", String(model.version)),
       hint: markdownToText(typeof model.output === "string" ? model.output : JSON.stringify(model.output), 90),
       body: jsonBlock(model.output),
     });
@@ -1083,7 +1116,7 @@ export class ChatView {
       ? fold({
           className: "notice-text",
           title: "ℹ️",
-          tooltip: "Details",
+          tooltip: t("chat.details", "Details"),
           hint: markdownToText(model.text, 90),
           body: h("div", { class: "md", html: renderMarkdown(model.text) }),
           open: false,
@@ -1133,7 +1166,12 @@ export class ChatView {
     return h(
       "div",
       { class: "usage-line" },
-      h("span", { class: "chip", text: model.role ? `usage · ${model.role}` : "usage" }),
+      h("span", {
+        class: "chip",
+        text: model.role
+          ? t("chat.usage.role", "usage · {role}").replace("{role}", String(model.role))
+          : t("chat.usage", "usage"),
+      }),
       h("span", { class: "usage-text", text: summary }),
     );
   }
@@ -1159,14 +1197,14 @@ export class ChatView {
       {
         class: `harness-separator${pending ? " pending" : ""}`,
         dataset: { from: previous, to: harness },
-        title: pending ? "Applies from the next turn" : "",
+        title: pending ? t("chat.harness.nextTurn", "Applies from the next turn") : "",
       },
       h("span", {
         class: "harness-separator-label",
         text: formatHarnessChange(previous, harness, (id) => this.harnessLabelFor(id)),
       }),
       pending
-        ? h("span", { class: "harness-separator-pending", text: "next turn" })
+        ? h("span", { class: "harness-separator-pending", text: t("chat.harness.nextTurn.short", "next turn") })
         : null,
     );
   }
@@ -1195,7 +1233,8 @@ export class ChatView {
 
   // --- Streaming -----------------------------------------------------------
 
-  showPending(label = "Waiting for response") {
+  showPending(label = null) {
+    const pendingLabel = label || t("chat.waiting", "Waiting for response");
     this.clearPending();
     this.clearEmpty();
     const article = h(
@@ -1204,8 +1243,8 @@ export class ChatView {
       h(
         "div",
         { class: "message-head" },
-        h("span", { class: "role", text: "Supervisor" }),
-        h("span", { class: "chip streaming-chip", text: "waiting…" }),
+        h("span", { class: "role", text: t("chat.supervisor", "Supervisor") }),
+        h("span", { class: "chip streaming-chip", text: t("chat.waiting.short", "waiting…") }),
       ),
       h(
         "div",
@@ -1215,7 +1254,7 @@ export class ChatView {
           h("span"),
           h("span"),
         ),
-        h("span", { class: "pending-label", text: label }),
+        h("span", { class: "pending-label", text: pendingLabel }),
       ),
     );
     this.pendingNode = article;
@@ -1243,18 +1282,20 @@ export class ChatView {
       type: "button",
       class: "tiny msg-collapse",
       text: "▾",
-      title: "Collapse message",
+      title: t("chat.collapse", "Collapse message"),
     });
     const kindLabel = h("span", {
       class: "kind-label",
-      text: "[Chat]",
-      title: "Chat reply",
+      text: `[${t("chat.label", "Chat")}]`,
+      title: t("chat.kind.reply", "Chat reply"),
     });
     const setCollapsed = (collapsed) => {
       body.hidden = collapsed;
       extras.hidden = collapsed;
       collapseBtn.textContent = collapsed ? "▸" : "▾";
-      collapseBtn.title = collapsed ? "Expand message" : "Collapse message";
+      collapseBtn.title = collapsed
+        ? t("chat.expand", "Expand message")
+        : t("chat.collapse", "Collapse message");
       article.classList.toggle("message-collapsed", collapsed);
     };
     collapseBtn.addEventListener("click", () => setCollapsed(!body.hidden));
@@ -1262,10 +1303,10 @@ export class ChatView {
       h(
         "header",
         { class: "message-head" },
-        h("span", { class: "role", text: "Supervisor" }),
+        h("span", { class: "role", text: t("chat.supervisor", "Supervisor") }),
         collapseBtn,
         kindLabel,
-        h("span", { class: "chip streaming-chip", text: "streaming…" }),
+        h("span", { class: "chip streaming-chip", text: t("chat.streaming", "streaming…") }),
       ),
       body,
       extras,
@@ -1335,7 +1376,7 @@ export class ChatView {
     const chip = stream.article.querySelector(".streaming-chip");
     if (chip) {
       const status = String(params.status || "completed");
-      chip.textContent = status;
+      chip.textContent = t(`chat.streamStatus.${status}`, status);
       chip.className = `chip status-${status}`;
     }
     if (params.error) {
@@ -1355,7 +1396,7 @@ export class ChatView {
       const details = fold({
         className: "tool-group",
         title: "🛠️ (0)",
-        tooltip: "Tools",
+        tooltip: t("chat.tools", "Tools"),
         hint: "",
         body: groupBody,
         open: false,
@@ -1375,11 +1416,14 @@ export class ChatView {
 
   appendToolCall(params) {
     if (!this.stream) this.beginStream(params);
-    const toolName = params.tool || "tool";
+    const toolName = params.tool || t("chat.tool", "tool");
+    const supervisor = t("chat.actor.supervisor", "SUPERVISOR");
     const details = fold({
       className: "tool",
-      title: `[SUPERVISOR] 🔧 ${toolName}`,
-      tooltip: `Tool: ${toolName} (SUPERVISOR)`,
+      title: `[${supervisor}] 🔧 ${toolName}`,
+      tooltip: t("chat.tool.call", "Tool: {name} ({actor})")
+        .replace("{name}", toolName)
+        .replace("{actor}", supervisor),
       hint: summarizeToolInput(params.arguments),
       body: jsonBlock(params.arguments),
       open: true,
@@ -1390,12 +1434,15 @@ export class ChatView {
 
   appendToolResult(params) {
     if (!this.stream) this.beginStream(params);
-    const toolName = params.tool || "tool";
+    const toolName = params.tool || t("chat.tool", "tool");
+    const user = t("chat.actor.user", "USER");
     const text = String(params.text ?? params.detail ?? "");
     const details = fold({
       className: "tool-result",
-      title: `[USER] 📦 ${toolName}`,
-      tooltip: `Result: ${toolName} (USER)`,
+      title: `[${user}] 📦 ${toolName}`,
+      tooltip: t("chat.tool.result", "Result: {name} ({actor})")
+        .replace("{name}", toolName)
+        .replace("{actor}", user),
       hint: markdownToText(text, 90),
       body: h("pre", { class: "json" }, h("code", { text })),
       open: true,
@@ -1406,7 +1453,9 @@ export class ChatView {
 
   appendNoticeEvent(params) {
     const text = params.text || params.detail || "";
-    const title = params.name ? `Notice: ${params.name}` : "Notice";
+    const title = params.name
+      ? t("chat.notice.named", "Notice: {name}").replace("{name}", String(params.name))
+      : t("chat.notice", "Notice");
     this.timeline.append(
       h(
         "article",
@@ -1420,7 +1469,7 @@ export class ChatView {
             ? fold({
                 className: "notice-text",
                 title: "ℹ️",
-          tooltip: "Details",
+                tooltip: t("chat.details", "Details"),
                 hint: markdownToText(text, 90),
                 body: h("div", { class: "md", html: renderMarkdown(text) }),
                 open: false,
@@ -1437,11 +1486,13 @@ export class ChatView {
       this.renderNotice({
         kind: "notice",
         tone: "compaction",
-        title: "Context compacted",
+        title: t("chat.compacted", "Context compacted"),
         text: String(params.summary || params.text || ""),
         meta:
           params.tokensBefore != null
-            ? `${formatTokens(params.tokensBefore)} → ${formatTokens(params.tokensAfter)} tokens`
+            ? t("chat.tokensTransition", "{before} → {after} tokens")
+                .replace("{before}", formatTokens(params.tokensBefore))
+                .replace("{after}", formatTokens(params.tokensAfter))
             : "",
       }),
     );
@@ -1458,13 +1509,16 @@ export class ChatView {
         h(
           "div",
           { class: "notice-main" },
-          h("div", { class: "notice-head" }, h("span", { class: "notice-title", text: "Error" })),
-          h("div", { class: "notice-text", text: String(message || "Unknown error") }),
+          h("div", { class: "notice-head" }, h("span", { class: "notice-title", text: t("chat.error", "Error") })),
+          h("div", {
+            class: "notice-text",
+            text: String(message || t("chat.unknownError", "Unknown error")),
+          }),
           detail
             ? fold({
                 className: "raw",
                 title: "ℹ️",
-          tooltip: "Details",
+                tooltip: t("chat.details", "Details"),
                 body: jsonBlock(detail),
               })
             : null,

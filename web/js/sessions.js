@@ -3,18 +3,19 @@
 
 import { h } from "./dom.js";
 import { relativeTime } from "./format.js";
+import { t } from "./i18n.js";
 
 let draggingSessionId = null;
 let draggingSession = null;
 let draggingProjectId = null;
 
 function sessionStatusTitle(session) {
-  if (session.kind === "attention") return "Needs attention";
-  if (session.kind === "unread") return "Unread output";
-  if (session.kind === "running") return "Running";
-  if (session.kind === "dormant") return "Dormant";
-  if (session.kind === "archived") return "Archived";
-  return "Idle";
+  if (session.kind === "attention") return t("sessions.status.attention", "Needs attention");
+  if (session.kind === "unread") return t("sessions.status.unread", "Unread output");
+  if (session.kind === "running") return t("sessions.status.running", "Running");
+  if (session.kind === "dormant") return t("sessions.status.dormant", "Dormant");
+  if (session.kind === "archived") return t("sessions.status.archived", "Archived");
+  return t("sessions.status.idle", "Idle");
 }
 
 
@@ -50,8 +51,8 @@ export class SessionsView {
         h(
           "div",
           { class: "empty-state" },
-          h("div", { class: "empty-title", text: "No sessions yet" }),
-          h("div", { class: "empty-hint", text: "Create a session to start supervising." }),
+          h("div", { class: "empty-title", text: t("sessions.empty", "No sessions yet") }),
+          h("div", { class: "empty-hint", text: t("sessions.empty.hint", "Create a session to start supervising.") }),
         ),
       );
       return;
@@ -76,7 +77,9 @@ export class SessionsView {
     const caret = h("button", {
       type: "button",
       class: `caret${group.collapsed ? " collapsed" : ""}`,
-      "aria-label": group.collapsed ? "Expand project" : "Collapse project",
+      "aria-label": group.collapsed
+        ? t("sessions.project.expand", "Expand project")
+        : t("sessions.project.collapse", "Collapse project"),
       "aria-expanded": String(!group.collapsed),
       text: "▾",
     });
@@ -88,14 +91,20 @@ export class SessionsView {
     const attention = group.attentionCount
       ? h("span", {
           class: "mini-count attention",
-          title: `${group.attentionCount} sessions need attention`,
+          title: t("sessions.project.attention", "{count} sessions need attention").replace(
+            "{count}",
+            String(group.attentionCount),
+          ),
           text: `!${group.attentionCount}`,
         })
       : null;
     const unread = group.unreadCount
       ? h("span", {
           class: "mini-count unread",
-          title: `${group.unreadCount} unread sessions`,
+          title: t("sessions.project.unread", "{count} unread sessions").replace(
+            "{count}",
+            String(group.unreadCount),
+          ),
           text: `●${group.unreadCount}`,
         })
       : null;
@@ -103,8 +112,12 @@ export class SessionsView {
     const pin = h("button", {
       type: "button",
       class: `pin${group.pinned ? " pinned" : ""}`,
-      title: group.pinned ? "Unpin project" : "Pin project",
-      "aria-label": group.pinned ? "Unpin project" : "Pin project",
+      title: group.pinned
+        ? t("sessions.project.unpin", "Unpin project")
+        : t("sessions.project.pin", "Pin project"),
+      "aria-label": group.pinned
+        ? t("sessions.project.unpin", "Unpin project")
+        : t("sessions.project.pin", "Pin project"),
       text: group.pinned ? "★" : "☆",
     });
     pin.addEventListener("click", (event) => {
@@ -113,7 +126,7 @@ export class SessionsView {
     });
     if (group.pinned && !group.unclassified) {
       pin.draggable = true;
-      pin.title = "Drag onto another pinned project to reorder";
+      pin.title = t("sessions.project.reorder", "Drag onto another pinned project to reorder");
       pin.addEventListener("dragstart", (event) => {
         draggingProjectId = group.id;
         event.dataTransfer.effectAllowed = "move";
@@ -132,8 +145,8 @@ export class SessionsView {
     const menu = h("button", {
       type: "button",
       class: "icon-button",
-      title: "Project actions",
-      "aria-label": "Project actions",
+      title: t("sessions.project.actions", "Project actions"),
+      "aria-label": t("sessions.project.actions", "Project actions"),
       text: "⋯",
     });
     menu.addEventListener("click", (event) => {
@@ -154,14 +167,16 @@ export class SessionsView {
         class: `project-name${group.unclassified ? " muted" : ""}`,
         text: group.title,
         title: group.unclassified
-          ? "Sessions directly under the Workspace"
+          ? t("sessions.project.unclassifiedTitle", "Sessions directly under the Workspace")
           : `${group.title} (${group.id})`,
       }),
       group.hasGoal
         ? h("span", {
             class: `goal-chip${group.goalAchieved ? " achieved" : ""}`,
             title: group.goal,
-            text: group.goalAchieved ? "◎ goal achieved" : "◎ goal",
+            text: group.goalAchieved
+              ? t("sessions.project.goalAchieved", "◎ goal achieved")
+              : t("sessions.project.goal", "◎ goal"),
           })
         : null,
       h("span", { class: "project-counts" }, attention, unread),
@@ -230,8 +245,8 @@ export class SessionsView {
           h("div", {
             class: "group-empty",
             text: group.unclassified
-              ? "No sessions directly under the Workspace."
-              : "No sessions in this project.",
+              ? t("sessions.group.empty.unclassified", "No sessions directly under the Workspace.")
+              : t("sessions.group.empty.project", "No sessions in this project."),
           }),
         );
       }
@@ -259,7 +274,9 @@ export class SessionsView {
       ? h("button", {
           type: "button",
           class: `caret${session.collapsed ? " collapsed" : ""}`,
-          "aria-label": session.collapsed ? "Expand session" : "Collapse session",
+          "aria-label": session.collapsed
+            ? t("sessions.session.expand", "Expand session")
+            : t("sessions.session.collapse", "Collapse session"),
           text: "▾",
         })
       : h("span", { class: "caret-spacer" });
@@ -278,7 +295,7 @@ export class SessionsView {
         }`,
         title:
           session.id === runningSessionId
-            ? "Agent is running in this session"
+            ? t("sessions.session.agentRunning", "Agent is running in this session")
             : sessionStatusTitle(session),
         text: session.symbol,
       }),
@@ -287,9 +304,11 @@ export class SessionsView {
         type: "button",
         class: `pin row-pin${session.pinned ? " pinned" : ""}`,
         title: session.pinned
-          ? "Unpin session (drag onto another pinned session to reorder)"
-          : "Pin session",
-        "aria-label": session.pinned ? "Unpin session" : "Pin session",
+          ? t("sessions.session.unpinReorder", "Unpin session (drag onto another pinned session to reorder)")
+          : t("sessions.session.pin", "Pin session"),
+        "aria-label": session.pinned
+          ? t("sessions.session.unpin", "Unpin session")
+          : t("sessions.session.pin", "Pin session"),
         text: session.pinned ? "★" : "☆",
         onclick: (event) => {
           event.stopPropagation();
@@ -307,8 +326,8 @@ export class SessionsView {
       h("button", {
         type: "button",
         class: "icon-button row-menu",
-        title: "Session actions",
-        "aria-label": "Session actions",
+        title: t("sessions.session.actions", "Session actions"),
+        "aria-label": t("sessions.session.actions", "Session actions"),
         text: "⋯",
         onclick: (event) => {
           event.stopPropagation();

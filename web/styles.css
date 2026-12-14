@@ -2590,6 +2590,28 @@ pre.json {
   white-space: nowrap;
 }
 
+.menu-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  text-align: left;
+}
+
+.menu-text .menu-label {
+  flex: none;
+}
+
+.menu-detail {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .menu-hint {
   color: var(--faint);
   font-size: 10px;

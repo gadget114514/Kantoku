@@ -6,6 +6,7 @@
 // session.  The layout is a pure function and can be unit tested in Node.
 
 import { h } from "./dom.js";
+import { t } from "./i18n.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const NODE_WIDTH = 172;
@@ -512,15 +513,18 @@ export class GraphView {
       const clear = h("button", {
         type: "button",
         class: "chip",
-        title: "Show every project",
-        text: "× show all",
+        title: t("graph.showAll.title", "Show every project"),
+        text: t("graph.showAll", "× show all"),
       });
       clear.addEventListener("click", () => this.setProjectFilter(""));
       this.container.append(
         h(
           "div",
           { class: "graph-filter" },
-          h("span", { class: "chip warn", text: `project: ${project?.title || this.projectFilter}` }),
+          h("span", {
+            class: "chip warn",
+            text: t("graph.project", "project: {name}").replace("{name}", project?.title || this.projectFilter),
+          }),
           clear,
         ),
       );
@@ -530,8 +534,8 @@ export class GraphView {
         h(
           "div",
           { class: "empty-state" },
-          h("div", { class: "empty-title", text: "No sessions in the graph" }),
-          h("div", { class: "empty-hint", text: "Create a session to see it here." }),
+          h("div", { class: "empty-title", text: t("graph.empty", "No sessions in the graph") }),
+          h("div", { class: "empty-hint", text: t("graph.empty.hint", "Create a session to see it here.") }),
         ),
       );
       return;
@@ -540,15 +544,23 @@ export class GraphView {
     const legend = h(
       "div",
       { class: "graph-legend" },
-      h("span", { class: "chip", text: "node = session" }),
-      h("span", { class: "chip", text: "solid = port edge" }),
-      h("span", { class: "chip", text: "dashed = parent" }),
-      hasBrokenEdges ? h("span", { class: "chip bad", text: "red = broken edge" }) : null,
-      this.onConnect ? h("span", { class: "chip", text: "drag ● → node = connect" }) : null,
-      this.onDisconnect ? h("span", { class: "chip", text: "click edge = edit" }) : null,
-      this.onSessionMenu ? h("span", { class: "chip", text: "right-click node = actions" }) : null,
+      h("span", { class: "chip", text: t("graph.legend.node", "node = session") }),
+      h("span", { class: "chip", text: t("graph.legend.port", "solid = port edge") }),
+      h("span", { class: "chip", text: t("graph.legend.parent", "dashed = parent") }),
+      hasBrokenEdges
+        ? h("span", { class: "chip bad", text: t("graph.legend.broken", "red = broken edge") })
+        : null,
+      this.onConnect
+        ? h("span", { class: "chip", text: t("graph.legend.connect", "drag ● → node = connect") })
+        : null,
+      this.onDisconnect
+        ? h("span", { class: "chip", text: t("graph.legend.edit", "click edge = edit") })
+        : null,
+      this.onSessionMenu
+        ? h("span", { class: "chip", text: t("graph.legend.actions", "right-click node = actions") })
+        : null,
       this.onMoveSession
-        ? h("span", { class: "chip", text: "Alt+drag → node = child · drag → header = move" })
+        ? h("span", { class: "chip", text: t("graph.legend.move", "Alt+drag → node = child · drag → header = move") })
         : null,
       Object.keys(this.positions).length ? this.resetButton() : null,
     );
@@ -746,7 +758,10 @@ export class GraphView {
           "data-project-id": group.unclassified ? "" : group.projectId,
         },
         h("span", { class: "graph-group-title", text: group.title }),
-        h("span", { class: "chip muted", text: `${group.nodes.length} session${group.nodes.length === 1 ? "" : "s"}` }),
+        h("span", {
+          class: "chip muted",
+          text: t("graph.group.sessions", "{count} sessions").replace("{count}", String(group.nodes.length)),
+        }),
       ),
       canvas,
     );
@@ -912,7 +927,12 @@ export class GraphView {
   }
 
   resetButton() {
-    const button = h("button", { type: "button", class: "chip", title: "Forget dragged positions", text: "reset layout" });
+    const button = h("button", {
+      type: "button",
+      class: "chip",
+      title: t("graph.reset.title", "Forget dragged positions"),
+      text: t("graph.reset", "reset layout"),
+    });
     button.addEventListener("click", () => this.resetLayout());
     return button;
   }
@@ -1037,14 +1057,24 @@ export class GraphView {
         }),
       ),
     );
-    const cancelBtn = h("button", { type: "button", class: "ghost small", text: "Cancel" });
-    const connectBtn = h("button", { type: "submit", class: "primary small", text: "Connect" });
+    const cancelBtn = h("button", {
+      type: "button",
+      class: "ghost small",
+      text: t("common.cancel", "Cancel"),
+    });
+    const connectBtn = h("button", {
+      type: "submit",
+      class: "primary small",
+      text: t("graph.connect", "Connect"),
+    });
     const picker = h(
       "form",
       {
         class: "graph-port-picker",
         role: "dialog",
-        "aria-label": `Connect ${fromNode.title} to ${toNode.title}`,
+        "aria-label": t("graph.picker.aria", "Connect {from} to {to}")
+          .replace("{from}", fromNode.title)
+          .replace("{to}", toNode.title),
       },
       h(
         "div",
@@ -1057,13 +1087,13 @@ export class GraphView {
       h(
         "label",
         { class: "field" },
-        h("span", { class: "field-label", text: "From (out)" }),
+        h("span", { class: "field-label", text: t("graph.picker.from", "From (out)") }),
         fromSelect,
       ),
       h(
         "label",
         { class: "field" },
-        h("span", { class: "field-label", text: "To (in)" }),
+        h("span", { class: "field-label", text: t("graph.picker.to", "To (in)") }),
         toSelect,
       ),
       h("div", { class: "graph-port-picker-actions" }, cancelBtn, connectBtn),
