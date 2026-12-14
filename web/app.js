@@ -7005,6 +7005,24 @@ function handleAgentEvent(params) {
   renderActivity();
 }
 
+async function resumeLiveStream() {
+  if (!rpc.available || !state.activeSessionId) return;
+  const wasRunning = Boolean(state.agentStatus?.running);
+  const res = await attempt("agent.status");
+  if (!res.ok) return;
+  const status = res.value || {};
+  state.agentStatus = status;
+  const sessionId = String(status.sessionId || "");
+  const text = String(status.partialText || "");
+  if (status.running && sessionId && sessionId === state.activeSessionId && text) {
+    chat.seedStream({ sessionId, runId: String(status.runId || ""), text });
+  } else if (wasRunning && !status.running) {
+    // The turn finished while this page was booting; pull the persisted one.
+    await reloadActiveSessionEntries();
+  }
+  renderActivity();
+}
+
 async function refreshLight() {
   const [status, usage, agent] = await Promise.all([
     attempt("workspace.status"),
@@ -7519,6 +7537,7 @@ async function boot() {
   await loadGuiStateFromDisk();
   await syncWorkspaceRegistryFromDisk();
   await refreshWorkspaceData();
+  await resumeLiveStream();
   await loadProviderConfig();
   if (state.workspace?.workspace) recordWorkspace(state.workspace.workspace);
 

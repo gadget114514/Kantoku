@@ -40,6 +40,8 @@ const char* agent_event_type(agent::AgentEventType type) {
       return "agent.compaction";
     case AgentEventType::Usage:
       return "agent.usage";
+    case AgentEventType::StepCommitted:
+      return "agent.step_committed";
   }
   return "agent.notice";
 }
@@ -486,6 +488,7 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
     active_run_ = request.run_id.empty()
                       ? "run-" + std::to_string(runs_)
                       : request.run_id;
+    partial_text_.clear();
     run_id = active_run_;
   }
 
@@ -507,6 +510,7 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
       service->active_.reset();
       service->active_session_.clear();
       service->active_run_.clear();
+      service->partial_text_.clear();
     }
   };
 
@@ -517,6 +521,10 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
       nlohmann::json params = nlohmann::json::object();
       switch (event.type) {
         case agent::AgentEventType::TextDelta:
+          {
+            std::lock_guard<std::mutex> guard(mutex_);
+            partial_text_ += event.text;
+          }
           params["text"] = event.text;
           break;
         case agent::AgentEventType::ToolCall:
@@ -542,6 +550,12 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
         case agent::AgentEventType::Usage:
           params["usage"] = usage_to_json(event.usage);
           break;
+        case agent::AgentEventType::StepCommitted:
+          {
+            std::lock_guard<std::mutex> guard(mutex_);
+            partial_text_.clear();
+          }
+          return;
       }
       emit(agent_event_type(event.type), std::move(params));
     });
@@ -772,7 +786,8 @@ nlohmann::json SessionAgentService::status() const {
   return {{"running", active_ != nullptr},
           {"sessionId", active_session_},
           {"runId", active_run_},
-          {"runs", runs_}};
+          {"runs", runs_},
+          {"partialText", partial_text_}};
 }
 
 }  // namespace kantoku::rpc

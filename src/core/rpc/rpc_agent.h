@@ -152,6 +152,9 @@ class SessionAgentService final : public IAgentService {
   std::shared_ptr<agent::AgentLoop> active_;
   std::string active_session_;
   std::string active_run_;
+  // Uncommitted assistant text of the current LLM step. Lets a reloaded page
+  // resume the in-flight stream without duplicating persisted messages.
+  std::string partial_text_;
   int runs_ = 0;
   // Absolute user-turn count until which topic-shift proposals are suppressed
   // for a session (set when the user rejects a proposal).

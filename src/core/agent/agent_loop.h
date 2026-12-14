@@ -46,6 +46,10 @@ enum class AgentEventType {
   Notice,
   Compaction,
   Usage,
+  // Internal marker: the assistant text/tool calls of the current step were
+  // committed to the session. Hosts that keep an in-flight snapshot clear it
+  // at this point; it is never forwarded to the UI.
+  StepCommitted,
 };
 
 struct AgentEvent {

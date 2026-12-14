@@ -1339,6 +1339,29 @@ export class ChatView {
     this.schedulePaint();
   }
 
+  // Rebuilds the in-flight assistant stream after a page reload. `text` is the
+  // server-side partial buffer for the current step, so replayed deltas and
+  // freshly arriving deltas never duplicate each other.
+  seedStream({ sessionId = "", runId = "", text = "" } = {}) {
+    const value = String(text || "");
+    if (!this.stream) {
+      if (!value) return null;
+      this.beginStream({ sessionId, runId });
+      this.stream.buffer = value;
+      this.schedulePaint();
+      return this.stream;
+    }
+    if (!value) return this.stream;
+    if (value.startsWith(this.stream.buffer)) {
+      this.stream.buffer = value;
+      this.schedulePaint();
+    } else if (!this.stream.buffer.startsWith(value)) {
+      this.stream.buffer = value + this.stream.buffer;
+      this.schedulePaint();
+    }
+    return this.stream;
+  }
+
   schedulePaint() {
     const stream = this.stream;
     if (!stream || stream.frame) return;

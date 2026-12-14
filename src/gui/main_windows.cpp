@@ -55,7 +55,6 @@ constexpr UINT kBridgeOutputMessage = WM_APP + 1;
 constexpr UINT kSmokePassMessage = WM_APP + 2;
 constexpr UINT kSwitchWorkspaceMessage = WM_APP + 3;
 constexpr UINT_PTR kSmokeTimerId = 1;
-constexpr UINT_PTR kDetachedReapTimerId = 2;
 
 struct WorkspaceSwitchRequest {
   std::filesystem::path path;
@@ -1313,8 +1312,10 @@ struct AppState {
   kantoku::gui::WebViewHost host;
   std::unique_ptr<GuiRuntime> runtime;
   std::unique_ptr<kantoku::gui::NativeBridge> bridge;
-  // Runtimes whose workspace was left while an agent turn was still running.
-  // Their bridge is detached (no host traffic) until the run finishes.
+  // Runtimes whose workspace was left while work was still in progress.
+  // Their bridge is detached (no host traffic), but worker threads, agent
+  // turns, subagent calls, child processes and external connections keep
+  // running until the app exits or the workspace is opened again.
   std::vector<DetachedRuntime> detached;
   std::filesystem::path data_dir;
   // Set when --data-dir was supplied: keep that location when switching
@@ -1375,23 +1376,6 @@ void attach_bridge(AppState& state, HWND hwnd) {
   install_host_handler(state, hwnd);
 }
 
-void reap_detached(AppState& state) {
-  for (auto it = state.detached.begin(); it != state.detached.end();) {
-    bool running = false;
-    if (it->runtime && it->runtime->agent_service) {
-      running = it->runtime->agent_service->status().value("running", false);
-    }
-    if (running) {
-      ++it;
-      continue;
-    }
-    if (it->bridge) {
-      it->bridge->stop();
-    }
-    it = state.detached.erase(it);
-  }
-}
-
 bool same_workspace_path(const std::filesystem::path& a,
                          const std::filesystem::path& b) {
   return path_is_within_root(a, b) && path_is_within_root(b, a);
@@ -1402,7 +1386,6 @@ void switch_workspace(AppState& state, HWND hwnd,
   if (request.path.empty()) {
     return;
   }
-  reap_detached(state);
 
   std::filesystem::path next_data_dir;
   if (state.data_dir_explicit) {
@@ -1579,8 +1562,6 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam,
           !state->smoke_ok) {
         KillTimer(hwnd, kSmokeTimerId);
         PostMessageW(hwnd, WM_CLOSE, 0, 0);
-      } else if (state != nullptr && wparam == kDetachedReapTimerId) {
-        reap_detached(*state);
       }
       return 0;
     case WM_DESTROY:
@@ -1596,7 +1577,6 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam,
         state->detached.clear();
       }
       KillTimer(hwnd, kSmokeTimerId);
-      KillTimer(hwnd, kDetachedReapTimerId);
       PostQuitMessage(0);
       return 0;
     default:
@@ -1769,7 +1749,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   if (smoke_test) {
     SetTimer(hwnd, kSmokeTimerId, 15000, nullptr);
   }
-  SetTimer(hwnd, kDetachedReapTimerId, 1000, nullptr);
 
   MSG message{};
   while (GetMessageW(&message, nullptr, 0, 0) > 0) {

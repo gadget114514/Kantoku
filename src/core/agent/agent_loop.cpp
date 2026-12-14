@@ -370,6 +370,11 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
     if (!text.empty()) {
       result.text = text;
     }
+    if (on_event) {
+      AgentEvent committed;
+      committed.type = AgentEventType::StepCommitted;
+      on_event(committed);
+    }
 
     if (failed) {
       result.status = AgentStatus::Error;

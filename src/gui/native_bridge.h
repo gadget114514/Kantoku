@@ -44,9 +44,9 @@ class NativeBridge {
   void start();
   void stop();
 
-  // Keeps the worker threads (and any running agent turn) alive but stops
-  // delivering messages to the host and drops queued requests. Used when the
-  // window switches to another workspace while a run is still in progress.
+  // Keeps the worker threads (and any running agent turn, subagent call,
+  // external process or connection) alive but stops delivering messages to
+  // the host. Already queued requests keep executing.
   void detach();
 
   // Re-enables host delivery for a detached bridge (switching back to the

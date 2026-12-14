@@ -69,7 +69,6 @@ void NativeBridge::detach() {
   detached_ = true;
   target_ = nullptr;
   observer_ = {};
-  queue_.clear();
 }
 
 void NativeBridge::reattach(HWND target, OutgoingObserver observer) {

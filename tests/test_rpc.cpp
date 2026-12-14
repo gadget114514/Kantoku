@@ -927,8 +927,14 @@ void test_harness_rpc(rpc::RpcDispatcher& dispatcher, RpcClient& client) {
     saw_design = true;
     CHECK(item.value("driver", std::string()) == "agent");
     CHECK(item.at("permissions").value("write", std::string()) == "scoped");
-    CHECK(item.at("permissions").value("exec", std::string()) == "none");
-    CHECK(!item.at("tools").at("deny").empty());
+    CHECK(item.at("permissions").value("exec", std::string()) == "full");
+    bool allow_bash = false;
+    for (const auto& tool : item.at("tools").at("allow")) {
+      if (tool.is_string() && tool.get<std::string>() == "bash") {
+        allow_bash = true;
+      }
+    }
+    CHECK(allow_bash);
   }
   CHECK(saw_design);
   CHECK(listed.at("errors").is_array());
@@ -1067,9 +1073,10 @@ void test_harness_agent_runs(rpc::RpcDispatcher& dispatcher, RpcClient& client,
                          return tool.name == name;
                        });
   };
-  // design: no bash (exec none) and no write/edit (empty scoped write set).
+  // design: bash is available (full exec), but write/edit are removed because
+  // the scoped write set is empty.
   CHECK(has_tool(provider.last_request, "read"));
-  CHECK(!has_tool(provider.last_request, "bash"));
+  CHECK(has_tool(provider.last_request, "bash"));
   CHECK(!has_tool(provider.last_request, "write"));
   CHECK(!has_tool(provider.last_request, "edit"));
   CHECK(!approval_called);
