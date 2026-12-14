@@ -640,7 +640,8 @@ void test_session_io_regression(rpc::RpcDispatcher& dispatcher,
        {"output",
         {{"summary", "IO-OUTPUT-1"},
          {"decisions",
-          json::array({{{"key", "io"}, {"summary", "first decision"}}})},
+          json::array({{{"key", "io"},
+                        {"rationale", "first decision"}}})},
          {"openIssues", "none"}}}}));
   CHECK(first_publish.value("ok", false));
   CHECK_EQ(first_publish.at("data").value("version", 0), 1);

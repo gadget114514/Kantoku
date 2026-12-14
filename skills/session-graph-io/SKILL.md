@@ -100,9 +100,9 @@ Then produce a compact structured summary:
 ```json
 {
   "summary": "one paragraph: what was done and the current state",
-  "decisions": ["decision or trade-off"],
+  "decisions": [{"key": "decision or trade-off", "rationale": "why"}],
   "artifacts": ["path or id produced"],
-  "openIssues": ["unresolved item or next step"]
+  "openIssues": "unresolved item or next step (string; use \\n for multiple)"
 }
 ```
 
@@ -119,9 +119,9 @@ If your tool list contains `session`, call:
 {
   "action": "publish",
   "summary": "...",
-  "decisions": ["..."],
+  "decisions": [{"key": "...", "rationale": "..."}],
   "artifacts": ["..."],
-  "openIssues": ["..."],
+  "openIssues": "...",
   "rationale": "hand off the summary to connected sessions"
 }
 ```
@@ -134,7 +134,7 @@ If your tool list contains `session`, call:
 ### B. Supervisor / CLI with `session_manage`
 
 ```json
-{ "action": "publish_output", "output": { "summary": "...", "decisions": [], "artifacts": [], "openIssues": [] } }
+{ "action": "publish_output", "output": { "summary": "...", "decisions": [{"key": "...", "rationale": "..."}], "artifacts": ["..."], "openIssues": "..." } }
 ```
 
 - `output.ports` (`{ "name": value }`) is also accepted and overrides the named keys.
@@ -199,7 +199,50 @@ Tool activity is persisted as message text: either short `[tool calls: name, ...
 `[TOOL CALL ...]` / `[TOOL RESULT ...]` content, depending on the Kantoku version. The GUI live
 view has the full arguments; the transcript may not. Do not rely on it for exact tool arguments.
 
-## 7. Safety rules
+## 7. Payload and encoding gotchas
+
+### Port payload rules
+
+- `out.summary` / `in.instructions`: **string**.
+- `out.decisions`: **array of objects**. Use `key` + `rationale`:
+  ```json
+  [{"key": "retry", "rationale": "idempotent"}, {"key": "keep-cache", "rationale": "cheap to rebuild"}]
+  ```
+  - A string array such as `["retry"]` fails with
+    `port_validation_failed: ... decisions need a non-empty 'key' (and rationale)`.
+  - `key` aliases are `key`, `decision`, `id`, `name`; always use `key` for clarity.
+  - Builtin `out.decisions` fills a missing `rationale` from the key, but custom decisions
+    ports require a non-empty `rationale`. Always include both.
+- `out.artifacts`: a string array of paths (a single string is also accepted).
+- `out.openIssues`: builtin kind is **text**, so send a **string** (e.g. `"none"` or
+  `"issue A\nissue B"`). An array is rejected. Use a custom `text`/`json` port if you need a
+  structured list.
+- On validation failure, read `errorClass` / `nextActions`; only the named port is rejected.
+  Other ports in the same publish may already be stored. Fix and republish; after two failures
+  the port escalates.
+
+### Windows encoding and JSONL parsing
+
+`graph.json` and `sessions/*.jsonl` are **UTF-8**. On Windows PowerShell 5.1:
+
+- `Get-Content` defaults to the ANSI code page, so Japanese looks like mojibake. Always add
+  `-Encoding UTF8`; for a whole JSON document add `-Raw` too:
+  ```powershell
+  Get-Content -LiteralPath .kantoku\graph.json -Encoding UTF8 -Raw | ConvertFrom-Json
+  ```
+- Do not conclude the file is corrupted from `Get-Content` output. Check bytes first:
+  ```powershell
+  [System.IO.File]::ReadAllText('doc\SUMMARY.md', [System.Text.Encoding]::UTF8)
+  ```
+- Piping a JSONL file line-by-line into `ConvertFrom-Json` can fail on very long lines. Prefer
+  the helper script (Node reads UTF-8 and parses JSONL reliably):
+  ```bash
+  node .kantoku/skills/session-graph-io/session-graph.mjs summary <sessionId>
+  ```
+  Or use `[System.IO.File]::ReadLines($path, [System.Text.Encoding]::UTF8)` and parse with a
+  proper JSON parser rather than shell text processing.
+
+## 8. Safety rules
 
 - Read-only unless the user explicitly asks to send/publish.
 - Never edit `graph.json` or another session's `.jsonl`.

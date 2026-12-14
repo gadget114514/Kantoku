@@ -138,8 +138,10 @@ std::vector<ToolDefinition> make_session_tools(SessionToolDeps deps) {
       "action='publish' publishes this session's structured output: the "
       "manager validates ports, increments the output version, delivers the "
       "value to connected sessions, and wakes a receiver when its required "
-      "inputs are satisfied. Provide summary/decisions/artifacts/openIssues, "
-      "or an explicit output object (including custom output.ports).";
+      "inputs are satisfied. decisions is an array of {key, rationale} "
+      "objects; openIssues is a string (use newlines for multiple items). "
+      "Provide summary/decisions/artifacts/openIssues, or an explicit output "
+      "object (including custom output.ports).";
   session.parameters = {
       {"type", "object"},
       {"properties",
@@ -155,9 +157,23 @@ std::vector<ToolDefinition> make_session_tools(SessionToolDeps deps) {
          {{"type", "string"},
           {"description",
            "One-paragraph conclusion. Required unless 'output' is given."}}},
-        {"decisions", {{"type", "array"}, {"items", {{"type", "string"}}}}},
+        {"decisions",
+         {{"type", "array"},
+          {"description",
+           "Decisions as objects. Use key + rationale; string arrays are "
+           "rejected by the decisions port."},
+          {"items",
+           {{"type", "object"},
+            {"properties",
+             {{"key", {{"type", "string"}}},
+              {"rationale", {{"type", "string"}}}}},
+            {"required", nlohmann::json::array({"key", "rationale"})}}}}},
         {"artifacts", {{"type", "array"}, {"items", {{"type", "string"}}}}},
-        {"openIssues", {{"type", "array"}, {"items", {{"type", "string"}}}}},
+        {"openIssues",
+         {{"type", "string"},
+          {"description",
+           "Builtin out.openIssues is a text port. Use a string; separate "
+           "multiple issues with newlines."}}},
         {"output",
          {{"type", "object"},
           {"description",
