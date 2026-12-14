@@ -1,14 +1,25 @@
 # misc
 
-## `comfyui-openai-api`
+## `comfyui-workflows`
 
-ComfyUI 用の OpenAI 互換 **画像生成** API 拡張です。
+ComfyUI の native API（`POST /prompt` → `/history/{id}` → `/view`）で使う
+API 形式のワークフロー JSON です。
 
-- ComfyUI の `custom_nodes/comfyui-openai-api` にコピーして ComfyUI を再起動します。
-- `http://127.0.0.1:8188/v1/models` と
-  `http://127.0.0.1:8188/v1/images/generations` を提供します。
-- チャット用の `/v1/chat/completions` は提供しません。
+- `z_image_turbo.json` — `z-image-turbo`（既定）
+- `sdxl_lightning.json` — `dreamshaper-xl-lightning`
+- `sd15.json` — `sd15`
 
-Kantoku の `local-llm-apis` カタログでは ComfyUI を OpenAI 互換 provider として
-定義していますが、現在の Kantoku の provider 実行層はチャット専用です。画像生成には
-専用ツールが必要です。
+Kantoku の `comfyui` ツールは、`prompt` / `negativePrompt` / `size` / `n` /
+`seed` / `steps` / `cfg` / `sampler` / `scheduler` をワークフローの
+`CLIPTextEncode`・`Empty*LatentImage`・`KSampler` に差し替えて実行します。
+
+```json
+{ "action": "generate", "prompt": "a red apple", "workflow": "z-image-turbo" }
+```
+
+生成画像は `out/comfyui/` に保存されます。`action: "workflows"` で利用できる
+ワークフロー一覧を確認できます。
+
+ワークフローを追加する場合は、ComfyUI で「API 形式で保存」した JSON を
+`misc/comfyui-workflows/` に置いてください。ワークフロー名はファイル名
+（拡張子なし）です。

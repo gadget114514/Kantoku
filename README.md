@@ -12,7 +12,7 @@
   - API keys are stored in the user's private folder (`%USERPROFILE%\.kantoku\private\api_keys.json`) and referenced as `key:<provider>` (`env:` / `cred:` references still work); every agent tool is always denied access to that folder.
   - Active provider/model is selected from the left **Providers** tab with collapsible groups and pinned display.
 - **Localhost LLM Proxy**: Optional local HTTP proxy (`127.0.0.1`) that listens on a configured port and transparently forwards requests to another configured provider/model without the client noticing the switch.
-- **Minimal Core Toolset**: `read`, `write`, `edit`, `bash` (with UTF-8 output handling, raw log capture, and tail-first projection), `session` (`publish` structured output to the session graph), `mcp` (`list` / `enable` / `disable` / `register`), and `memory_query`.
+- **Minimal Core Toolset**: `read`, `write`, `edit`, `bash` (with UTF-8 output handling, raw log capture, and tail-first projection), `session` (`publish` structured output to the session graph), `comfyui` (local image generation), `mcp` (`list` / `enable` / `disable` / `register`), and `memory_query`.
 - **Switchable Harnesses & Topic-Shift Detection**:
   - Each session runs under a harness (`supervisor` / `design` / `coding`) defining its system prompt, tool set, permissions, compaction, and loop limits as JSON data (built-ins plus overrides in `<data_dir>/harnesses/`), switchable from both RPC and the GUI harness switcher while preserving conversation history.
   - Topic-shift detection (`session.topic_shift_proposed`) renders an interactive **TOPIC SHIFT SUGGESTED** card in chat (`Continue here` or `New session`).

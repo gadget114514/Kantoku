@@ -18,31 +18,43 @@ ollama serve
 ollama pull llama3.1
 ```
 
-## 2. 同梱の `local-llm-apis` カタログを使う
+## 2. 同梱の `local-llm-apis` カタログを使う（Ollama）
 
 Kantoku には `local-llm-apis` カタログが同梱されています。
 
 - `ollama` — `http://127.0.0.1:11434/v1`
-- `comfyui` — `http://127.0.0.1:8188/v1`（**OpenAI 互換拡張が必要**）
 
 1. **Settings → Catalog** を開く
 2. `local-llm-apis` を **Load / Reload**
-3. **New Session** で provider `Ollama (local)` または
-   `ComfyUI (local, OpenAI-compatible)` を選択
+3. **New Session** で provider `Ollama (local)` を選択
 
-ComfyUI の標準 API は `/prompt` などのワークフロー API で、OpenAI の
-`/v1/chat/completions` ではありません。同梱の ComfyUI 定義は OpenAI 互換拡張
-`comfyui-openai-api` を前提にしています。
+## 3. ComfyUI（native ツール）
 
-- 拡張本体は `{app}\misc\comfyui-openai-api` に同梱されています。
-- ComfyUI 側の `custom_nodes` にコピーして ComfyUI を再起動してください。
-- この拡張が提供するのは `/v1/models` と `/v1/images/generations`（画像生成）で、
-  チャット用の `/v1/chat/completions` ではありません。Kantoku の現在の provider
-  実行層はチャット専用のため、ComfyUI をチャットモデルとして選ぶと失敗します。
-  画像生成として使うには、ComfyUI 用の専用ツール（`/v1/images/generations` を呼ぶ）
-  が必要です。
+ComfyUI は LLM provider ではなく、`comfyui` ツールで native API
+（`POST /prompt` → `/history/{id}` → `/view`）を呼び出します。
 
-## 3. 手動でカタログ provider を作る
+1. ComfyUI を起動（既定 `http://127.0.0.1:8188`）
+2. `misc/comfyui-workflows/` に API 形式の workflow JSON を置く
+   - `z_image_turbo.json` / `sdxl_lightning.json` / `sd15.json` を同梱
+3. セッションで `comfyui` ツールを呼ぶ
+
+```json
+{ "action": "workflows" }
+```
+
+```json
+{
+  "action": "generate",
+  "prompt": "a red apple on a wooden table",
+  "workflow": "z-image-turbo",
+  "size": "1024x1024"
+}
+```
+
+生成画像は `out/comfyui/` に保存されます。workflow の `CLIPTextEncode`、
+`Empty*LatentImage`、`KSampler` にプロンプト・サイズ・seed などが差し替えられます。
+
+## 4. 手動でカタログ provider を作る
 
 `%LOCALAPPDATA%\Kantoku\catalog\local.json` を作成します（`LOCALAPPDATA` が無い環境では
 `~/.kantoku/catalog/local.json` など、Kantoku の config dir 配下）。
@@ -80,7 +92,7 @@ ComfyUI の標準 API は `/prompt` などのワークフロー API で、OpenAI
 - モデルを増やす場合は `models` に `{ "id": "...", "tools": true, "vision": false }` を追加。
 - カスタムポートは `endpoints.openai` を変更。
 
-## 4. 読み込む
+## 5. 読み込む
 
 1. Kantoku の **Settings → Catalog** を開く
 2. **Reload**（または Kantoku を再起動）

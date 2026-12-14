@@ -38,6 +38,7 @@
 #include "core/secrets/key_store.h"
 #include "core/secrets/provider_keys.h"
 #include "core/tools/builtin_tools.h"
+#include "core/tools/comfyui_tools.h"
 #include "core/tools/recall_tool.h"
 #include "core/tools/session_tools.h"
 #include "core/tools/tool_registry.h"
@@ -1426,6 +1427,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   };
   kantoku::tools::register_session_tools(tool_registry,
                                          std::move(session_tool_deps));
+  kantoku::tools::ComfyUiToolDeps comfyui_deps;
+  comfyui_deps.http = http.get();
+  kantoku::tools::register_comfyui_tools(tool_registry,
+                                        std::move(comfyui_deps));
   if (http != nullptr) {
     std::filesystem::path skills_dir = config.tools.skills_dir;
     if (skills_dir.empty()) {

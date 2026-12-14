@@ -29,6 +29,7 @@
 #include "core/supervisor/types.h"
 #include "core/supervisor/work_backend.h"
 #include "core/tools/builtin_tools.h"
+#include "core/tools/comfyui_tools.h"
 #include "core/tools/session_tools.h"
 #include "core/tools/supervisor_tools.h"
 #include "platform/platform.h"
@@ -949,6 +950,121 @@ void test_session_graph_tool() {
       "session", {{"action", "delete"}}, context);
   CHECK(!unknown.ok);
   CHECK(contains(unknown.error, "unknown session action"));
+}
+
+// ---------------------------------------------------------------------------
+// ComfyUI tool
+// ---------------------------------------------------------------------------
+
+class FakeComfyHttp final : public kantoku::platform::IHttpClient {
+ public:
+  kantoku::platform::HttpResponse send(
+      const kantoku::platform::HttpRequest& request) override {
+    last_request = request;
+    requests.push_back(request);
+    kantoku::platform::HttpResponse response;
+    response.status_code = 200;
+    if (request.url.find("/prompt") != std::string::npos) {
+      response.body = R"({"prompt_id":"p1","number":1,"node_errors":{}})";
+    } else if (request.url.find("/history/p1") != std::string::npos) {
+      response.body =
+          R"({"p1":{"outputs":{"9":{"images":[{"filename":"out.png","subfolder":"","type":"output"}]}},"status":{"completed":true,"status_str":"success"}}})";
+    } else if (request.url.find("/view?") != std::string::npos) {
+      response.body = "hello";
+    } else {
+      response.status_code = 404;
+      response.body = "{}";
+    }
+    return response;
+  }
+
+  kantoku::platform::HttpRequest last_request;
+  std::vector<kantoku::platform::HttpRequest> requests;
+};
+
+void test_comfyui_tool() {
+  const Path root = fresh_root();
+  const Path workflow_dir = root / "misc" / "comfyui-workflows";
+  std::error_code ec;
+  fs::create_directories(workflow_dir, ec);
+  {
+    std::ofstream out(workflow_dir / "test.json", std::ios::binary);
+    out << R"({
+      "1": {"class_type": "CLIPTextEncode", "inputs": {"text": ""}},
+      "2": {"class_type": "EmptyLatentImage", "inputs": {"width": 512, "height": 512, "batch_size": 1}},
+      "3": {"class_type": "KSampler", "inputs": {
+        "positive": ["1", 0], "negative": ["1", 0], "latent_image": ["2", 0],
+        "seed": 0, "steps": 8, "cfg": 1.0, "sampler_name": "euler",
+        "scheduler": "simple", "denoise": 1.0
+      }}
+    })";
+  }
+
+  FakeComfyHttp http;
+  kantoku::tools::ToolRegistry registry;
+  kantoku::tools::ComfyUiToolDeps deps;
+  deps.http = &http;
+  kantoku::tools::register_comfyui_tools(registry, deps);
+  CHECK(registry.find("comfyui") != nullptr);
+
+  kantoku::tools::ToolContext context;
+  context.workspace = root;
+
+  const auto workflows =
+      registry.invoke("comfyui", {{"action", "workflows"}}, context);
+  CHECK(workflows.ok);
+  CHECK(contains(workflows.content, "test"));
+
+  const auto generated = registry.invoke(
+      "comfyui",
+      {{"action", "generate"},
+       {"prompt", "a red apple"},
+       {"workflow", "test"},
+       {"size", "256x256"},
+       {"n", 2}},
+      context);
+  CHECK(generated.ok);
+  bool saw_prompt = false;
+  for (const auto& request : http.requests) {
+    if (request.url.find("/prompt") != std::string::npos) {
+      saw_prompt = true;
+      CHECK(contains(request.body, "a red apple"));
+      CHECK(contains(request.body, "256"));
+    }
+  }
+  CHECK(saw_prompt);
+  const nlohmann::json payload =
+      nlohmann::json::parse(generated.content, nullptr, false);
+  CHECK(payload.is_object());
+  CHECK_EQ(payload.value("promptId", std::string()), std::string("p1"));
+  const auto& images = payload.at("images");
+  CHECK(images.is_array());
+  CHECK_EQ(images.size(), std::size_t{1});
+  const std::string relative = images.at(0).value("path", std::string());
+  CHECK(!relative.empty());
+  const fs::path output = root / fs::path(relative);
+  CHECK(fs::exists(output));
+  {
+    std::ifstream stream(output, std::ios::binary);
+    std::ostringstream buffer;
+    buffer << stream.rdbuf();
+    CHECK_EQ(buffer.str(), std::string("hello"));
+  }
+
+  const auto remote = registry.invoke(
+      "comfyui",
+      {{"action", "workflows"}, {"baseUrl", "http://example.com"}},
+      context);
+  CHECK(!remote.ok);
+  CHECK_EQ(remote.error_class, std::string("invalid_arguments"));
+
+  context.denied_dirs = {root};
+  const auto denied = registry.invoke(
+      "comfyui",
+      {{"action", "generate"}, {"prompt", "denied"}, {"workflow", "test"}},
+      context);
+  CHECK(!denied.ok);
+  CHECK_EQ(denied.error_class, std::string("permission_denied"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1883,6 +1999,7 @@ int run_supervisor_tests() {
   test_concurrency();
   test_supervisor_tools();
   test_session_graph_tool();
+  test_comfyui_tool();
   test_session_control_reloads();
   test_session_manager();
   test_loop_full_cycle();

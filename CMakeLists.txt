@@ -148,6 +148,7 @@ add_library(kantoku_core STATIC
   src/core/tools/tool.cpp
   src/core/tools/tool_registry.cpp
   src/core/tools/builtin_tools.cpp
+  src/core/tools/comfyui_tools.cpp
   src/core/tools/session_tools.cpp
   src/core/tools/supervisor_tools.cpp
 )

@@ -128,6 +128,8 @@ constexpr CanonicalTool kCanonicalTools[] = {
     {"skill_load", "load a skill's full instructions by name."},
     {"session",
      "publish session output to the graph with action 'publish'."},
+    {"comfyui",
+     "list models or generate an image with a local ComfyUI server."},
 };
 
 const char* canonical_description(std::string_view name) {

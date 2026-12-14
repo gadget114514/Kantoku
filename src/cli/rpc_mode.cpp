@@ -16,6 +16,7 @@
 #include "core/rpc/rpc_protocol.h"
 #include "core/rpc/rpc_server.h"
 #include "core/tools/builtin_tools.h"
+#include "core/tools/comfyui_tools.h"
 #include "core/tools/recall_tool.h"
 #include "core/tools/session_tools.h"
 #include "core/tools/tool_registry.h"
@@ -197,6 +198,9 @@ int run_rpc_mode(const std::string& data_dir_arg,
     };
     tools::register_session_tools(tool_registry,
                                   std::move(session_tool_deps));
+    tools::ComfyUiToolDeps comfyui_deps;
+    comfyui_deps.http = http.get();
+    tools::register_comfyui_tools(tool_registry, std::move(comfyui_deps));
     rpc::SessionAgentServiceOptions agent_options;
     agent_options.data_dir = data_dir;
     agent_options.workspace = workspace;
