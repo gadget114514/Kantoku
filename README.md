@@ -4,6 +4,8 @@
 
 **Kantoku** is a native C++20 coding & supervisor agent harness with a Win32 + WebView2 three-pane desktop GUI (`kantoku.exe`) and a unified CLI / TUI / JSON-RPC / MCP server (`kantoku-cli.exe`).
 
+[![Kantoku main window](doc/images/appmain.jpg)](doc/images/appmain.jpg)
+
 ## Features
 
 - **Native Desktop GUI & Embedded WebView2**: Single-binary desktop app (`kantoku.exe`) with a three-pane layout (**Providers / Sessions / Tasks**, **Chat**, **Resources / Graph / PTY**), no local HTTP server required, and automatic window size/position save & restore.
@@ -11,7 +13,7 @@
   - Built-in support for `opencode`, `opencode-go`, `openai`, and `anthropic` (loaded via `predefined-ai-apis` / `config/builtin-providers.json`), plus external free-AI provider catalog import and model probing.
   - API keys are stored in the user's private folder (`%USERPROFILE%\.kantoku\private\api_keys.json`) and referenced as `key:<provider>` (`env:` / `cred:` references still work); every agent tool is always denied access to that folder.
   - Active provider/model is selected from the left **Providers** tab with collapsible groups and pinned display.
-- **Localhost LLM Proxy**: Optional local HTTP proxy (`127.0.0.1`) that listens on a configured port and transparently forwards requests to another configured provider/model without the client noticing the switch.
+- **Local LLM Endpoint**: Optional localhost-only HTTP endpoint (`127.0.0.1`) that serves an OpenAI / Anthropic compatible LLM backed by your configured provider/model, with automatic fallback to other usable free providers on error.
 - **Minimal Core Toolset**: `read`, `write`, `edit`, `bash` (with UTF-8 output handling, raw log capture, and tail-first projection), `session` (`publish` structured output to the session graph), `comfyui` (local image generation), `mcp` (`list` / `enable` / `disable` / `register`), and `memory_query`.
 - **Switchable Harnesses & Topic-Shift Detection**:
   - Each session runs under a harness (`supervisor` / `design` / `coding`) defining its system prompt, tool set, permissions, compaction, and loop limits as JSON data (built-ins plus overrides in `<data_dir>/harnesses/`), switchable from both RPC and the GUI harness switcher while preserving conversation history.

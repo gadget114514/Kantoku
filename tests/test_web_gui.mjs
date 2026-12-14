@@ -47,6 +47,10 @@ import {
   groupProviderEntries,
   visibleProviderEntries,
 } from "../web/js/catalog.js";
+import { setLocale } from "../web/js/i18n.js";
+
+// Keep assertions stable regardless of the host OS language.
+setLocale("en", { persist: false });
 
 const NODES = [
   {

@@ -23,6 +23,16 @@ function empty(text) {
   return h("div", { class: "res-empty", text });
 }
 
+function roleLabel(role) {
+  const key = String(role || "");
+  return t(`resources.role.${key}`, key.charAt(0).toUpperCase() + key.slice(1));
+}
+
+function triageActionLabel(action) {
+  const key = String(action || "");
+  return t(`resources.triage.action.${key}`, key.replace(/_/g, " "));
+}
+
 function copyRow(label, value, { title = "" } = {}) {
   if (!value) return null;
   const button = h("button", {
@@ -217,7 +227,7 @@ export class ResourcesView {
           const button = h("button", {
             type: "button",
             class: "small ghost triage-action",
-            text: action,
+            text: triageActionLabel(action),
           });
           button.addEventListener("click", async () => {
             button.disabled = true;
@@ -247,7 +257,15 @@ export class ResourcesView {
             { class: "triage-head" },
             h("span", { class: "triage-id", text: card.id }),
             card.taskId ? h("span", { class: "chip", text: card.taskId }) : null,
-            card.failureClass ? h("span", { class: "chip warn", text: card.failureClass }) : null,
+            card.failureClass
+              ? h("span", {
+                  class: "chip warn",
+                  text: t(
+                    `resources.failure.${card.failureClass}`,
+                    String(card.failureClass).replace(/_/g, " "),
+                  ),
+                })
+              : null,
           ),
           card.detail ? h("div", { class: "triage-detail", text: card.detail }) : null,
           rationale,
@@ -352,7 +370,7 @@ export class ResourcesView {
           h(
             "div",
             { class: "role-row" },
-            h("span", { class: "role-name", text: item.role }),
+            h("span", { class: "role-name", text: roleLabel(item.role) }),
             h("span", { class: "role-bar" }, bar),
             h("span", { class: "role-value mono", text: formatTokens(item.tokens) }),
             h("span", { class: "role-cache muted", text: item.cache ? `${item.cache}%` : "" }),
@@ -412,8 +430,11 @@ export class ResourcesView {
   renderMemory(tasks, memoryHits = []) {
     const entries = [];
     for (const frag of memoryHits || []) {
+      const kind = frag.kind
+        ? t(`resources.memory.kind.${frag.kind}`, String(frag.kind))
+        : t("resources.memory.recall", "recall");
       entries.push({
-        label: frag.taskId || frag.kind || "recall",
+        label: frag.taskId || kind,
         text: `${frag.path ? `${frag.path}:${frag.startLine || 1} — ` : ""}${frag.text || ""}`,
         title: frag.path || frag.sourceId || "",
       });

@@ -6,7 +6,13 @@
 // variable detected) or "missing".
 export function providerKeyStatus(provider) {
   if (!provider || typeof provider !== "object") return "missing";
-  if (provider.auth?.anonymous) return "not-needed";
+  if (
+    provider.auth?.anonymous ||
+    provider.auth?.kind === "opencode" ||
+    String(provider.apiKeySpec || "").startsWith("opencode:")
+  ) {
+    return "not-needed";
+  }
   if (provider.hasKey) return "saved";
   if (provider.envDetected) return "env";
   return "missing";

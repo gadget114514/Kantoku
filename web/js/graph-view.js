@@ -8,6 +8,11 @@
 import { h } from "./dom.js";
 import { t } from "./i18n.js";
 
+function nodeStatusLabel(status) {
+  const key = String(status || "idle");
+  return t(`sessions.status.${key}`, key);
+}
+
 const SVG_NS = "http://www.w3.org/2000/svg";
 const NODE_WIDTH = 172;
 const NODE_HEIGHT = 48;
@@ -283,7 +288,14 @@ export function edgeTooltip(edge, { editable = false } = {}) {
   const lines = [];
   if (header) lines.push(header);
   if (edge.broken) {
-    lines.push(edge.brokenReason ? `Broken: ${edge.brokenReason}` : "Broken edge");
+    lines.push(
+      edge.brokenReason
+        ? t("graph.edge.brokenReason", "Broken: {reason}").replace(
+            "{reason}",
+            String(edge.brokenReason),
+          )
+        : t("graph.edge.broken", "Broken edge"),
+    );
   }
   if (editable) {
     lines.push("click to edit / disconnect");
@@ -354,7 +366,11 @@ export function nodePortOptions(node, direction = "out") {
       kind,
       description,
       builtin,
-      label: kind ? `${name} (${kind})` : name,
+      label: kind
+        ? t("graph.port.label", "{name} ({kind})")
+            .replace("{name}", name)
+            .replace("{kind}", kind === "in" ? t("graph.port.in", "in") : kind === "out" ? t("graph.port.out", "out") : kind)
+        : name,
     });
   };
   for (const item of rawList) pushPort(item, false);
@@ -581,7 +597,10 @@ export class GraphView {
         width: Math.max(group.width, 260),
         height: Math.max(group.height, 90),
         role: "img",
-        "aria-label": `${group.title} session graph`,
+        "aria-label": t("graph.aria.group", "{title} session graph").replace(
+          "{title}",
+          String(group.title || ""),
+        ),
       },
       svg(
         "defs",
@@ -679,7 +698,7 @@ export class GraphView {
           tabindex: "0",
           role: "button",
           "data-session-id": node.id,
-          "aria-label": `${node.title} (${node.status})`,
+          "aria-label": `${node.title} (${nodeStatusLabel(node.status)})`,
         },
         svg("rect", { class: "graph-node-box", width: NODE_WIDTH, height: NODE_HEIGHT, rx: 7 }),
         svg("text", { class: "graph-node-symbol", x: 10, y: 18 }, node.symbol),
@@ -691,12 +710,21 @@ export class GraphView {
         svg(
           "text",
           { class: "graph-node-meta", x: 10, y: 33 },
-          `${node.status}${node.attention ? " · attention" : node.unread ? " · unread" : ""}`,
+          `${nodeStatusLabel(node.status)}${
+            node.attention
+              ? t("graph.meta.attention", " · attention")
+              : node.unread
+                ? t("graph.meta.unread", " · unread")
+                : ""
+          }`,
         ),
         svg(
           "text",
           { class: "graph-node-version", x: NODE_WIDTH - 10, y: 33, "text-anchor": "end" },
-          `out v${node.output.version}`,
+          t("graph.node.output", "out v{version}").replace(
+            "{version}",
+            String(node.output.version),
+          ),
         ),
         node.pinned
           ? svg("text", { class: "graph-node-pin", x: NODE_WIDTH - 12, y: 15, "text-anchor": "end" }, "★")
@@ -743,7 +771,12 @@ export class GraphView {
           this.onSessionMenu(node, element, event);
         }
       });
-      const title = svg("title", {}, `${node.title}\n${node.id}\nports: ${(node.ports.in || []).length} in / ${(node.ports.out || []).length} out`);
+      const title = svg("title", {}, `${node.title}\n${node.id}\n${t(
+        "graph.node.ports",
+        "ports: {in} in / {out} out",
+      )
+        .replace("{in}", String((node.ports.in || []).length))
+        .replace("{out}", String((node.ports.out || []).length))}`);
       element.append(title);
       canvas.append(element);
     }

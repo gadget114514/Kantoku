@@ -1329,11 +1329,13 @@ struct AppState {
 
 kantoku::gui::NativeBridge::OutgoingObserver make_bridge_observer(
     AppState& state, HWND hwnd) {
-  return [&state, hwnd](const std::string& message) {
+  const std::filesystem::path data_dir = state.data_dir;
+  const bool smoke_test = state.smoke_test;
+  return [data_dir, hwnd, smoke_test](const std::string& message) {
     if (should_log_rpc_message(message)) {
-      gui_log(state.data_dir, "rpc.out", message);
+      gui_log(data_dir, "rpc.out", message);
     }
-    if (state.smoke_test &&
+    if (smoke_test &&
         message.find("\"name\":\"kantoku-core-rpc\"") != std::string::npos) {
       PostMessageW(hwnd, kSmokePassMessage, 0, 0);
     }

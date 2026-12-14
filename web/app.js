@@ -3140,6 +3140,126 @@ function saveExpandedProviders(set) {
   }
 }
 
+function openProviderSettingsDialog(entry, { active = false } = {}) {
+  if (!entry) return null;
+  const providerId = String(entry.catalogId || entry.id || "");
+  if (!providerId) return null;
+  const kind = String(entry.kind || "").toLowerCase() === "anthropic" ? "anthropic" : "openai";
+  const spec = String(entry.apiKeySpec || "");
+  const keyStatus = providerKeyStatus(entry);
+  const statusLabel = {
+    "not-needed": t("settings.catalog.key.notNeeded", "No key needed"),
+    saved: t("settings.catalog.key.saved", "Key saved"),
+    env: t("settings.catalog.key.env", "Env detected"),
+    missing: t("settings.catalog.key.missing", "Key missing"),
+  }[keyStatus] || keyStatus;
+  const modelValue =
+    (active ? state.workspace?.model : "") ||
+    String(entry.defaultModel || "") ||
+    (Array.isArray(entry.models) && entry.models.length > 0
+      ? String(entry.models[0]?.id || entry.models[0] || "")
+      : "");
+  const subtitleParts = [
+    String(entry.origin || "").replace(/^catalog:/, "") || String(entry.id || ""),
+    spec ? `${t("provider.settings.keySpec", "Key spec")}: ${spec}` : "",
+    statusLabel,
+  ].filter(Boolean);
+  const modal = formModal({
+    title: String(entry.label || entry.id || providerId),
+    subtitle: subtitleParts.join(" · "),
+    submitLabel: t("provider.settings.save", "Save"),
+    cancelLabel: t("common.cancel", "Cancel"),
+    fields: [
+      {
+        name: "kind",
+        label: t("provider.settings.kind", "API compatibility"),
+        type: "select",
+        value: kind,
+        options: [
+          { value: "openai", label: t("provider.settings.kind.openai", "OpenAI compatible (/v1/chat/completions)") },
+          { value: "anthropic", label: t("provider.settings.kind.anthropic", "Anthropic compatible (/v1/messages)") },
+        ],
+      },
+      {
+        name: "baseUrl",
+        label: t("provider.settings.baseUrl", "Base URL"),
+        value: String(entry.baseUrl || ""),
+        placeholder: "https://api.example.com/v1",
+        required: true,
+      },
+      {
+        name: "model",
+        label: t("provider.settings.model", "Default model (optional)"),
+        value: modelValue,
+        placeholder: t("provider.settings.model.placeholder", "Model id"),
+      },
+      {
+        name: "apiKey",
+        label: t("provider.settings.apiKey", "API key"),
+        type: "password",
+        value: "",
+        placeholder: spec || t("provider.settings.apiKey.placeholder", "sk-… or env:VARIABLE"),
+        hint: t(
+          "provider.settings.apiKey.hint",
+          "Leave blank to keep the current key. A raw key is stored in the key store; env:/cred:/key: specs are saved as-is.",
+        ),
+      },
+      {
+        name: "clearKey",
+        label: t("provider.settings.clearKey", "Clear the saved API key"),
+        type: "checkbox",
+        value: false,
+      },
+      {
+        name: "makeActive",
+        label: t("provider.settings.makeActive", "Use as the active provider"),
+        type: "checkbox",
+        value: Boolean(active),
+        hint: t(
+          "provider.settings.makeActive.hint",
+          "Saves the URL, compatibility and model to config.json and applies them to the running agent.",
+        ),
+      },
+    ],
+    onSubmit: async (values) => {
+      const params = {
+        providerId,
+        kind: String(values.kind || "openai"),
+        baseUrl: String(values.baseUrl || "").trim(),
+        model: String(values.model || "").trim(),
+        clearKey: Boolean(values.clearKey),
+        applyActive: Boolean(values.makeActive),
+      };
+      const apiKey = String(values.apiKey || "").trim();
+      if (apiKey) params.apiKey = apiKey;
+      const response = await call("provider.settings.set", params);
+      if (!response?.ok) {
+        throw new Error(response?.error || "Failed to save provider settings");
+      }
+      await loadProviderEntries();
+      renderProviderPanel();
+      window.dispatchEvent(
+        new CustomEvent("kantoku-provider-settings-changed", {
+          detail: { providerId },
+        }),
+      );
+      showToast(t("provider.settings.saved", "Provider settings saved"), {
+        kind: "info",
+      });
+      if (response.needsRestart) {
+        showToast(
+          t(
+            "provider.settings.restart",
+            "Restart Kantoku to apply the new provider settings.",
+          ),
+          { kind: "info", timeout: 6500 },
+        );
+      }
+    },
+  });
+  return modal;
+}
+
 function renderProviderPanel() {
   const container = $("provider-panel-list");
   if (!container) return;
@@ -3288,14 +3408,18 @@ function renderProviderPanel() {
             ? h("div", { class: "provider-panel-models" }, ...modelRows)
             : h("div", { class: "field-hint", text: "No cached models (click ↻)" });
 
-        groupCards.push(
-          h(
-            "div",
-            { class: `provider-panel-card${isCollapsed ? " collapsed" : ""}` },
-            head,
-            bodyNode,
-          ),
+        const card = h(
+          "div",
+          { class: `provider-panel-card${isCollapsed ? " collapsed" : ""}` },
+          head,
+          bodyNode,
         );
+        card.addEventListener("contextmenu", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          openProviderSettingsDialog(entry, { active: isCurrentProvider });
+        });
+        groupCards.push(card);
       }
       if (groupCards.length > 0) {
         nodes.push(
@@ -4553,7 +4677,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       ),
     );
 
-    return h(
+    const row = h(
       "div",
       {
         class: "catalog-provider-row",
@@ -4623,6 +4747,12 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       keyArea,
       probeBox,
     );
+    row.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      openProviderSettingsDialog(provider, { active: false });
+    });
+    return row;
   };
 
   const providerSortLabel = (provider) =>
@@ -5074,6 +5204,16 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     }
   };
   const unsubscribeCatalogProgress = rpc.on("catalog.progress", handleCatalogProgress);
+  // A provider settings dialog opened from the left pane (or another modal)
+  // can change baseUrl/kind/key; keep this Catalog tab in sync.
+  const onProviderSettingsChanged = () => {
+    refreshProviders();
+    refreshCatalog();
+  };
+  window.addEventListener(
+    "kantoku-provider-settings-changed",
+    onProviderSettingsChanged,
+  );
 
   const catalogToolbar = h(
     "div",
@@ -5159,14 +5299,20 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
   );
 
 
-  const proxyStatusBadge = h("span", { class: "badge muted", text: "Stopped" });
+  const proxyStatusBadge = h("span", {
+    class: "badge muted",
+    text: t("settings.proxy.status.stopped", "Stopped"),
+  });
   const proxyToggleBtn = h("button", {
     type: "button",
     class: "ghost small",
     text: t("settings.proxy.start", "Start"),
   });
   const proxyEnabledChk = mkCheck(
-    t("settings.proxy.enabled", "Start local LLM proxy automatically on launch"),
+    t(
+      "settings.proxy.enabled",
+      "Enable the local LLM endpoint (start now and on launch)",
+    ),
     false,
   );
   const proxyPortInput = h("input", {
@@ -5180,9 +5326,18 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     "select",
     { class: "select" },
     [
-      { value: "both", label: "Both (OpenAI + Anthropic)" },
-      { value: "openai", label: "OpenAI compatible (/v1/chat/completions, /v1/models)" },
-      { value: "anthropic", label: "Anthropic compatible (/v1/messages)" },
+      { value: "both", label: t("settings.proxy.mode.both", "Both (OpenAI + Anthropic)") },
+      {
+        value: "openai",
+        label: t(
+          "settings.proxy.mode.openai",
+          "OpenAI compatible (/v1/chat/completions, /v1/models)",
+        ),
+      },
+      {
+        value: "anthropic",
+        label: t("settings.proxy.mode.anthropic", "Anthropic compatible (/v1/messages)"),
+      },
     ].map((opt) => h("option", { value: opt.value, text: opt.label })),
   );
   const proxyPrimaryProviderSelect = h("select", { class: "select" });
@@ -5212,7 +5367,10 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     if (mode === "both" || mode === "anthropic") {
       lines.push(`Anthropic: http://127.0.0.1:${port}`);
     }
-    proxyEndpointHint.textContent = `Bind: 127.0.0.1 only — ${lines.join("  |  ")}`;
+    proxyEndpointHint.textContent = `${t(
+      "settings.proxy.bind",
+      "Local endpoint (127.0.0.1 only)",
+    )}: ${lines.join("  |  ")}`;
   };
 
   const syncProxyModelDatalist = () => {
@@ -5254,7 +5412,12 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     const running = Boolean(status.running);
     const port = Number(status.port || status.config?.port || 18080);
     proxyStatusBadge.className = `badge ${running ? "ok" : "muted"}`;
-    proxyStatusBadge.textContent = running ? `Running on 127.0.0.1:${port}` : "Stopped";
+    proxyStatusBadge.textContent = running
+      ? t("settings.proxy.status.running", "Running on 127.0.0.1:{port}").replace(
+          "{port}",
+          String(port),
+        )
+      : t("settings.proxy.status.stopped", "Stopped");
     proxyToggleBtn.textContent = running
       ? t("settings.proxy.stop", "Stop")
       : t("settings.proxy.start", "Start");
@@ -5270,8 +5433,16 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       const s = status.stats;
       const last = s.lastProvider ? ` · Last: ${s.lastProvider}/${s.lastModel || ""}` : "";
       const err = s.lastError ? ` · Error: ${s.lastError}` : "";
-      proxyStatsLine.textContent =
-        `Requests: ${s.requestsTotal || 0} (ok: ${s.requestsSucceeded || 0}, failed: ${s.requestsFailed || 0}, fallbacks: ${s.fallbacksTriggered || 0})${last}${err}`;
+      proxyStatsLine.textContent = t(
+        "settings.proxy.stats",
+        "Requests: {total} (ok: {ok}, failed: {failed}, fallbacks: {fallbacks}){last}{error}",
+      )
+        .replace("{total}", String(s.requestsTotal || 0))
+        .replace("{ok}", String(s.requestsSucceeded || 0))
+        .replace("{failed}", String(s.requestsFailed || 0))
+        .replace("{fallbacks}", String(s.fallbacksTriggered || 0))
+        .replace("{last}", last)
+        .replace("{error}", err);
     }
     updateProxyEndpointHint();
   };
@@ -5331,17 +5502,47 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     h(
       "div",
       { class: "field" },
-      h("label", { class: "field-label", text: "Proxy Status" }),
+      h("label", {
+        class: "field-label",
+        text: t("settings.proxy.status.label", "Local LLM status"),
+      }),
       h("div", { class: "field-row" }, proxyStatusBadge, proxyToggleBtn),
     ),
     proxyEnabledChk.node,
-    h("div", { class: "field" }, h("label", { class: "field-label", text: "Listen Port (127.0.0.1)" }), proxyPortInput),
-    h("div", { class: "field" }, h("label", { class: "field-label", text: "API Compatibility" }), proxyApiModeSelect),
-    h("div", { class: "field" }, h("label", { class: "field-label", text: "Primary Provider" }), proxyPrimaryProviderSelect),
     h(
       "div",
       { class: "field" },
-      h("label", { class: "field-label", text: "Primary Model (optional)" }),
+      h("label", {
+        class: "field-label",
+        text: t("settings.proxy.port", "Listen port (127.0.0.1)"),
+      }),
+      proxyPortInput,
+    ),
+    h(
+      "div",
+      { class: "field" },
+      h("label", {
+        class: "field-label",
+        text: t("settings.proxy.apiMode", "API compatibility"),
+      }),
+      proxyApiModeSelect,
+    ),
+    h(
+      "div",
+      { class: "field" },
+      h("label", {
+        class: "field-label",
+        text: t("settings.proxy.primaryProvider", "Provider"),
+      }),
+      proxyPrimaryProviderSelect,
+    ),
+    h(
+      "div",
+      { class: "field" },
+      h("label", {
+        class: "field-label",
+        text: t("settings.proxy.primaryModel", "Model (optional)"),
+      }),
       proxyPrimaryModelInput,
       proxyPrimaryModelDatalist,
     ),
@@ -5481,7 +5682,13 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       : "API key is not resolved yet — set a reference or paste a key.",
     className: "settings-modal",
     body,
-    onClose: () => unsubscribeCatalogProgress(),
+    onClose: () => {
+      unsubscribeCatalogProgress();
+      window.removeEventListener(
+        "kantoku-provider-settings-changed",
+        onProviderSettingsChanged,
+      );
+    },
     actions: [
       { label: "Cancel", className: "ghost small", onSelect: () => modal.close("cancel") },
       {

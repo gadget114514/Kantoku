@@ -4,15 +4,24 @@ import es from "../locales/es.js";
 
 const LOCALES = { en, ja, es };
 const STORAGE_KEY = "kantoku.locale.v1";
+// In-memory locale chosen by setLocale(). Lets tests and non-DOM hosts force a
+// locale even when persistent storage is unavailable.
+let activeLocale = null;
 
 function detectDefaultLocale() {
-  const nav = String(navigator.language || "").toLowerCase();
+  const nav =
+    typeof navigator !== "undefined"
+      ? String(navigator.language || "").toLowerCase()
+      : "";
   if (nav.startsWith("ja")) return "ja";
   if (nav.startsWith("es")) return "es";
   return "en";
 }
 
 export function getLocale() {
+  if (activeLocale && LOCALES[activeLocale]) {
+    return activeLocale;
+  }
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
     if (saved && LOCALES[saved]) return saved;
@@ -32,6 +41,7 @@ export function hasSavedLocale() {
 
 export function setLocale(lang, { persist = true } = {}) {
   const next = LOCALES[lang] ? lang : "en";
+  activeLocale = next;
   if (persist) {
     try {
       localStorage.setItem(STORAGE_KEY, next);
@@ -39,7 +49,7 @@ export function setLocale(lang, { persist = true } = {}) {
       // Storage unavailable.
     }
   }
-  applyTranslations(document);
+  applyTranslations();
   return next;
 }
 
@@ -48,9 +58,13 @@ export function t(key, fallback = "") {
   return LOCALES[lang]?.[key] ?? LOCALES.en?.[key] ?? fallback ?? key;
 }
 
-export function applyTranslations(root = document) {
+export function applyTranslations(
+  root = typeof document !== "undefined" ? document : null,
+) {
   if (!root) return;
-  document.documentElement.lang = getLocale();
+  if (typeof document !== "undefined" && document.documentElement) {
+    document.documentElement.lang = getLocale();
+  }
   for (const el of root.querySelectorAll("[data-i18n]")) {
     const key = el.getAttribute("data-i18n");
     if (key) el.textContent = t(key, el.textContent);

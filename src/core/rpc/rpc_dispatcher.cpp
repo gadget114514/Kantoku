@@ -1038,6 +1038,12 @@ void RpcDispatcher::register_methods() {
                   [this](const auto& p) { return provider_list(p); });
   register_method("provider.resolve",
                   [this](const auto& p) { return provider_resolve(p); });
+  register_method("provider.settings.get", [this](const auto& p) {
+    return catalog_->provider_settings_get(p);
+  });
+  register_method("provider.settings.set", [this](const auto& p) {
+    return catalog_->provider_settings_set(p);
+  });
 
   // proxy.*
   register_method("proxy.status",
@@ -3519,10 +3525,9 @@ nlohmann::json RpcDispatcher::proxy_config_set(const nlohmann::json& params) {
                 {"status", proxy_->status_json()}};
       }
     }
-  } else if (params.value("apply", true) && was_running &&
-             params.contains("running") &&
-             params.at("running").is_boolean() &&
-             !params.at("running").get<bool>()) {
+  } else if (was_running) {
+    // Disabling the proxy must stop an already-running listener immediately,
+    // so the setting acts as a real on/off switch.
     proxy_->stop();
   }
   auto status = proxy_->status_json();
@@ -3531,17 +3536,16 @@ nlohmann::json RpcDispatcher::proxy_config_set(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::proxy_start(const nlohmann::json& params) {
-  if (params.is_object() &&
-      (params.contains("port") || params.contains("apiMode") ||
-       params.contains("primaryProvider") || params.contains("primaryModel") ||
-       params.contains("fallbackFree"))) {
-    nlohmann::json merged = proxy_->config().to_json();
+  nlohmann::json merged = proxy_->config().to_json();
+  if (params.is_object()) {
     for (const char* key : {"port", "apiMode", "primaryProvider",
                             "primaryModel", "fallbackFree"}) {
       if (params.contains(key)) merged[key] = params.at(key);
     }
-    proxy_->set_config(proxy::ProxyConfig::from_json(merged));
   }
+  proxy::ProxyConfig next = proxy::ProxyConfig::from_json(merged);
+  next.enabled = true;
+  proxy_->set_config(next);
   if (proxy_->running()) {
     proxy_->stop();
   }
@@ -3556,6 +3560,9 @@ nlohmann::json RpcDispatcher::proxy_start(const nlohmann::json& params) {
 
 nlohmann::json RpcDispatcher::proxy_stop(const nlohmann::json& params) {
   (void)params;
+  proxy::ProxyConfig next = proxy_->config();
+  next.enabled = false;
+  proxy_->set_config(next);
   proxy_->stop();
   auto status = proxy_->status_json();
   status["ok"] = true;

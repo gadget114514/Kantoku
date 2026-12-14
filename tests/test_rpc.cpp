@@ -1916,6 +1916,97 @@ void test_catalog_onboarding_rpc() {
   CHECK(!listed.at("providers").at(0).value("hasKey", true));
 }
 
+void test_provider_settings_rpc() {
+  Workspace ws = make_workspace("provider-settings");
+  const fs::path config_dir = ws.root / "config";
+  std::error_code code;
+  fs::create_directories(config_dir, code);
+
+  std::map<std::string, std::string> keys;
+  bool applied = false;
+  rpc::CatalogRpcOptions options;
+  options.config_dir = config_dir;
+  options.data_dir = ws.data_dir;
+  options.keys.write = [&keys](std::string_view id, std::string_view secret) {
+    keys[std::string(id)] = std::string(secret);
+    return true;
+  };
+  options.keys.read =
+      [&keys](std::string_view id) -> std::optional<std::string> {
+    const auto found = keys.find(std::string(id));
+    if (found == keys.end()) return std::nullopt;
+    return found->second;
+  };
+  options.keys.erase = [&keys](std::string_view id) {
+    keys.erase(std::string(id));
+    return true;
+  };
+  options.resolve_secret =
+      [&keys](std::string_view spec) -> std::optional<std::string> {
+    const std::string value(spec);
+    if (value.rfind("key:", 0) == 0) {
+      const auto found = keys.find(value.substr(4));
+      if (found != keys.end()) return found->second;
+    }
+    return std::nullopt;
+  };
+  options.apply_provider_config = [&applied](std::string*) {
+    applied = true;
+    return true;
+  };
+  rpc::CatalogRpcService service(std::move(options));
+
+  const json before = service.provider_settings_get({{"providerId", "openai"}});
+  CHECK(before.value("ok", false));
+  CHECK_EQ(before.value("kind", std::string()), std::string("openai"));
+  CHECK(!before.value("baseUrl", std::string()).empty());
+
+  const json saved = service.provider_settings_set(
+      {{"providerId", "openai"},
+       {"kind", "anthropic"},
+       {"baseUrl", "https://settings.example/v1"},
+       {"model", "settings-model"},
+       {"apiKey", "sk-test"},
+       {"applyActive", true}});
+  CHECK(saved.value("ok", false));
+  CHECK(applied);
+
+  const json after = service.provider_settings_get({{"providerId", "openai"}});
+  CHECK_EQ(after.value("kind", std::string()), std::string("anthropic"));
+  CHECK_EQ(after.value("baseUrl", std::string()),
+           std::string("https://settings.example/v1"));
+  CHECK_EQ(after.value("model", std::string()), std::string("settings-model"));
+  CHECK(after.value("hasKey", false));
+
+  const json listed = service.provider_list(json::object());
+  bool saw_openai = false;
+  for (const auto& entry : listed.at("providers")) {
+    if (entry.value("id", std::string()) != "openai") continue;
+    saw_openai = true;
+    CHECK_EQ(entry.value("kind", std::string()), std::string("anthropic"));
+    CHECK_EQ(entry.value("baseUrl", std::string()),
+             std::string("https://settings.example/v1"));
+    CHECK_EQ(entry.value("apiKeySpec", std::string()),
+             std::string("key:openai"));
+  }
+  CHECK(saw_openai);
+
+  const fs::path settings_path = config_dir / "provider-settings.json";
+  CHECK(fs::exists(settings_path));
+  const fs::path config_path = ws.data_dir / "config.json";
+  CHECK(fs::exists(config_path));
+  std::ifstream in(config_path, std::ios::binary);
+  std::stringstream buffer;
+  buffer << in.rdbuf();
+  const json config = json::parse(buffer.str(), nullptr, false);
+  CHECK(config.is_object());
+  CHECK_EQ(config.at("provider").value("kind", std::string()),
+           std::string("anthropic"));
+  CHECK_EQ(config.at("provider").value("baseUrl", std::string()),
+           std::string("https://settings.example/v1"));
+  CHECK_EQ(config.value("model", std::string()), std::string("settings-model"));
+}
+
 void test_provider_list_collision() {
   Workspace ws = make_workspace("provider-collision");
   const fs::path config_dir = ws.root / "config";
@@ -2224,6 +2315,7 @@ int main() {
   test_event_pump();
   test_catalog_rpc();
   test_catalog_onboarding_rpc();
+  test_provider_settings_rpc();
   test_secrets_migration_rpc();
   test_provider_list_collision();
   test_agent_prompt_catalog_provider();

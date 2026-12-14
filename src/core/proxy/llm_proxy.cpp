@@ -193,7 +193,6 @@ void send_json_response(NativeSocket sock, int status_code,
   headers << "HTTP/1.1 " << status_code << " " << status_text << "\r\n"
           << "Content-Type: application/json\r\n"
           << "Content-Length: " << body.size() << "\r\n"
-          << "Access-Control-Allow-Origin: *\r\n"
           << "Connection: close\r\n\r\n";
   send_all(sock, headers.str());
   send_all(sock, body);
@@ -204,8 +203,7 @@ void send_sse_headers(NativeSocket sock) {
       "HTTP/1.1 200 OK\r\n"
       "Content-Type: text/event-stream\r\n"
       "Cache-Control: no-cache\r\n"
-      "Connection: close\r\n"
-      "Access-Control-Allow-Origin: *\r\n\r\n";
+      "Connection: close\r\n\r\n";
   send_all(sock, headers);
 }
 
@@ -733,24 +731,12 @@ void LlmProxyServer::handle_client(std::uintptr_t client_socket) {
     return;
   }
 
-  if (req.method == "OPTIONS") {
-    const std::string cors =
-        "HTTP/1.1 204 No Content\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\n"
-        "Connection: close\r\n\r\n";
-    send_all(guard.sock, cors);
-    return;
-  }
-
-  const ProxyConfig cfg = config();
-
   if (req.method == "GET" && req.path == "/health") {
     send_json_response(guard.sock, 200, "OK", status_json());
     return;
   }
 
+  const ProxyConfig cfg = config();
   const bool allow_openai = cfg.api_mode == ProxyApiMode::Both ||
                             cfg.api_mode == ProxyApiMode::OpenAi;
   const bool allow_anthropic = cfg.api_mode == ProxyApiMode::Both ||

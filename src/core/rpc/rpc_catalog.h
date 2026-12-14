@@ -98,6 +98,12 @@ class CatalogRpcService {
   // Resolves a provider.list entry id to the agent settings it needs
   // (kind/baseUrl/apiKeySpec/model). Used by agent.prompt for catalog ids.
   nlohmann::json resolve_provider(const nlohmann::json& params);
+  // provider.settings.get / provider.settings.set: per-provider URL, API
+  // compatibility, key spec/default model, stored in
+  // <config>/provider-settings.json. set may also store a raw API key and
+  // optionally apply the settings to the active config.json.
+  nlohmann::json provider_settings_get(const nlohmann::json& params);
+  nlohmann::json provider_settings_set(const nlohmann::json& params);
   // provider.hide {providerId, hidden=true}: removes (or restores) a
   // provider.list entry from the provider pickers. Persisted in config.json
   // "hiddenProviders"; the catalog data itself is untouched.
@@ -117,6 +123,11 @@ class CatalogRpcService {
   std::filesystem::path catalog_dir() const;
   std::filesystem::path capability_cache_path() const;
   std::filesystem::path config_path() const;
+  std::filesystem::path provider_settings_path() const;
+
+  std::string saved_settings_key(const nlohmann::json& entry) const;
+  void apply_saved_provider_settings(nlohmann::json& entry,
+                                     const nlohmann::json& saved) const;
 
   void emit(const std::string& type, nlohmann::json params);
 
@@ -156,6 +167,8 @@ class CatalogRpcService {
   std::map<std::string, nlohmann::json> last_results_;
   // Protects store_ and the capability cache document.
   std::mutex store_mutex_;
+  // Serializes the read-modify-write of provider-settings.json.
+  std::mutex settings_mutex_;
   std::unique_ptr<catalog::CatalogStore> store_;
   nlohmann::json capability_cache_;
   bool capability_cache_loaded_ = false;
