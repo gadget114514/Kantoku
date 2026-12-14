@@ -2750,6 +2750,121 @@ button.solid.danger:hover:not(:disabled) {
   box-shadow: inset 0 2px 0 var(--warn);
 }
 
+/* -------------------------------------------------------------- docs view */
+
+.docs-toolbar {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.docs-toolbar .text-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.docs-list {
+  flex: 1;
+  min-height: 0;
+  padding: 4px 6px;
+  overflow: auto;
+}
+
+.docs-list.hidden {
+  display: none;
+}
+
+.docs-row {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-2);
+  text-align: left;
+}
+
+.docs-row:hover {
+  border-color: var(--border);
+  background: var(--panel-2);
+}
+
+.docs-name {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.docs-path {
+  overflow: hidden;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.docs-size {
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 9px;
+}
+
+.docs-preview {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.docs-preview.hidden {
+  display: none;
+}
+
+.docs-preview-head {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.docs-preview-head .docs-path {
+  flex: 1;
+  min-width: 0;
+}
+
+.docs-content {
+  flex: 1;
+  min-height: 0;
+  padding: 10px 12px;
+  overflow: auto;
+}
+
+.docs-empty {
+  padding: 18px;
+  color: var(--faint);
+  font-size: 12px;
+  text-align: center;
+}
+
+.docs-truncated {
+  margin-bottom: 8px;
+  padding: 4px 6px;
+  border: 1px solid rgb(245 183 78 / 35%);
+  border-radius: 4px;
+  color: var(--warn);
+  font-size: 10px;
+}
+
 /* ------------------------------------------------------- session I/O history */
 
 .io-history {

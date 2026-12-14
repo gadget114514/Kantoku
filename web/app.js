@@ -29,6 +29,7 @@ import { ShortcutRegistry } from "./js/shortcuts.js";
 import { reorderIds } from "./js/order.js";
 import { installDemoBridge } from "./js/demo.js";
 import { t, getLocale, setLocale, applyTranslations } from "./js/i18n.js";
+import { renderMarkdown } from "./js/markdown.js";
 import {
   cycleHarnessId,
   harnessColor,
@@ -164,6 +165,9 @@ let interruptRequested = false;
 let queueing = false;
 let autoCreatingSession = false;
 let lastRunningSessionId = "";
+let docsFiles = [];
+let docsLoaded = false;
+let docsActiveContent = "";
 let selectionToken = 0;
 let leftTabs = null;
 let rightTabs = null;
@@ -1618,6 +1622,106 @@ function renderGraph() {
     projects: state.projects,
     activeSessionId: state.activeSessionId,
   });
+}
+
+function docSizeLabel(bytes) {
+  const size = Number(bytes) || 0;
+  if (size >= 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+  if (size >= 1024) return `${Math.round(size / 1024)} KB`;
+  return `${size} B`;
+}
+
+async function refreshDocs() {
+  const list = $("docs-list");
+  if (!list) return;
+  list.replaceChildren(
+    h("div", { class: "docs-empty", text: t("docs.loading", "Loading…") }),
+  );
+  const res = await attempt("gui.md.list", {});
+  if (!res.ok || !res.value?.ok) {
+    docsFiles = [];
+    list.replaceChildren(
+      h("div", {
+        class: "docs-empty",
+        text: describeError(res.error || res.value?.error),
+      }),
+    );
+    return;
+  }
+  docsFiles = Array.isArray(res.value.files) ? res.value.files : [];
+  docsLoaded = true;
+  renderDocsList();
+}
+
+function renderDocsList() {
+  const list = $("docs-list");
+  if (!list) return;
+  const query = String($("docs-filter")?.value || "").trim().toLowerCase();
+  const files = docsFiles.filter(
+    (file) => !query || String(file.path || "").toLowerCase().includes(query),
+  );
+  list.replaceChildren();
+  if (files.length === 0) {
+    list.append(
+      h("div", {
+        class: "docs-empty",
+        text: docsLoaded
+          ? t("docs.empty", "No Markdown files found")
+          : t("docs.loading", "Loading…"),
+      }),
+    );
+    return;
+  }
+  for (const file of files) {
+    list.append(
+      h(
+        "button",
+        {
+          type: "button",
+          class: "docs-row",
+          title: file.path || "",
+          onclick: () => openDoc(file.path),
+        },
+        h("span", { class: "docs-name", text: file.name || file.path }),
+        h("span", { class: "docs-path", text: file.path || "" }),
+        file.size != null
+          ? h("span", { class: "docs-size", text: docSizeLabel(file.size) })
+          : null,
+      ),
+    );
+  }
+}
+
+async function openDoc(path) {
+  const res = await attempt("gui.md.read", { path });
+  if (!res.ok || !res.value?.ok) {
+    showToast(describeError(res.error || res.value?.error), { kind: "error" });
+    return;
+  }
+  const value = res.value;
+  docsActiveContent = String(value.content || "");
+  $("docs-path").textContent = value.path || path;
+  $("docs-path").title = value.path || path;
+  const content = $("docs-content");
+  content.replaceChildren();
+  if (value.truncated) {
+    content.append(
+      h("div", {
+        class: "docs-truncated",
+        text: "This file is truncated to 512 KB.",
+      }),
+    );
+  }
+  content.append(h("div", { class: "md", html: renderMarkdown(docsActiveContent) }));
+  content.scrollTop = 0;
+  $("docs-preview").classList.remove("hidden");
+  $("docs-list").classList.add("hidden");
+}
+
+function closeDocPreview() {
+  $("docs-preview").classList.add("hidden");
+  $("docs-list").classList.remove("hidden");
+  docsActiveContent = "";
 }
 
 function renderBadges() {
@@ -7160,11 +7264,13 @@ async function boot() {
     {
       resources: $("panel-resources"),
       graph: $("panel-graph"),
+      docs: $("panel-docs"),
       pty: $("panel-pty"),
     },
     {
       onActivate: (name) => {
         ptyPanel.setVisible(name === "pty");
+        if (name === "docs" && !docsLoaded) refreshDocs();
         saveCurrentSessionUiState();
       },
     },
@@ -7174,9 +7280,22 @@ async function boot() {
   if (requestedTab === "providers") leftTabs.activate("providers");
   if (requestedTab === "tasks") leftTabs.activate("tasks");
   if (requestedTab === "graph") rightTabs.activate("graph");
+  if (requestedTab === "docs") rightTabs.activate("docs");
   if (requestedTab === "pty") rightTabs.activate("pty");
   $("provider-panel-filter")?.addEventListener("input", () => renderProviderPanel());
   $("provider-panel-refresh")?.addEventListener("click", () => loadProviderEntries());
+  $("docs-filter")?.addEventListener("input", () => renderDocsList());
+  $("docs-refresh")?.addEventListener("click", () => refreshDocs());
+  $("docs-back")?.addEventListener("click", () => closeDocPreview());
+  $("docs-copy")?.addEventListener("click", async () => {
+    const copied = await copyText(docsActiveContent);
+    showToast(
+      copied
+        ? t("docs.copied", "Markdown copied")
+        : t("docs.copyFailed", "Failed to copy Markdown"),
+      { kind: copied ? "info" : "error" },
+    );
+  });
   $("provider-panel-settings")?.addEventListener("click", () =>
     openSettingsDialog({ tab: "catalog" }),
   );

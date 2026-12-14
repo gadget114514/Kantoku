@@ -9,7 +9,9 @@
 #include <shellapi.h>
 #include <shobjidl.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
@@ -258,7 +260,8 @@ std::optional<std::string> handle_gui_async_message(
       method != "gui.config.save" && method != "gui.state.get" &&
       method != "gui.state.save" && method != "gui.claude_md.read" &&
       method != "gui.models.list" && method != "gui.context.prune" &&
-      method != "gui.session.label") {
+      method != "gui.session.label" && method != "gui.md.list" &&
+      method != "gui.md.read") {
     return std::nullopt;
   }
 
@@ -626,6 +629,167 @@ std::optional<std::string> handle_gui_async_message(
          {{"ok", true},
           {"path", kantoku::platform::path_to_utf8(target)},
           {"dirs", std::move(dirs)}}}};
+    host.post_message(dump_json_safe(response));
+    return reply;
+  }
+
+  if (method == "gui.md.list") {
+    std::filesystem::path root = dispatcher.workspace();
+    if (root.empty()) {
+      root = dispatcher.data_dir().parent_path();
+    }
+    std::error_code ec;
+    root = kantoku::platform::canonicalize_for_security(root);
+    nlohmann::json response = {{"jsonrpc", "2.0"}, {"id", id}};
+    if (root.empty() || kantoku::platform::path_is_in_private_dir(root)) {
+      response["result"] = {{"ok", false},
+                            {"error", "workspace path is unavailable"},
+                            {"files", nlohmann::json::array()}};
+      host.post_message(dump_json_safe(response));
+      return reply;
+    }
+
+    const auto lower = [](std::string value) {
+      for (char& c : value) {
+        c = static_cast<char>(
+            std::tolower(static_cast<unsigned char>(c)));
+      }
+      return value;
+    };
+    const auto skip_dir = [&](const std::string& raw) {
+      const std::string name = lower(raw);
+      if (name == "build" || name.rfind("build-", 0) == 0) return true;
+      return name == ".git" || name == ".kantoku" || name == ".tools" ||
+             name == ".hancho" || name == ".vs" || name == ".cache" ||
+             name == ".venv" || name == "venv" || name == "__pycache__" ||
+             name == "node_modules" || name == "dist" || name == "webview2" ||
+             name == "_deps" || name == "out" || name == "bin" ||
+             name == "obj" || name == "target" || name == "coverage";
+    };
+
+    std::vector<nlohmann::json> files;
+    std::filesystem::recursive_directory_iterator it(
+        root, std::filesystem::directory_options::skip_permission_denied, ec);
+    const std::filesystem::recursive_directory_iterator end;
+    while (!ec && it != end && files.size() < 500) {
+      const std::filesystem::path& path = it->path();
+      std::error_code item_ec;
+      if (it->is_directory(item_ec)) {
+        if (skip_dir(kantoku::platform::path_to_utf8(path.filename()))) {
+          it.disable_recursion_pending();
+        }
+      } else if (it->is_regular_file(item_ec)) {
+        const std::string ext = lower(path.extension().string());
+        if (ext == ".md" || ext == ".markdown") {
+          const auto rel = std::filesystem::relative(path, root, item_ec);
+          if (!item_ec) {
+            nlohmann::json item = {
+                {"path", kantoku::platform::path_to_utf8(rel)},
+                {"name", kantoku::platform::path_to_utf8(path.filename())}};
+            const auto size = std::filesystem::file_size(path, item_ec);
+            if (!item_ec) {
+              item["size"] = static_cast<std::uintmax_t>(size);
+            }
+            files.push_back(std::move(item));
+          }
+        }
+      }
+      it.increment(ec);
+      if (ec) {
+        ec.clear();
+        break;
+      }
+    }
+    std::sort(files.begin(), files.end(),
+              [](const nlohmann::json& left, const nlohmann::json& right) {
+                return left.value("path", std::string()) <
+                       right.value("path", std::string());
+              });
+    const bool truncated = files.size() >= 500;
+    response["result"] = {
+        {"ok", true},
+        {"root", kantoku::platform::path_to_utf8(root)},
+        {"files", std::move(files)},
+        {"truncated", truncated}};    host.post_message(dump_json_safe(response));
+    return reply;
+  }
+
+  if (method == "gui.md.read") {
+    std::filesystem::path root = dispatcher.workspace();
+    if (root.empty()) {
+      root = dispatcher.data_dir().parent_path();
+    }
+    std::error_code ec;
+    root = kantoku::platform::canonicalize_for_security(root);
+    nlohmann::json response = {{"jsonrpc", "2.0"}, {"id", id}};
+    const std::string requested = params.value("path", "");
+    if (requested.empty() || root.empty()) {
+      response["result"] = {{"ok", false}, {"error", "path is required"}};
+      host.post_message(dump_json_safe(response));
+      return reply;
+    }
+    std::filesystem::path candidate =
+        kantoku::platform::path_from_utf8(requested);
+    if (candidate.is_relative()) {
+      candidate = root / candidate;
+    }
+    candidate = kantoku::platform::canonicalize_for_security(candidate);
+    if (kantoku::platform::path_is_in_private_dir(candidate)) {
+      response["result"] = {{"ok", false},
+                            {"error", "path is in the private secrets folder"}};
+      host.post_message(dump_json_safe(response));
+      return reply;
+    }
+    if (!path_is_within_root(root, candidate)) {
+      response["result"] = {{"ok", false},
+                            {"error", "path escapes the workspace boundary"}};
+      host.post_message(dump_json_safe(response));
+      return reply;
+    }
+    const std::string ext = [](std::string value) {
+      for (char& c : value) {
+        c = static_cast<char>(
+            std::tolower(static_cast<unsigned char>(c)));
+      }
+      return value;
+    }(candidate.extension().string());
+    if (ext != ".md" && ext != ".markdown") {
+      response["result"] = {{"ok", false},
+                            {"error", "only Markdown files can be opened"}};
+      host.post_message(dump_json_safe(response));
+      return reply;
+    }
+    if (!std::filesystem::is_regular_file(candidate, ec)) {
+      response["result"] = {{"ok", false},
+                            {"error", "file not found"},
+                            {"path", kantoku::platform::path_to_utf8(candidate)}};
+      host.post_message(dump_json_safe(response));
+      return reply;
+    }
+    std::ifstream in(candidate, std::ios::binary);
+    if (!in) {
+      response["result"] = {{"ok", false},
+                            {"error", "failed to open the Markdown file"}};
+      host.post_message(dump_json_safe(response));
+      return reply;
+    }
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    std::string content = buffer.str();
+    bool truncated = false;
+    constexpr std::size_t kMaxBytes = 512 * 1024;
+    if (content.size() > kMaxBytes) {
+      content = kantoku::platform::truncate_utf8_bytes(content, kMaxBytes);
+      content += "\n\n... [truncated]";
+      truncated = true;
+    }
+    const auto rel = std::filesystem::relative(candidate, root, ec);
+    response["result"] = {
+        {"ok", true},
+        {"path", kantoku::platform::path_to_utf8(ec ? candidate : rel)},
+        {"name", kantoku::platform::path_to_utf8(candidate.filename())},
+        {"content", std::move(content)},
+        {"truncated", truncated}};
     host.post_message(dump_json_safe(response));
     return reply;
   }
