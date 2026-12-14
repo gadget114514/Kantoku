@@ -505,4 +505,6 @@ export default {
   "workspace.unpinPin": "Desfijar espacio de trabajo",
   "workspace.restart.path": "Cambiar de espacio requiere reiniciar: kantoku.exe --dir {path}",
   "workspace.restart": "Abrir otra carpeta requiere reiniciar: kantoku.exe --dir <path>",
+  "settings.catalog.appliedCount": "Aplicado {name}: {count} proveedor(es) añadido(s)",
+  "settings.catalog.usableCount": "utilizables",
 };

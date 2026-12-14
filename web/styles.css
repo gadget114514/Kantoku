@@ -4256,6 +4256,24 @@ button.solid.danger:hover:not(:disabled) {
   font-size: 12px;
 }
 
+.catalog-provider-row.flash {
+  animation: catalog-flash 2.2s ease-out;
+}
+
+@keyframes catalog-flash {
+  0%,
+  35% {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent);
+    background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  }
+  100% {
+    border-color: var(--border);
+    box-shadow: none;
+    background: var(--panel);
+  }
+}
+
 .catalog-provider-head {
   display: flex;
   flex-wrap: wrap;

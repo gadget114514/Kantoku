@@ -505,4 +505,6 @@ export default {
   "workspace.unpinPin": "ワークスペースのピンを解除",
   "workspace.restart.path": "ワークスペース切り替えには再起動が必要です: kantoku.exe --dir {path}",
   "workspace.restart": "別のフォルダを開くには再起動が必要です: kantoku.exe --dir <path>",
+  "settings.catalog.appliedCount": "適用しました: {name}（{count} 件追加）",
+  "settings.catalog.usableCount": "利用可能",
 };

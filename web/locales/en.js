@@ -505,4 +505,6 @@ export default {
   "workspace.unpinPin": "Unpin workspace",
   "workspace.restart.path": "Switching workspace needs a restart: kantoku.exe --dir {path}",
   "workspace.restart": "Opening another folder needs a restart: kantoku.exe --dir <path>",
+  "settings.catalog.appliedCount": "Applied {name}: {count} provider(s) added",
+  "settings.catalog.usableCount": "usable",
 };

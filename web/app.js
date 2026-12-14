@@ -4127,6 +4127,9 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
   const providerList = h("div", { class: "catalog-provider-list" });
   const providerStatus = h("div", { class: "field-hint", text: "" });
   let catalogProviders = [];
+  // Provider ids added by the last Apply; flashed in the merged list so the
+  // result is visible even when the list is long.
+  let pendingProviderHighlight = new Set();
   const liveCatalogModels = new Map();
   providerSearch.addEventListener("input", () => renderProviders());
 
@@ -4552,7 +4555,10 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
 
     return h(
       "div",
-      { class: "catalog-provider-row" },
+      {
+        class: "catalog-provider-row",
+        dataset: { providerId: provider.id || "" },
+      },
       h(
         "div",
         { class: "catalog-provider-head" },
@@ -4713,16 +4719,28 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     for (const provider of visible) {
       providerList.append(providerRow(provider));
     }
+    if (pendingProviderHighlight.size > 0) {
+      const wanted = pendingProviderHighlight;
+      pendingProviderHighlight = new Set();
+      let first = null;
+      for (const row of providerList.querySelectorAll(".catalog-provider-row")) {
+        if (!wanted.has(row.dataset.providerId || "")) continue;
+        row.classList.add("flash");
+        if (!first) first = row;
+      }
+      if (first) first.scrollIntoView({ block: "center" });
+    }
   };
 
   const refreshProviders = async () => {
     try {
       const data = await call("catalog.providers");
       catalogProviders = Array.isArray(data?.providers) ? data.providers : [];
+      const usableCount = catalogProviders.filter((provider) => provider?.usable).length;
       providerStatus.textContent = `${catalogProviders.length} ${t(
         "settings.catalog.providerCount",
         "catalog providers",
-      )}`;
+      )} · ${usableCount} ${t("settings.catalog.usableCount", "usable")}`;
       renderProviders();
       loadProviderEntries().then(() => renderBuiltinProviders());
     } catch (error) {
@@ -4857,8 +4875,8 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     }),
     providerToolbar,
     testAllRow,
-    providerList,
     providerStatus,
+    providerList,
   );
 
   const diffBlock = (title, items, kind) => {
@@ -4871,7 +4889,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     );
   };
 
-  const removeCatalogResult = async (name, card, discard) => {
+  const removeCatalogResult = async (name, card, discard, added = []) => {
     try {
       const response = await call(
         discard ? "catalog.discard" : "catalog.commit",
@@ -4879,11 +4897,37 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       );
       if (discard || response?.ok) {
         card.remove();
-        showToast(
-          discard
-            ? `${t("settings.catalog.discarded", "Discarded")}: ${name}`
-            : `${t("settings.catalog.applied", "Applied")}: ${name}`,
-        );
+        if (discard) {
+          showToast(`${t("settings.catalog.discarded", "Discarded")}: ${name}`);
+        } else {
+          const addedCount = Array.isArray(added) ? added.length : 0;
+          showToast(
+            addedCount > 0
+              ? t("settings.catalog.appliedCount", "Applied {name}: {count} provider(s) added")
+                  .replace("{name}", name)
+                  .replace("{count}", String(addedCount))
+              : `${t("settings.catalog.applied", "Applied")}: ${name}`,
+          );
+          if (addedCount > 0) {
+            // Clear filters so the new entries are guaranteed to be visible,
+            // switch to the Catalog list and flash the added rows.
+            providerSearch.value = "";
+            for (const box of [
+              filterOpenai,
+              filterNoKey,
+              filterHasKey,
+              filterTools,
+              filterFree,
+              filterNoCardPhone,
+            ]) {
+              box.input.checked = false;
+            }
+            pendingProviderHighlight = new Set(added.map(String));
+            if (currentSettingsTab !== "catalog") {
+              setActiveTab("catalog");
+            }
+          }
+        }
       } else {
         showToast(
           response?.failed?.[0]?.error || response?.reloadError || "Commit failed",
@@ -4901,6 +4945,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     catalogResults.replaceChildren();
     const results = Array.isArray(response?.results) ? response.results : [];
     for (const result of results) {
+      const added = Array.isArray(result.diff?.added) ? result.diff.added : [];
       const actions = h("span", { class: "catalog-result-actions" });
       if (result.ok && result.staged) {
         actions.append(
@@ -4908,7 +4953,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
             type: "button",
             class: "primary small",
             text: t("settings.catalog.apply", "Apply"),
-            onClick: () => removeCatalogResult(result.name, card, false),
+            onClick: () => removeCatalogResult(result.name, card, false, added),
           }),
           h("button", {
             type: "button",
