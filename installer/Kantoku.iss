@@ -92,8 +92,8 @@ spanish.AddPathSystem=Agregar Kantoku al &PATH del sistema (todos los usuarios, 
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "addpathuser"; Description: "{cm:AddPathUser}"; GroupDescription: "{cm:PathGroup}"; Flags: exclusive
-Name: "addpathsystem"; Description: "{cm:AddPathSystem}"; GroupDescription: "{cm:PathGroup}"; Flags: exclusive unchecked; Check: IsAdminInstallMode
+Name: "addpathuser"; Description: "{cm:AddPathUser}"; GroupDescription: "{cm:PathGroup}"
+Name: "addpathsystem"; Description: "{cm:AddPathSystem}"; GroupDescription: "{cm:PathGroup}"; Flags: unchecked; Check: IsAdminInstallMode
 
 [Files]
 Source: "kantoku.exe"; DestDir: "{app}"; Flags: ignoreversion
