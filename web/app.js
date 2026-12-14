@@ -2,7 +2,7 @@
 // (design 7.2).  Vanilla ES modules, no framework and no network access.
 
 import { RpcClient, RPC_ERROR_CODES } from "./js/bridge.js";
-import { h, showToast } from "./js/dom.js";
+import { h, copyText, showToast } from "./js/dom.js";
 import {
   basename,
   cacheRate,
@@ -1312,6 +1312,13 @@ function renderHeader() {
     "aria-label",
     workspacePath ? `Workspace: ${workspacePath}` : "Workspace",
   );
+  const copyIdButton = $("chat-copy-id");
+  if (copyIdButton) {
+    copyIdButton.hidden = !state.activeSessionId;
+    copyIdButton.title = state.activeSessionId
+      ? `${t("session.copyId.title", "Copy session ID")}: ${state.activeSessionId}`
+      : t("session.copyId.title", "Copy session ID");
+  }
   syncWorkspacePin();
   $("header-project").textContent = activeProjectTitle();
   $("header-project").title = activeProjectId() || "No project";
@@ -1976,6 +1983,18 @@ function renameSessionDialog(session) {
   });
 }
 
+async function copySessionId(id = state.activeSessionId) {
+  const sessionId = String(id || "").trim();
+  if (!sessionId) return;
+  const copied = await copyText(sessionId);
+  showToast(
+    copied
+      ? t("session.copyId.copied", "Session ID copied") + `: ${sessionId}`
+      : t("session.copyId.failed", "Failed to copy session ID"),
+    { kind: copied ? "info" : "error" },
+  );
+}
+
 function sessionMenu(session, anchor) {
   const pinned = Boolean(session.pinned);
   const projectChoices = [
@@ -2022,6 +2041,12 @@ function sessionMenu(session, anchor) {
   openMenu(anchor, [
     { heading: truncate(session.title, 40) },
     { label: "Open", icon: "↗", onSelect: () => selectSession(session.id) },
+    {
+      label: t("session.copyId", "Copy session ID"),
+      icon: "⧉",
+      hint: session.id,
+      onSelect: () => copySessionId(session.id),
+    },
     { label: "Rename…", icon: "✎", onSelect: () => renameSessionDialog(session) },
     {
       label: pinned ? "Unpin session" : "Pin session",
@@ -2129,17 +2154,251 @@ async function resetGraphLayout() {
 // Edge semantics (design §6.0.3): an edge hands versioned output from the
 // upstream port to the downstream port; `when` decides which versions go.
 const EDGE_WHEN_OPTIONS = [
-  { value: "first_publish", label: "Every publish (full value first, then diffs)" },
+  { value: "every_publish", label: "Every publish (full value first, then diffs)" },
   { value: "manual", label: "Manual (only when sent explicitly)" },
   { value: "decision:", label: "When the output carries a decision key…" },
   { value: "artifact:", label: "When an output artifact matches a glob…" },
 ];
 
 function edgeWhenParts(when) {
-  const text = String(when || "first_publish");
-  if (text.startsWith("decision:")) return { kind: "decision:", arg: text.slice(9) };
-  if (text.startsWith("artifact:")) return { kind: "artifact:", arg: text.slice(9) };
-  return { kind: text, arg: "" };
+  const text = String(when || "every_publish");
+  const normalized = text === "first_publish" ? "every_publish" : text;
+  if (normalized.startsWith("decision:")) return { kind: "decision:", arg: normalized.slice(9) };
+  if (normalized.startsWith("artifact:")) return { kind: "artifact:", arg: normalized.slice(9) };
+  return { kind: normalized, arg: "" };
+}
+
+function edgeWhenLabel(when) {
+  return when === "first_publish" ? "every_publish (legacy)" : when || "every_publish";
+}
+
+function historyPreview(value, max = 160) {
+  let text = "";
+  if (typeof value === "string") {
+    text = value;
+  } else {
+    try {
+      text = JSON.stringify(value);
+    } catch {
+      text = String(value);
+    }
+  }
+  text = String(text || "").replace(/\s+/g, " ").trim();
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+function historyPayload(value) {
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function historyTimestamp(ts) {
+  if (!ts) return "–";
+  const date = new Date(ts);
+  return Number.isNaN(date.getTime()) ? String(ts) : date.toLocaleString();
+}
+
+function edgeOutputValue(entry, port) {
+  const output = entry?.output;
+  if (!output || typeof output !== "object") {
+    return { present: false, value: null };
+  }
+  if (
+    output.ports &&
+    typeof output.ports === "object" &&
+    Object.prototype.hasOwnProperty.call(output.ports, port)
+  ) {
+    return { present: true, value: output.ports[port] };
+  }
+  if (Object.prototype.hasOwnProperty.call(output, port)) {
+    return { present: true, value: output[port] };
+  }
+  return { present: false, value: null };
+}
+
+// Shows the versioned output/input timeline for one graph edge.  The data is
+// read from the two session transcripts, so it survives restarts and includes
+// every publish/delivery, not just the latest graph values.
+function showEdgeHistory(edge) {
+  const fromPort = String(edge.fromPort || "summary").replace(/^out\./, "");
+  const toPort = String(edge.toPort || "instructions").replace(/^in\./, "");
+  const label = `${edge.fromSession}.out.${fromPort} → ${edge.toSession}.in.${toPort}`;
+  const summary = h("div", { class: "io-history-summary", text: "Loading…" });
+  const list = h("div", { class: "io-history-list" });
+  const body = h(
+    "div",
+    { class: "io-history" },
+    edge.broken
+      ? h("div", {
+          class: "io-history-warning",
+          text: `This connection is broken: ${edge.brokenReason || "unknown reason"}`,
+        })
+      : null,
+    summary,
+    list,
+  );
+
+  openModal({
+    title: "Session I/O history",
+    subtitle: `${label} · ${edgeWhenLabel(edge.when)}`,
+    body,
+    width: "min(1100px, 94vw)",
+    actions: [
+      {
+        label: "Refresh",
+        className: "ghost small",
+        onSelect: () => load(),
+      },
+      { label: "Close", className: "primary small", value: "close" },
+    ],
+  });
+
+  async function load() {
+    summary.textContent = "Loading…";
+    list.replaceChildren();
+    const [outResult, inResult] = await Promise.all([
+      attempt("session.read", {
+        sessionId: edge.fromSession,
+        types: ["session_output"],
+        limit: 200,
+      }),
+      attempt("session.read", {
+        sessionId: edge.toSession,
+        types: ["session_input"],
+        limit: 200,
+      }),
+    ]);
+    if (!outResult.ok || !inResult.ok) {
+      summary.textContent = "Failed to load session history";
+      showToast(
+        describeError(outResult.error || inResult.error),
+        { kind: "error" },
+      );
+      return;
+    }
+
+    const outputs = [];
+    for (const entry of outResult.value?.entries || []) {
+      const found = edgeOutputValue(entry, fromPort);
+      if (!found.present) continue;
+      outputs.push({
+        direction: "out",
+        version: Number(entry.version) || 0,
+        ts: entry.ts || "",
+        value: found.value,
+        entry,
+      });
+    }
+    const inputs = [];
+    for (const entry of inResult.value?.entries || []) {
+      if (entry.fromSession !== edge.fromSession) continue;
+      const port = String(entry.port || "");
+      if (
+        port !== `in.${toPort}` &&
+        port !== toPort &&
+        port !== `in.in.${toPort}`
+      ) {
+        continue;
+      }
+      inputs.push({
+        direction: "in",
+        version: Number(entry.version) || 0,
+        ts: entry.ts || "",
+        content: entry.content || "",
+        entry,
+      });
+    }
+
+    const items = [...outputs, ...inputs].sort((a, b) =>
+      String(b.ts).localeCompare(String(a.ts)),
+    );
+    const outTotal = Number(outResult.value?.matched) || outputs.length;
+    const inTotal = Number(inResult.value?.matched) || inputs.length;
+    summary.textContent =
+      `${outputs.length} publishes / ${inputs.length} deliveries` +
+      (outTotal > outputs.length || inTotal > inputs.length
+        ? " (showing recent entries)"
+        : "");
+    if (items.length === 0) {
+      list.append(
+        h("div", {
+          class: "io-history-empty",
+          text: "No publishes or deliveries recorded for this connection yet.",
+        }),
+      );
+      return;
+    }
+
+    for (const item of items) {
+      const isOutput = item.direction === "out";
+      const value = isOutput ? item.value : item.content;
+      const meta = h(
+        "div",
+        { class: "io-history-meta" },
+        h("span", {
+          class: "io-history-port",
+          text: isOutput ? `out.${fromPort}` : `in.${toPort}`,
+        }),
+        isOutput
+          ? null
+          : h("span", {
+              class: "io-history-peer",
+              text: `from ${item.entry.fromSession || "?"}`,
+            }),
+        isOutput
+          ? null
+          : h("span", {
+              class: `chip ${item.entry.diff ? "warn" : "muted"}`,
+              text: item.entry.diff ? "diff" : "full",
+            }),
+        !isOutput && item.entry.usedVersion != null
+          ? h("span", {
+              class: "io-history-used",
+              text: `used v${item.entry.usedVersion}`,
+            })
+          : null,
+      );
+      list.append(
+        h(
+          "div",
+          { class: `io-history-row ${item.direction}` },
+          h("span", {
+            class: "io-history-badge",
+            text: isOutput ? "OUT" : "IN",
+          }),
+          h("span", {
+            class: "io-history-version",
+            text: `v${item.version || "?"}`,
+          }),
+          h("span", {
+            class: "io-history-time",
+            text: historyTimestamp(item.ts),
+          }),
+          h(
+            "div",
+            { class: "io-history-main" },
+            meta,
+            h(
+              "details",
+              { class: "io-history-details" },
+              h("summary", { text: historyPreview(value) }),
+              h(
+                "pre",
+                { class: "io-history-payload" },
+                h("code", { text: historyPayload(value) }),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+  }
+
+  load();
 }
 
 function editGraphEdge(edge, anchor) {
@@ -2186,7 +2445,12 @@ function editGraphEdge(edge, anchor) {
   };
   if (!anchor) return editWhen();
   openMenu(anchor, [
-    { heading: `${label} · ${edge.when || "first_publish"}` },
+    { heading: `${label} · ${edgeWhenLabel(edge.when)}` },
+    {
+      label: "I/O history…",
+      icon: "🕘",
+      onSelect: () => showEdgeHistory(edge),
+    },
     { label: "Edit delivery condition…", icon: "✎", onSelect: editWhen },
     { label: "Disconnect", icon: "✂", danger: true, onSelect: disconnect },
   ]);
@@ -6233,7 +6497,7 @@ async function submitComposer(mode = "send") {
         sessionId,
       });
       if (result.ok) {
-        chat.appendNoticeEvent({ name: "follow_up", text: displayText });
+        chat.appendNoticeEvent({ name: "queued", text: displayText });
         showToast(t("composer.queue.toast", "Message queued for the next turn"));
       } else {
         showToast(describeError(result.error), { kind: "error" });
@@ -7049,6 +7313,7 @@ async function boot() {
   $("chat-meta")?.addEventListener("click", () => {
     if (state.activeSessionId) openSessionFoldersDialog();
   });
+  $("chat-copy-id")?.addEventListener("click", () => copySessionId());
   $("send-button").addEventListener("click", () => submitComposer("send"));
   $("steer-button").addEventListener("click", () => submitComposer("steer"));
   $("queue-button")?.addEventListener("click", () => submitComposer("queue"));

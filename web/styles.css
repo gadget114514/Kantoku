@@ -1099,6 +1099,16 @@ button.tiny:hover {
   white-space: nowrap;
 }
 
+.chat-copy-id {
+  flex: none;
+  color: var(--faint);
+  font-size: 12px;
+}
+
+.chat-copy-id:hover {
+  color: var(--text);
+}
+
 .chat-meta {
   margin-left: auto;
   color: var(--faint);
@@ -2738,6 +2748,156 @@ button.solid.danger:hover:not(:disabled) {
 
 .menu-item.pin-drop {
   box-shadow: inset 0 2px 0 var(--warn);
+}
+
+/* ------------------------------------------------------- session I/O history */
+
+.io-history {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 200px;
+}
+
+.io-history-warning {
+  padding: 6px 8px;
+  border: 1px solid rgb(245 183 78 / 35%);
+  border-radius: 6px;
+  background: rgb(245 183 78 / 8%);
+  color: var(--warn);
+  font-size: 11px;
+}
+
+.io-history-summary {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+.io-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: min(60vh, 560px);
+  padding-right: 2px;
+  overflow: auto;
+}
+
+.io-history-row {
+  display: grid;
+  grid-template-columns: 34px 38px 132px minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: 6px;
+  background: var(--panel);
+}
+
+.io-history-row.out {
+  border-left-color: var(--ok);
+}
+
+.io-history-row.in {
+  border-left-color: var(--accent);
+}
+
+.io-history-badge {
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.io-history-row.out .io-history-badge {
+  color: var(--ok);
+}
+
+.io-history-row.in .io-history-badge {
+  color: var(--accent);
+}
+
+.io-history-version {
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.io-history-time {
+  overflow: hidden;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.io-history-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.io-history-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.io-history-port {
+  color: var(--text-2);
+  font-family: var(--mono);
+}
+
+.io-history-peer {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.io-history-used {
+  color: var(--faint);
+  font-family: var(--mono);
+}
+
+.io-history-details {
+  min-width: 0;
+}
+
+.io-history-details > summary {
+  overflow: hidden;
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.io-history-payload {
+  max-height: 280px;
+  margin: 4px 0 0;
+  padding: 6px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+}
+
+.io-history-empty {
+  padding: 18px;
+  color: var(--faint);
+  font-size: 12px;
+  text-align: center;
 }
 
 /* ------------------------------------------------------------- graph view */

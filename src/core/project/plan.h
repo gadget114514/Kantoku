@@ -21,7 +21,7 @@ struct PlannedEdge {
   std::vector<std::string> select;
   int toIndex = -1;
   std::string toPort;
-  std::string when = "first_publish";
+  std::string when = "every_publish";
 };
 
 struct SessionPlan {

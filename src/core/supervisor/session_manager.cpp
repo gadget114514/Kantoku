@@ -1382,7 +1382,7 @@ SessionManageResult SessionManager::connect(
   edge.fromPort = request.from_port;
   edge.toSession = to;
   edge.toPort = request.to_port;
-  edge.when = request.when.empty() ? "first_publish" : request.when;
+  edge.when = request.when.empty() ? "every_publish" : request.when;
   if (request.ports.is_object() && request.ports.contains("select") &&
       request.ports.at("select").is_array()) {
     for (const auto& item : request.ports.at("select")) {

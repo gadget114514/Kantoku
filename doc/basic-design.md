@@ -67,7 +67,7 @@ Worker（LLM CLI / ビルド / テスト） … 実作業（コード編集・�
 | ツール | `read` / `exec` / `task_manage` / `dispatch` / `session_manage`（`plan` / `create` / `move` / `send` / `connect` / `disconnect` / `publish_output` / `switch` / `project_*`）、`mcp_enable` と有効化した MCP ツール | `resolve`、`skill_load`、`memory_query`、`fork` / `branch` |
 | 承認ポリシー | 破壊的操作（kill / cancel / ワークスペース外書き込み / `archive`）および `readOnlyHint` のない MCP ツールのみ `confirm` 固定 | ツール単位の設定変更 |
 | Session | ツリー型 JSONL（直線履歴のみ使用）、閾値で LLM 要約による `compaction`、`session_output` / `session_input` | 分岐・Fork・`branch_summary`、`context_edit` 自動ルール |
-| Workspace / Project / Session グラフ | Workspace 起点（Project なしで開始可）、Workspace・Project・Session のピン止め（CLI の一覧で先頭表示）、子 Session の作成と親の付け替え（`move --parent`、子孫ごと）・子 → 親の出力の自動受け渡し・親 → 子の `send`、Project 区画の作成・移動（`move`）・接続（`connect` / `disconnect`）を CLI コマンドで、Project（任意ゴール）と `graph.json`（`edges`）、`plan` と動的 `create`、版付き `publish_output`、`edges` の `when` は `first_publish` / `manual` のみ、状態は `active` / `idle` / `dormant` | カスタムポート・型変換・`artifact` 自動書き込み（§6.0.3：MVP は組み込みポートのみ）、`decision:` / `artifact:` 条件、版の差分通知（MVP は新しい版を丸ごと再注入）、Graph 表示 |
+| Workspace / Project / Session グラフ | Workspace 起点（Project なしで開始可）、Workspace・Project・Session のピン止め（CLI の一覧で先頭表示）、子 Session の作成と親の付け替え（`move --parent`、子孫ごと）・子 → 親の出力の自動受け渡し・親 → 子の `send`、Project 区画の作成・移動（`move`）・接続（`connect` / `disconnect`）を CLI コマンドで、Project（任意ゴール）と `graph.json`（`edges`）、`plan` と動的 `create`、版付き `publish_output`、`edges` の `when` は `every_publish` / `manual` のみ、状態は `active` / `idle` / `dormant` | カスタムポート・型変換・`artifact` 自動書き込み（§6.0.3：MVP は組み込みポートのみ）、`decision:` / `artifact:` 条件、版の差分通知（MVP は新しい版を丸ごと再注入）、Graph 表示 |
 | Task | Task / Card の CRUD、`dependsOn`、状態（`queued` / `running` / `done` / `failed`）、成功検証は `exitCode` と `outputRegex` | `filesNewer` / `outputSchema`、Takeover、Markdown インポート、`paused` 等の制御状態 |
 | 実行 | Local Pipe Runner（Job Object・タイムアウト・UTF-8・ログ全文保存・末尾優先トリミング） | `stream-json` 正規化（Worker の出力は生テキストとして扱う）、Hancho 連携 |
 | MCP | MCP クライアント（stdio、`mcp.json` で設定、`tools/list` / `tools/call`、ツール単位タイムアウト、承認ポリシー適用、出力射影、オンデマンド展開） | Named Pipe 常駐、`progressToken` / キャンセル、ツール一覧キャッシュ、MCP サーバーとしての公開（§9.3） |
@@ -457,7 +457,7 @@ Session は孤立させず、ある Session の出力を別の Session の入力
   - 生出力は外部ストアに残し、出力には参照パスだけを入れる（§4.6）。
 - **接続の宣言**: 接続は Workspace の `edges[]`（`<data-dir>/graph.json`、Project をまたいでよい）（`from`: 上流 Session の出力ポート、`to`: 下流 Session の入力ポート、`when`: 受け取り条件）で宣言する（ポートは §6.0.3）。上流の**完了**は待たず、上流が条件を満たす出力を出した時点で下流に渡す。
   - ポートを定義していない Session では、`from` に `select`（`summary` / `decisions` / `artifacts` / `openIssues`）を書いて出力の一部を直接渡せる。
-  - `when` の例: `first_publish`（最初の出力）、`decision:<key>`（特定の決定事項が入った）、`artifact:<glob>`（特定ファイルが出た）、`manual`（Supervisor が明示的に渡す）
+  - `when` の例: `every_publish`（毎回の publish。初回は全量、以降は差分）、`decision:<key>`（特定の決定事項が入った）、`artifact:<glob>`（特定ファイルが出た）、`manual`（Supervisor が明示的に渡す）。旧 `first_publish` は `every_publish` の互換 alias。
 - **ハーネスによる受け渡し**: 上流の出力が `when` を満たすと、ハーネスが選択された部分だけを下流 Session に `session_input` エントリとして注入し、下流を起床させる。下流の LLM は上流の会話履歴を一切読まない。
 - **版の更新**: 上流が新しい版を出したら、ハーネスは下流に差分（変わった `decisions` / 追加 `artifacts` 等）だけを通知して起床させる。取り込むか無視するかは下流の LLM が判断し、どの版を使ったかを `session_input` に記録する。
 - **構造**: Project 内の Session は出力でつながった DAG になる（Hancho の BT ほど複雑な制御は持たず、依存と受け渡しだけ）。
@@ -541,7 +541,7 @@ Session をノードとして扱い、**入力ポートと出力ポート**で�
 
 - エッジは、上流 Session の出力ポートから下流 Session の入力ポートへ、**版付き出力（`publish_output`）**を受け渡す。**リアルタイムのトークンストリームではない**（生成途中のトークンを逐次流すのではなく、`publish_output` で確定・版付けされた出力単位で配信する）。
 - 受け渡しはエッジの `when` 条件でゲートされる:
-  - `first_publish`: 初回の `publish_output` で全量を渡し、以降は `publish_output` ごとに差分を渡す（MVP では差分通知を省略し、新しい版を丸ごと再注入する、§1.4）。
+  - `every_publish`: 毎回の `publish_output` で配信し、初回は全量、以降は差分を渡す（MVP では差分通知を省略し、新しい版を丸ごと再注入する、§1.4）。旧 `first_publish` は互換 alias。
   - `manual`: 自動配信せず、Supervisor またはユーザーが明示的に渡したときのみ配信する。
   - `decision:<key>`: 出力に指定キー（`<key>`）の決定事項（`decisions`）が含まれたときに配信する。
   - `artifact:<glob>`: `glob` に一致する成果物（`artifacts`）が出力されたときに配信する。
@@ -644,7 +644,7 @@ Session のノード情報（ポート）と接続は Workspace 単位の `<data
   ],
   "edges": [
     { "from": "sess_01J.out.auth_api", "to": "sess_01K.in.auth_api", "when": "artifact:src/auth/verifier.*" },
-    { "from": { "session": "sess_01J", "select": ["openIssues"] }, "to": "sess_01M.in.instructions", "when": "first_publish" }
+    { "from": { "session": "sess_01J", "select": ["openIssues"] }, "to": "sess_01M.in.instructions", "when": "every_publish" }
   ]
 }
 ```

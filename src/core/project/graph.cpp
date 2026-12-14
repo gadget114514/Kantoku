@@ -925,8 +925,10 @@ bool WorkspaceGraph::when_matches(const GraphEdge& edge,
                                   const SessionNode& target) const {
   (void)port;
   (void)target;
-  if (edge.when.empty() || edge.when == "first_publish") {
-    // The first delivery carries the full value; later versions become diff
+  if (edge.when.empty() || edge.when == "every_publish" ||
+      edge.when == "first_publish") {
+    // `first_publish` is the legacy name for `every_publish`: the first
+    // delivery carries the full value, later versions become diff
     // notifications, which the delivery code decides from the target state.
     return true;
   }

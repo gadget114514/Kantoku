@@ -18,7 +18,7 @@
 | 5 | `101-1` | Task / Card CRUD、`dependsOn`（循環検出）、状態 `queued` / `running` / `done` / `failed`、`exitCode` / `outputRegex` 検証 | Takeover、Markdown インポート、Escalation / Triage、制御系の状態 |
 | 6 | `101-2` | Pipe Runner（Job Object・タイムアウト・`close_stdin`・UTF-8・環境変数フィルタ・外付け隔離ラッパー境界）、ログ全文保存（シークレットマスク付）、末尾優先トリミング＋上限バイト | `stream-json` 正規化、JSON フィールド射影 |
 | 7 | `101-3` | `supervise` ループ（Task 完了 / 失敗で起床、待機中 LLM 呼び出しゼロ）、`SUPERVISOR BRIEF`（隔離レベル表示含む）、一手ずつの強制、Supervisor の Worker 化防止ガード（`exec` の短時間・読み取り限定・連続回数上限）、破壊的操作の `confirm`、LLM 同時リクエスト数／Worker 同時実行数の制御、`task_manage` / `dispatch` / `exec` / `session_manage` | Escalation、エラー正規化、ツール単位ポリシー設定、セッション作成提案 |
-| 8 | `101-6` | Workspace 起点（Project なしで開始可）、Workspace・Project・Session のピン止め、子 Session の作成・親の付け替え・子 → 親の出力受け渡し・親 → 子の `send`、Project 区画の作成・`move`・`connect` / `disconnect`（CLI コマンド）、`graph.json`、Project（任意ゴール）、`plan` / 動的 `create` / `publish_output` / `switch`、`when` = `first_publish` / `manual`、`active` / `idle` / `dormant`、状態インジケーター（`kantoku-cli sessions` で記号表示）、ゴール達成判定、`kantoku-cli supervise --project` | カスタムポート（MVP は組み込みポートのみ）、`decision:` / `artifact:` 条件、差分通知、再計画の自動化 |
+| 8 | `101-6` | Workspace 起点（Project なしで開始可）、Workspace・Project・Session のピン止め、子 Session の作成・親の付け替え・子 → 親の出力受け渡し・親 → 子の `send`、Project 区画の作成・`move`・`connect` / `disconnect`（CLI コマンド）、`graph.json`、Project（任意ゴール）、`plan` / 動的 `create` / `publish_output` / `switch`、`when` = `every_publish` / `manual`、`active` / `idle` / `dormant`、状態インジケーター（`kantoku-cli sessions` で記号表示）、ゴール達成判定、`kantoku-cli supervise --project` | カスタムポート（MVP は組み込みポートのみ）、`decision:` / `artifact:` 条件、差分通知、再計画の自動化 |
 | 9 | `103-1` | MCP クライアント（stdio、ユーザー共通＋Workspace の `mcp.json`、`tools/list` / `tools/call`、ツール単位タイムアウト、承認ポリシー、出力射影、`mcp_enable` によるオンデマンド展開） | Named Pipe 常駐、Streamable HTTP、`progressToken` / キャンセル、ツール一覧キャッシュ |
 
 - **MVP の完了条件**: モック Provider の統合テストと実 API（OpenAI 互換：ローカル Ollama またはクラウド）の両方で、Workspace を開いて `kantoku-cli supervise --project "<ゴール>"` が「Session 分割 → 各 Session で Task 投入・待機・失敗時再投入 → `publish_output` が `edges` で下流 Session に渡り起床 → ゴール達成で全 Session が `dormant`」まで完走し、Session の Project 間移動と Project をまたぐ接続が CLI から行え、`mcp.json` に設定した MCP サーバーのツールを `mcp_enable` で有効化して使える。
@@ -194,7 +194,7 @@ Depends on: 100-2, 101-1, 101-3
   - `session_manage` に `plan` アクションを追加し、ゴール付き Project について構造化出力 `sessions[]: {purpose, scope, ports?}` と `edges[]` を厳格パース・検証（空 `purpose`・重複 `scope`・循環）して Session を一括作成する。
   - Plan のユーザー確認・修正（`plan` の `allow` / `confirm` ポリシー切替）と、`publish_output` 受信・`idle` 移行時の再計画（追加・統合・休眠）を実装する。
   - 実行中の動的 Session 追加（`create` に `projectId`・`ports` を指定、`graph.json` の `nodes` に `addedBy: "dynamic"` で記録）を実装する。
-  - Session 間の出力接続（設計書 6.0.1 節）: 構造化 Session Output（`summary` / `decisions` / `artifacts` / `openIssues`）、版付き `publish_output`、Workspace の `edges[]`（`from` / `to` / `when`: `first_publish` / `decision:` / `artifact:` / `manual`）に従った `session_input` 注入と下流の起床、新しい版の差分通知、Session DAG の循環検出を実装する。
+  - Session 間の出力接続（設計書 6.0.1 節）: 構造化 Session Output（`summary` / `decisions` / `artifacts` / `openIssues`）、版付き `publish_output`、Workspace の `edges[]`（`from` / `to` / `when`: `every_publish` / `decision:` / `artifact:` / `manual`（旧 `first_publish` は互換 alias））に従った `session_input` 注入と下流の起床、新しい版の差分通知、Session DAG の循環検出を実装する。
   - Session の親子関係（設計書 6.0.4 節）:
     - `create` の `parentSessionId` 指定による子 Session 作成（初期コンテキストは親の `purpose`・指示・選択した親出力・子 `scope`、`scope` は親の範囲内に制限、ポリシー継承、LLM 作成時は深さ 3 まで）。
     - 子 → 親の暗黙の上向き接続（既定 `summary` / `openIssues`）と親の起床、親 → 子の `send`、親の BRIEF への子一覧表示。

@@ -693,7 +693,7 @@ std::string SupervisorLoop::execute_tool(const std::string& name,
           "For a plan: {\"goal\": string, \"sessions\": [{\"purpose\": string, "
           "\"scope\": [string], \"ports\"?: {\"in\": [port], \"out\": [port]}}], "
           "\"edges\": [{\"from\": \"s0.out.summary\", \"to\": "
-          "\"s1.in.instructions\", \"when\": \"first_publish\"}]}\n"
+          "\"s1.in.instructions\", \"when\": \"every_publish\"}]}\n"
           "A port is {\"name\": string, \"kind\": "
           "\"text|summary|decisions|artifact|json\", \"required\"?: bool, "
           "\"accept\"?: \"one|many\", \"glob\"?: string, \"schema\"?: object, "

@@ -66,7 +66,7 @@ struct GraphEdge {
   std::vector<std::string> select;  // built-in output selection
   std::string toSession;
   std::string toPort;
-  std::string when = "first_publish";
+  std::string when = "every_publish";
   bool broken = false;
   std::string brokenReason;
 

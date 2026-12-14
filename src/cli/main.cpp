@@ -964,7 +964,7 @@ int run_hierarchy_command(const std::vector<std::string>& args) {
       edge.toSession = positionals[2];
       edge.fromPort = flags.count("--from-port") ? flags["--from-port"] : "";
       edge.toPort = flags.count("--to-port") ? flags["--to-port"] : "";
-      edge.when = flags.count("--when") ? flags["--when"] : "first_publish";
+      edge.when = flags.count("--when") ? flags["--when"] : "every_publish";
       std::string warning;
       if (!graph.connect(edge, &graph_error, &warning)) {
         std::cerr << graph_error << "\n";

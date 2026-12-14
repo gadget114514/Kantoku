@@ -196,6 +196,7 @@ void test_graph() {
   WorkspaceGraph graph(data, root);
   std::string error;
   CHECK(graph.load(&error));
+  CHECK_EQ(GraphEdge{}.when, std::string("every_publish"));
 
   SessionNode a;
   a.sessionId = "sess_a";
@@ -226,6 +227,8 @@ void test_graph() {
   edge.fromPort = "summary";
   edge.toSession = "sess_c";
   edge.toPort = "instructions";
+  // Legacy alias for every_publish must keep delivering.
+  edge.when = "first_publish";
   CHECK(graph.connect(edge, &error));
   GraphEdge bad;
   bad.fromSession = "sess_a";
@@ -253,6 +256,7 @@ void test_graph() {
   a_to_b.fromPort = "summary";
   a_to_b.toSession = "sess_b";
   a_to_b.toPort = "instructions";
+  CHECK_EQ(a_to_b.when, std::string("every_publish"));
   CHECK(graph.connect(a_to_b, &error));
 
   auto out = graph.publish("sess_a", {{"summary", "A-OUT-1"}});
@@ -276,12 +280,18 @@ void test_graph() {
   CHECK(out.ok);
   CHECK_EQ(out.outputVersion, 2);
   bool saw_diff = false;
+  bool saw_canonical_diff = false;
   for (const auto& delivery : out.deliveries) {
     if (delivery.toSession == "sess_c") {
       saw_diff = delivery.diff && contains(delivery.content, "A-OUT-2");
     }
+    if (delivery.toSession == "sess_b") {
+      saw_canonical_diff =
+          delivery.diff && contains(delivery.content, "A-OUT-2");
+    }
   }
   CHECK(saw_diff);
+  CHECK(saw_canonical_diff);
 
   // Required input gates waking.
   PortDefinition required;

@@ -83,7 +83,8 @@ session that has been woken already sees them. Use this skill when the session i
 after compaction, or when you need the graph state without waking anyone.
 
 If an edge exists but the in-port is empty, say so plainly: the producer has not published yet
-(`first_publish` never fired). Do not invent content from the edge alone.
+(no `publish` has run). Do not invent content from the edge alone. `when: "every_publish"` is the
+canonical condition; the legacy `first_publish` is accepted as an alias.
 
 ## 4. Write a summary of this session
 
@@ -178,7 +179,7 @@ another session's `.jsonl`. Instead:
     }
   ],
   "edges": [
-    { "from": "sess_A.out.summary", "to": "sess_B.in.instructions", "when": "first_publish" }
+    { "from": "sess_A.out.summary", "to": "sess_B.in.instructions", "when": "every_publish" }
   ]
 }
 ```

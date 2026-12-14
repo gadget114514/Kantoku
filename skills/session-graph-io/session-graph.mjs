@@ -279,7 +279,7 @@ function printStatus(graph) {
     console.log("");
     console.log("edges:");
     for (const edge of edges) {
-      console.log(`  ${edge.from} -> ${edge.to} (${edge.when || "first_publish"})`);
+      console.log(`  ${edge.from} -> ${edge.to} (${edge.when || "every_publish"})`);
     }
   }
 }
@@ -329,7 +329,7 @@ function printInput(sessionId) {
     console.log("incoming edges:");
     for (const item of upstream) {
       console.log(
-        `  ${item.from}.out.${item.fromPort} -> in.${item.toPort} (${item.when || "first_publish"})`,
+        `  ${item.from}.out.${item.fromPort} -> in.${item.toPort} (${item.when || "every_publish"})`,
       );
       console.log(
         item.value

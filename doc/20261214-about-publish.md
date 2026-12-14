@@ -1,5 +1,7 @@
 # publish / graph が機能していない件（調査メモ）
 
+> 注: 当時 `first_publish` と呼んでいた条件は、現在 `every_publish` に改名済みです（旧名は互換 alias）。本メモの「first_publish が一度きりのイベント」という記述は当時の誤解です。
+
 - 日付: 2026-12-14
 - 対象: `D:\temp\ktktest`、Session `sess_3fd939be05e3b1_0`(A) → `sess_3fd9857e106bfc_1`(Main2)
 - 結論: **グラフは UI 上は開いているが、データフローが一度も発火していない。** 原因は「口が用意されているのに誰も開けていない」状態。
