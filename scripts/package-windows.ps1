@@ -161,6 +161,10 @@ $skills = Join-Path $RootDir 'skills'
 if (Test-Path -LiteralPath $skills) {
     Copy-Item -LiteralPath $skills -Destination $StageDir -Recurse -Force
 }
+$misc = Join-Path $RootDir 'misc'
+if (Test-Path -LiteralPath $misc) {
+    Copy-Item -LiteralPath $misc -Destination $StageDir -Recurse -Force
+}
 
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 

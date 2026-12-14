@@ -46,13 +46,15 @@
         "phone": false
       },
       "models": [
-        { "id": "comfyui", "tools": false, "vision": false }
+        { "id": "z-image-turbo", "tools": false, "vision": false },
+        { "id": "dreamshaper-xl-lightning", "tools": false, "vision": false },
+        { "id": "sd15", "tools": false, "vision": false }
       ],
       "trust": {
         "source": "local-llm-apis",
         "flags": ["requires-openai-compatible-extension"]
       },
-      "display_notes": "Requires an OpenAI-compatible ComfyUI extension (native ComfyUI exposes /prompt, not /v1/chat/completions)."
+      "display_notes": "OpenAI-compatible image generation endpoint (/v1/images/generations), not a chat endpoint. Requires the bundled misc/comfyui-openai-api extension."
     }
   ]
 }

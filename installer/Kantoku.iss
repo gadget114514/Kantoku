@@ -106,6 +106,7 @@ Source: "predefined-ai-apis.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "builtin-providers.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "local-llm-apis.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "skills\*"; DestDir: "{app}\skills"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "misc\*"; DestDir: "{app}\misc"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

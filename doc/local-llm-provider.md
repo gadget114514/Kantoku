@@ -32,7 +32,15 @@ Kantoku には `local-llm-apis` カタログが同梱されています。
 
 ComfyUI の標準 API は `/prompt` などのワークフロー API で、OpenAI の
 `/v1/chat/completions` ではありません。同梱の ComfyUI 定義は OpenAI 互換拡張
-（例: `comfyui-openai-api`）を前提にしています。
+`comfyui-openai-api` を前提にしています。
+
+- 拡張本体は `{app}\misc\comfyui-openai-api` に同梱されています。
+- ComfyUI 側の `custom_nodes` にコピーして ComfyUI を再起動してください。
+- この拡張が提供するのは `/v1/models` と `/v1/images/generations`（画像生成）で、
+  チャット用の `/v1/chat/completions` ではありません。Kantoku の現在の provider
+  実行層はチャット専用のため、ComfyUI をチャットモデルとして選ぶと失敗します。
+  画像生成として使うには、ComfyUI 用の専用ツール（`/v1/images/generations` を呼ぶ）
+  が必要です。
 
 ## 3. 手動でカタログ provider を作る
 
