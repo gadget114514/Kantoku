@@ -37,6 +37,7 @@
 #include "core/secrets/provider_keys.h"
 #include "core/tools/builtin_tools.h"
 #include "core/tools/recall_tool.h"
+#include "core/tools/session_tools.h"
 #include "core/tools/tool_registry.h"
 #include "gui/native_bridge.h"
 #include "gui/pty_host.h"
@@ -52,7 +53,8 @@ constexpr UINT_PTR kSmokeTimerId = 1;
 
 // GUI-only JSON-RPC methods handled by the native host before the message
 // reaches the core dispatcher (which knows nothing about windows or dialogs):
-//   gui.workspace.open  - folder picker + relaunch with --dir
+//   gui.workspace.open  - reopen a known workspace path, or folder picker +
+//                         relaunch with --dir
 //   gui.folder.pick     - folder picker returning the chosen path
 //   gui.config.get      - read provider settings (without returning secrets)
 //   gui.config.save     - persist provider settings + store raw keys in the key store
@@ -785,6 +787,7 @@ std::optional<std::string> handle_gui_async_message(
 }
 
 bool handle_gui_dialog_message(const std::string& message, HWND hwnd,
+                               const std::filesystem::path& current_workspace,
                                kantoku::gui::WebViewHost& host) {
   nlohmann::json request = nlohmann::json::parse(message, nullptr, false);
   if (request.is_discarded() || !request.is_object()) {
@@ -860,13 +863,41 @@ bool handle_gui_dialog_message(const std::string& message, HWND hwnd,
                 params["initialDir"].get<std::string>())
           : std::filesystem::path{};
 
-  const std::filesystem::path chosen = pick_folder_dialog(
-      hwnd, create_mode ? L"New Workspace folder" : L"Open Workspace folder",
-      workspace_initial_dir);
+  // A known workspace can be reopened directly; only fall back to the folder
+  // picker when no path was supplied or the recorded path is gone.
+  std::filesystem::path chosen;
+  if (!create_mode && params.contains("path") && params["path"].is_string()) {
+    const std::string requested = params["path"].get<std::string>();
+    if (!requested.empty()) {
+      const std::filesystem::path candidate =
+          kantoku::platform::path_from_utf8(requested);
+      std::error_code candidate_error;
+      if (std::filesystem::is_directory(candidate, candidate_error)) {
+        chosen = candidate;
+      }
+    }
+  }
+  if (chosen.empty()) {
+    chosen = pick_folder_dialog(
+        hwnd, create_mode ? L"New Workspace folder" : L"Open Workspace folder",
+        workspace_initial_dir);
+  }
 
   nlohmann::json response = {{"jsonrpc", "2.0"}, {"id", id}};
   if (chosen.empty()) {
     response["result"] = {{"opened", false}};
+    host.post_message(dump_json_safe(response));
+    return true;
+  }
+
+  // Picking the workspace that is already open is a no-op: relaunching would
+  // only close and recreate the same window.
+  const bool same_workspace =
+      !create_mode && !current_workspace.empty() &&
+      path_is_within_root(chosen, current_workspace) &&
+      path_is_within_root(current_workspace, chosen);
+  if (same_workspace) {
+    response["result"] = {{"opened", false}, {"sameWorkspace", true}};
     host.post_message(dump_json_safe(response));
     return true;
   }
@@ -1223,6 +1254,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   options.recall = recall.get();
   options.harness_registry = harness_registry;
   auto dispatcher = std::make_unique<kantoku::rpc::RpcDispatcher>(options);
+  kantoku::tools::SessionToolDeps session_tool_deps;
+  session_tool_deps.handle = [dispatcher_ptr = dispatcher.get()](
+                                 const std::string& action,
+                                 const nlohmann::json& params) {
+    return dispatcher_ptr->session_action(action, params);
+  };
+  kantoku::tools::register_session_tools(tool_registry,
+                                         std::move(session_tool_deps));
   if (http != nullptr) {
     std::filesystem::path skills_dir = config.tools.skills_dir;
     if (skills_dir.empty()) {
@@ -1312,11 +1351,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
       });
   state.bridge->start();
   state.host.set_message_handler(
-      [&state, hwnd, data_dir](std::string message) {
+      [&state, hwnd, data_dir, workspace](std::string message) {
         if (should_log_rpc_message(message)) {
           gui_log(data_dir, "rpc.in", redact_gui_log_payload(message));
         }
-        if (handle_gui_dialog_message(message, hwnd, state.host)) {
+        if (handle_gui_dialog_message(message, hwnd, workspace, state.host)) {
           return;
         }
         if (state.bridge) {

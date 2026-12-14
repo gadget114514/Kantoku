@@ -124,8 +124,8 @@
 
 ## 6. エージェント組み込みツールと MCP 接続
 
-1. **組み込みツール（`src/core/tools/builtin_tools.cpp` / `src/core/mcp/mcp_tools.cpp`）**
-   - `read` / `write` / `edit` / `bash` / `mcp` の 5 ツール（＋ Recall 連携用 `memory_query`）を基本構成とする：
+1. **組み込みツール（`src/core/tools/builtin_tools.cpp` / `src/core/tools/session_tools.cpp` / `src/core/mcp/mcp_tools.cpp`）**
+   - `read` / `write` / `edit` / `bash` / `session` / `mcp` の 6 ツール（＋ Recall 連携用 `memory_query`）を基本構成とする：
      - `read` / `write` / `edit` / `bash` のアクセス制御は「ツリービュー設定」「手動エディット設定」「ApprovalGate 承認」の 3 系統からなり、次の優先順位（安全側優先）で評価する：
        1. **明示拒否（最優先）**：ツリービュー（`🔒 Permissions` / `/permissions`）または JSON で `deniedDirs` に指定されたフォルダは常に拒否する（`permission_denied`）
        2. **ツリービューでの設定データ**：`gui-state.json` の `allowedReadDirs` / `allowedWriteDirs` が指定されている場合はそれを適用する
@@ -135,6 +135,7 @@
      - `write`：ワークスペース内ファイルの新規作成・上書き（親ディレクトリ自動作成）
      - `edit`：ワークスペース内ファイルの一意一致テキスト置換（`oldText` → `newText`）
      - `bash`：ワークスペース内でのシェルコマンド実行（Windows は `powershell.exe -NoProfile -NonInteractive -Command` + UTF-8 出力変換、POSIX は `/bin/sh -c`、生ログ保存＋末尾優先投影）
+     - `session`：`action: "publish"` で自セッションの構造化出力（`summary` / `decisions` / `artifacts` / `openIssues`、または `output.ports`）をセッショングラフへ publish し、接続先セッションへ配送・必要なら wake する。ポート検証・バージョン更新・差分配送は `SessionManager` の `publish_output` を再利用する
      - `mcp`：`action`（`list` / `enable` / `disable` / `register`）で MCP サーバーの登録・有効化・無効化・一覧取得を行う
 2. **MCP ツール登録（`src/gui/main_windows.cpp`）**
    - GUI 起動時に `McpManager`（`workspace_trusted = true`）を初期化し、`kantoku::mcp::register_mcp_tools(tool_registry, mcp_manager)` により `mcp` ツールおよび設定済み MCP サーバーの展開ツール群をエージェントへ登録する。

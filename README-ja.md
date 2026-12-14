@@ -12,7 +12,7 @@
   - API キーはユーザーのプライベートフォルダ（`%USERPROFILE%\.kantoku\private\api_keys.json`）に保存して `key:<provider>` で参照します（`env:` / `cred:` 参照も利用可能）。このフォルダへのアクセスは全エージェントツールから常に拒否されます。
   - 左ペインの **Providers** タブから折りたたみ可能な一覧でプロバイダ・モデルを選択でき、選択状態は上部にも固定表示されます。
 - **ローカル LLM プロキシ機能**：ローカルポート（`127.0.0.1`）で待ち受け、利用元には切り替えを意識させずに別のプロバイダ・モデルへ透過的にリクエストを中継できるプロキシ機能を搭載。
-- **シンプルなコアツール構成**：`read`・`write`・`edit`・`bash`（UTF-8 変換・生ログ保存・末尾優先投影対応）・`mcp`（`list` / `enable` / `disable` / `register`）・`memory_query` を搭載。
+- **シンプルなコアツール構成**：`read`・`write`・`edit`・`bash`（UTF-8 変換・生ログ保存・末尾優先投影対応）・`session`（構造化サマリをセッショングラフへ `publish`）・`mcp`（`list` / `enable` / `disable` / `register`）・`memory_query` を搭載。
 - **ハーネス切替とトピック切替提案**：
   - セッションごとにハーネス（`supervisor` / `design` / `coding`）を選び、システムプロンプト・ツール集合・権限・圧縮方針・ループ上限を JSON の定義データで切り替えます（組み込み定義＋`<data_dir>/harnesses/` で上書き）。セッション内で切り替えても同じ会話履歴を継続でき、RPC および GUI のハーネス切替から利用可能です。
   - トピック切替検知（`session.topic_shift_proposed`）時はチャット上に **TOPIC SHIFT SUGGESTED** カードを表示し、現セッションで続行（`Continue here`）または新規子セッション作成（`New session`）を選べます。

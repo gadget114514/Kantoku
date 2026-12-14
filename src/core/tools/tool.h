@@ -32,6 +32,11 @@ struct ToolResult {
   std::string error;
   std::string error_class;
   std::vector<std::string> next_actions;
+  // Set by tools that mutate the caller's session file (for example the
+  // `session` publish subcommand).  The agent loop reloads its Session from
+  // disk before appending the tool result so the new entry continues the
+  // active leaf instead of branching around it.
+  bool refresh_session = false;
 
   static ToolResult success(std::string content);
   static ToolResult failure(std::string error, std::string error_class = {});

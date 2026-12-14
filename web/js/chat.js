@@ -183,6 +183,7 @@ export class ChatView {
     this.virtualParentLabels = [];
     this.virtualParentCount = 0;
     this.virtualParentAllTools = true;
+    this.activityCounts = { commands: 0, thoughts: 0, reads: 0, edits: 0, writes: 0, tools: 0 };
     this.lastChatNode = null;
     this.escalationIds = new Set();
     this.approvalIds = new Set();
@@ -380,6 +381,10 @@ export class ChatView {
     );
   }
 
+  clearEmpty() {
+    this.timeline.querySelectorAll(".chat-empty").forEach((node) => node.remove());
+  }
+
   // Long sessions are loaded tail-first; this tells the user that older
   // entries exist and where the full transcript lives.
   prependTruncationNotice(shown, matched, path = "") {
@@ -443,6 +448,7 @@ export class ChatView {
     this.virtualParentLabels = [];
     this.virtualParentCount = 0;
     this.virtualParentAllTools = true;
+    this.activityCounts = { commands: 0, thoughts: 0, reads: 0, edits: 0, writes: 0, tools: 0 };
   }
 
   ensureVirtualParent() {
@@ -450,7 +456,7 @@ export class ChatView {
     const body = h("div", { class: "tool-group-body virtual-parent-body" });
     const parent = fold({
       className: "tool-group virtual-parent",
-      title: "[TOOL] (0)",
+      title: "[TOOL]",
       tooltip: "Activity",
       hint: "",
       body,
@@ -470,6 +476,88 @@ export class ChatView {
     return parent;
   }
 
+  // Maps a tool name onto the activity buckets shown in the timeline header.
+  toolActivityKind(name) {
+    const tool = String(name || "").trim().toLowerCase();
+    if (!tool) return "";
+    const base = tool.includes("__") ? tool.slice(tool.lastIndexOf("__") + 2) : tool;
+    if (["bash", "exec", "shell", "command", "cmd", "powershell", "run"].includes(base)) {
+      return "commands";
+    }
+    if (["read", "memory_query", "search", "grep", "glob", "ls", "list", "list_dir", "fetch"].includes(base)) {
+      return "reads";
+    }
+    if (["edit", "patch", "apply_patch", "replace"].includes(base)) {
+      return "edits";
+    }
+    if (["write", "create", "create_file", "delete", "remove", "mkdir"].includes(base)) {
+      return "writes";
+    }
+    return "";
+  }
+
+  countNodeActivity(node) {
+    if (!node) return;
+    const counts = this.activityCounts;
+    const toolNodes = [];
+    if (node.classList?.contains("tool")) toolNodes.push(node);
+    if (node.querySelectorAll) toolNodes.push(...node.querySelectorAll(".fold.tool"));
+    const names = [];
+    for (const el of toolNodes) {
+      const title =
+        el.querySelector(":scope > summary .fold-title")?.textContent ||
+        el.querySelector(".fold-title")?.textContent ||
+        "";
+      const match = title.match(/🔧\s*(.+)$/);
+      if (!match) continue;
+      for (const name of match[1].split(",")) {
+        const trimmed = name.trim();
+        if (trimmed) names.push(trimmed);
+      }
+    }
+    counts.tools += names.length;
+    for (const name of names) {
+      const kind = this.toolActivityKind(name);
+      if (kind) counts[kind] += 1;
+    }
+    let thoughts = node.classList?.contains("thinking") ? 1 : 0;
+    if (node.querySelectorAll) {
+      thoughts += node.querySelectorAll(".fold.thinking").length;
+    }
+    counts.thoughts += thoughts;
+  }
+
+  activitySummaryText() {
+    const counts = this.activityCounts;
+    const plural = (value, one, many) => `${value} ${value === 1 ? one : many}`;
+    const parts = [];
+    if (counts.commands) parts.push(plural(counts.commands, "command", "commands"));
+    if (counts.thoughts) parts.push(plural(counts.thoughts, "thought", "thoughts"));
+    if (counts.reads) parts.push(plural(counts.reads, "read", "reads"));
+    if (counts.edits) parts.push(plural(counts.edits, "edit", "edits"));
+    if (counts.writes) parts.push(plural(counts.writes, "write", "writes"));
+    if (counts.tools) parts.push(plural(counts.tools, "tool", "tools"));
+    return parts.join(" · ");
+  }
+
+  updateVirtualParentSummary() {
+    const parent = this.virtualParent;
+    if (!parent) return;
+    const title = parent.querySelector(".fold-title");
+    if (title) {
+      title.textContent = this.virtualParentAllTools ? "[TOOL]" : "[ACTIVITY]";
+    }
+    const hint = parent.querySelector(".fold-hint");
+    if (hint) {
+      const summary = this.activitySummaryText();
+      hint.textContent =
+        summary ||
+        [...new Set(this.virtualParentLabels)].slice(0, 4).join(", ") ||
+        `${this.virtualParentCount} event${this.virtualParentCount === 1 ? "" : "s"}`;
+      hint.title = summary;
+    }
+  }
+
   appendToVirtualParent(node, label = "", count = 1, isTool = true) {
     if (!node) return null;
     const parent = this.ensureVirtualParent();
@@ -477,16 +565,8 @@ export class ChatView {
     this.virtualParentCount += Math.max(1, Number(count) || 1);
     if (!isTool) this.virtualParentAllTools = false;
     if (label) this.virtualParentLabels.push(label);
-    const title = parent.querySelector(".fold-title");
-    if (title) {
-      title.textContent = `[${this.virtualParentAllTools ? "TOOL" : "ACTIVITY"}] (${this.virtualParentCount})`;
-    }
-    const hint = parent.querySelector(".fold-hint");
-    if (hint) {
-      hint.textContent = [...new Set(this.virtualParentLabels)]
-        .slice(0, 4)
-        .join(", ");
-    }
+    this.countNodeActivity(node);
+    this.updateVirtualParentSummary();
     return parent;
   }
 
@@ -502,6 +582,7 @@ export class ChatView {
   }
 
   appendModel(model) {
+    this.clearEmpty();
     const node = this.buildModelNode(model);
     if (!node) return null;
     if (model.kind === "harness") {
@@ -1116,6 +1197,7 @@ export class ChatView {
 
   showPending(label = "Waiting for response") {
     this.clearPending();
+    this.clearEmpty();
     const article = h(
       "article",
       { class: "message role-assistant pending-response", "aria-live": "polite" },

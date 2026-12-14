@@ -29,6 +29,7 @@
 #include "core/supervisor/types.h"
 #include "core/supervisor/work_backend.h"
 #include "core/tools/builtin_tools.h"
+#include "core/tools/session_tools.h"
 #include "core/tools/supervisor_tools.h"
 #include "platform/platform.h"
 #include "test_support.h"
@@ -64,6 +65,21 @@ Path fresh_root() {
 
 bool contains(const std::string& haystack, const std::string& needle) {
   return haystack.find(needle) != std::string::npos;
+}
+
+bool session_file_contains(const fs::path& path, const std::string& needle) {
+  auto loaded = session::Session::load(path, nullptr);
+  if (!loaded.has_value()) {
+    return false;
+  }
+  for (const auto& entry : loaded->entries()) {
+    if (entry.value.contains("content") &&
+        entry.value.at("content").is_string() &&
+        contains(entry.value.at("content").get<std::string>(), needle)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -863,6 +879,163 @@ void test_supervisor_tools() {
 }
 
 // ---------------------------------------------------------------------------
+// Session graph tool
+// ---------------------------------------------------------------------------
+
+void test_session_graph_tool() {
+  kantoku::tools::ToolRegistry registry;
+  nlohmann::json captured;
+  kantoku::tools::SessionToolDeps deps;
+  deps.handle = [&captured](const std::string& action,
+                            const nlohmann::json& params) {
+    captured = {{"action", action}, {"params", params}};
+    return nlohmann::json{{"ok", true},
+                          {"sessionId", params.value("sessionId", "")},
+                          {"data", {{"version", 2}}}};
+  };
+  kantoku::tools::register_session_tools(registry, std::move(deps));
+
+  CHECK(registry.find("session") != nullptr);
+  CHECK(registry.find("publish_output") == nullptr);
+
+  kantoku::tools::ToolContext context;
+  context.session_id = "sess_self";
+  const auto published = registry.invoke(
+      "session",
+      {{"action", "publish"},
+       {"summary", "done"},
+       {"decisions", nlohmann::json::array({"one"})}},
+      context);
+  CHECK(published.ok);
+  CHECK(published.refresh_session);
+  CHECK_EQ(captured.at("action").get<std::string>(),
+           std::string("publish_output"));
+  CHECK_EQ(captured.at("params").at("sessionId").get<std::string>(),
+           std::string("sess_self"));
+  CHECK_EQ(captured.at("params").at("output").at("summary").get<std::string>(),
+           std::string("done"));
+  CHECK_EQ(
+      captured.at("params").at("output").at("decisions").at(0).get<std::string>(),
+      std::string("one"));
+
+  const auto explicit_session = registry.invoke(
+      "session",
+      {{"action", "publish"},
+       {"sessionId", "sess_other"},
+       {"output", {{"ports", {{"summary", "custom"}}}}},
+       {"rationale", "handoff"}},
+      context);
+  CHECK(explicit_session.ok);
+  CHECK(!explicit_session.refresh_session);
+  CHECK_EQ(captured.at("params").at("sessionId").get<std::string>(),
+           std::string("sess_other"));
+  CHECK_EQ(captured.at("params").at("output").at("ports").at("summary").get<std::string>(),
+           std::string("custom"));
+  CHECK_EQ(captured.at("params").at("rationale").get<std::string>(),
+           std::string("handoff"));
+
+  const auto empty = registry.invoke(
+      "session", {{"action", "publish"}}, context);
+  CHECK(!empty.ok);
+  CHECK_EQ(empty.error_class, std::string("invalid_arguments"));
+
+  const auto unknown = registry.invoke(
+      "session", {{"action", "delete"}}, context);
+  CHECK(!unknown.ok);
+  CHECK(contains(unknown.error, "unknown session action"));
+}
+
+// ---------------------------------------------------------------------------
+// Session control regression: reload before save
+// ---------------------------------------------------------------------------
+
+void test_session_control_reloads() {
+  const Path root = fresh_root();
+  session::Session root_session = session::Session::create_in(
+      root, "root purpose", root.string(), "P-RELOAD");
+  const std::string root_id = root_session.header().id;
+  SessionManagerOptions options;
+  options.data_dir = root;
+  options.workspace = root;
+  SessionManager manager(options);
+  manager.attach_root(root_session, "root purpose");
+
+  const auto append_external = [](const fs::path& path,
+                                  const std::string& text) {
+    auto loaded = session::Session::load(path, nullptr);
+    CHECK(loaded.has_value());
+    if (loaded.has_value()) {
+      loaded->append_message("user", text);
+    }
+  };
+
+  // send(): a separate agent Session copy wrote to the same file.
+  append_external(root_session.path(), "EXTERNAL-SEND-ENTRY");
+  SessionManageRequest send;
+  send.action = "send";
+  send.session_id = root_id;
+  send.message = "QUEUED-INPUT";
+  CHECK(manager.handle(send).ok);
+  CHECK(session_file_contains(root_session.path(), "EXTERNAL-SEND-ENTRY"));
+  CHECK(session_file_contains(root_session.path(), "QUEUED-INPUT"));
+
+  // port_set(): same reload requirement before appending the manual input.
+  append_external(root_session.path(), "EXTERNAL-PORT-ENTRY");
+  SessionManageRequest port_set;
+  port_set.action = "port_set";
+  port_set.session_id = root_id;
+  port_set.port_name = "instructions";
+  port_set.port_value = "PORT-VALUE";
+  CHECK(manager.handle(port_set).ok);
+  CHECK(session_file_contains(root_session.path(), "EXTERNAL-PORT-ENTRY"));
+  CHECK(session_file_contains(root_session.path(), "PORT-VALUE"));
+
+  // Create a child, then write to both its file and the parent's file from a
+  // separate Session copy before publishing.
+  SessionManageRequest create;
+  create.action = "create";
+  create.purpose = "RELOAD-CHILD";
+  const auto created = manager.handle(create);
+  CHECK(created.ok);
+  const std::string child_id = created.session_id;
+  const auto child = manager.session(child_id);
+  CHECK(child.has_value());
+  CHECK(!child_id.empty());
+  if (!child.has_value()) {
+    return;
+  }
+  append_external(child->path(), "EXTERNAL-CHILD-ENTRY");
+  append_external(root_session.path(), "EXTERNAL-DELIVERY-ENTRY");
+
+  SessionManageRequest publish;
+  publish.action = "publish_output";
+  publish.session_id = child_id;
+  publish.output = {{"summary", "RELOAD-SUMMARY"}};
+  const auto published = manager.handle(publish);
+  CHECK(published.ok);
+  CHECK_EQ(published.data.at("version").get<int>(), 1);
+  CHECK_EQ(published.data.at("deliveredTo").get<std::string>(), root_id);
+
+  // The publisher's own output entry must not erase the external entry.
+  CHECK(session_file_contains(child->path(), "EXTERNAL-CHILD-ENTRY"));
+  const auto child_after = session::Session::load(child->path(), nullptr);
+  CHECK(child_after.has_value());
+  bool saw_output = false;
+  if (child_after.has_value()) {
+    for (const auto& entry : child_after->entries()) {
+      if (entry.type == session::EntryType::SessionOutput) {
+        saw_output = true;
+      }
+    }
+  }
+  CHECK(saw_output);
+
+  // Delivery to the parent must not erase the parent's newer entry.
+  CHECK(session_file_contains(root_session.path(), "EXTERNAL-DELIVERY-ENTRY"));
+  CHECK(session_file_contains(root_session.path(), "RELOAD-SUMMARY"));
+}
+
+// ---------------------------------------------------------------------------
 // Session manager
 // ---------------------------------------------------------------------------
 
@@ -878,6 +1051,16 @@ void test_session_manager() {
   SessionManager manager(options);
   manager.attach_root(root_session, "root purpose");
 
+  // Simulate the agent loop's separate Session copy appending to the same
+  // file.  publish_output must reload it before save() or the entry is lost.
+  {
+    auto external = session::Session::load(root_session.path(), nullptr);
+    CHECK(external.has_value());
+    if (external.has_value()) {
+      external->append_message("user", "EXTERNAL-RUN-ENTRY");
+    }
+  }
+
   // Root publishes a summary so children inherit a parent summary.
   SessionManageRequest root_publish;
   root_publish.action = "publish_output";
@@ -885,6 +1068,27 @@ void test_session_manager() {
   const auto root_publish_result = manager.handle(root_publish);
   CHECK(root_publish_result.ok);
   CHECK_EQ(root_publish_result.data.at("version").get<int>(), 1);
+
+  {
+    auto reloaded = session::Session::load(root_session.path(), nullptr);
+    CHECK(reloaded.has_value());
+    bool saw_external = false;
+    bool saw_output = false;
+    for (const auto& entry : reloaded->entries()) {
+      if (entry.type == session::EntryType::Message &&
+          entry.value.contains("content") &&
+          entry.value.at("content").is_string() &&
+          entry.value.at("content").get<std::string>() ==
+              "EXTERNAL-RUN-ENTRY") {
+        saw_external = true;
+      }
+      if (entry.type == session::EntryType::SessionOutput) {
+        saw_output = true;
+      }
+    }
+    CHECK(saw_external);
+    CHECK(saw_output);
+  }
 
   // Create a child: harness builds purpose + parent summary + task link.
   SessionManageRequest create;
@@ -1008,6 +1212,36 @@ void test_session_manager() {
   switch_request.session_id = child_id;
   CHECK(manager.handle(switch_request).ok);
   CHECK_EQ(manager.current_session_id(), child_id);
+
+  // Rename updates the header, the graph node and the file on disk.
+  SessionManageRequest rename;
+  rename.action = "rename";
+  rename.session_id = child_id;
+  rename.title = "  RENAMED-CHILD  ";
+  const auto renamed = manager.handle(rename);
+  CHECK(renamed.ok);
+  CHECK_EQ(renamed.data.at("title").get<std::string>(),
+           std::string("RENAMED-CHILD"));
+  const auto renamed_session = manager.session(child_id);
+  CHECK(renamed_session.has_value());
+  CHECK_EQ(renamed_session->header().title, std::string("RENAMED-CHILD"));
+  CHECK(manager.node(child_id) != nullptr);
+  CHECK_EQ(manager.node(child_id)->purpose, std::string("RENAMED-CHILD"));
+  const kantoku::project::SessionNode* renamed_node =
+      manager.graph().find(child_id);
+  CHECK(renamed_node != nullptr);
+  CHECK_EQ(renamed_node->purpose, std::string("RENAMED-CHILD"));
+  const auto reloaded_child = session::Session::load(child->path());
+  CHECK(reloaded_child.has_value());
+  CHECK_EQ(reloaded_child->header().title, std::string("RENAMED-CHILD"));
+
+  SessionManageRequest blank_rename;
+  blank_rename.action = "rename";
+  blank_rename.session_id = child_id;
+  blank_rename.title = "   ";
+  const auto blank_renamed = manager.handle(blank_rename);
+  CHECK(!blank_renamed.ok);
+  CHECK_EQ(blank_renamed.error_class, std::string("invalid_arguments"));
 
   // Archive requires confirmation.
   SessionManageRequest archive;
@@ -1642,6 +1876,8 @@ int run_supervisor_tests() {
   test_boundary_guard();
   test_concurrency();
   test_supervisor_tools();
+  test_session_graph_tool();
+  test_session_control_reloads();
   test_session_manager();
   test_loop_full_cycle();
   test_loop_approval();

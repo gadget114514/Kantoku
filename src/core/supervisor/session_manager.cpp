@@ -18,6 +18,25 @@ std::string json_string(const nlohmann::json& value, const char* key) {
   return value.at(key).get<std::string>();
 }
 
+// Trims a user-supplied title and collapses its inner whitespace.
+std::string clean_title(const std::string& value) {
+  std::string out;
+  out.reserve(value.size());
+  bool pending_space = false;
+  for (char c : value) {
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+      pending_space = !out.empty();
+      continue;
+    }
+    if (pending_space) {
+      out.push_back(' ');
+      pending_space = false;
+    }
+    out.push_back(c);
+  }
+  return out;
+}
+
 std::vector<std::string> json_strings(const nlohmann::json& value,
                                       const char* key) {
   std::vector<std::string> result;
@@ -256,6 +275,30 @@ std::optional<session::Session> SessionManager::session(
   return it->second;
 }
 
+bool SessionManager::reload_session_from_disk(const std::string& id,
+                                              std::string* error) {
+  auto it = sessions_.find(id);
+  if (it == sessions_.end()) {
+    if (error != nullptr) {
+      *error = "session not found: " + id;
+    }
+    return false;
+  }
+  if (it->second.path().empty()) {
+    return true;
+  }
+  std::string load_error;
+  auto loaded = session::Session::load(it->second.path(), &load_error);
+  if (!loaded.has_value()) {
+    if (error != nullptr) {
+      *error = load_error.empty() ? "failed to reload session" : load_error;
+    }
+    return false;
+  }
+  it->second = std::move(*loaded);
+  return true;
+}
+
 std::vector<std::string> SessionManager::children_of(
     const std::string& id) const {
   return graph_.ordered_children(id);
@@ -490,6 +533,16 @@ void SessionManager::apply_deliveries(
     if (it == sessions_.end()) {
       continue;
     }
+    // The receiver may have newer entries written by its own agent run.
+    // Reload before appending; save() rewrites the whole file.
+    std::string reload_error;
+    if (!reload_session_from_disk(delivery.toSession, &reload_error)) {
+      if (result != nullptr) {
+        result->data["deliveryErrors"].push_back(
+            {{"sessionId", delivery.toSession}, {"error", reload_error}});
+      }
+      continue;
+    }
     nlohmann::json meta = {
         {"usedVersion", delivery.version},
         {"when", delivery.when},
@@ -538,6 +591,9 @@ SessionManageResult SessionManager::handle(const SessionManageRequest& request,
   if (request.action == "move") {
     return move(request, actor);
   }
+  if (request.action == "rename") {
+    return rename(request, actor);
+  }
   if (request.action == "send") {
     return send(request, actor);
   }
@@ -565,8 +621,8 @@ SessionManageResult SessionManager::handle(const SessionManageRequest& request,
   result.error_class = "unknown_action";
   result.error = "unknown session_manage action: " + request.action;
   result.next_actions = {
-      "use create, fork, branch, switch, publish_output, archive, move, send, "
-      "connect, disconnect, plan, ports, project_* or lifecycle"};
+      "use create, fork, branch, switch, rename, publish_output, archive, "
+      "move, send, connect, disconnect, plan, ports, project_* or lifecycle"};
   return result;
 }
 
@@ -856,6 +912,53 @@ SessionManageResult SessionManager::switch_to(
   return result;
 }
 
+SessionManageResult SessionManager::rename(
+    const SessionManageRequest& request, const std::string& actor) {
+  SessionManageResult result;
+  const std::string target_id =
+      request.session_id.empty() ? current_session_id_ : request.session_id;
+  const std::string title =
+      clean_title(request.title.empty() ? request.purpose : request.title);
+  if (title.empty()) {
+    result.ok = false;
+    result.error_class = "invalid_arguments";
+    result.error = "rename requires a non-empty 'title'";
+    result.next_actions = {"provide the new session title"};
+    return result;
+  }
+  auto session_it = sessions_.find(target_id);
+  if (session_it == sessions_.end()) {
+    result.ok = false;
+    result.error_class = "session_not_found";
+    result.error = "session not found: " + target_id;
+    return result;
+  }
+  session_it->second.header().title = title;
+  std::string save_error;
+  if (!session_it->second.save(&save_error)) {
+    result.ok = false;
+    result.error_class = "session_write_failed";
+    result.error =
+        save_error.empty() ? "failed to write the session" : save_error;
+    return result;
+  }
+  // The graph carries the display title used by session.list; keep both
+  // copies in step so the rename shows up without reloading the session file.
+  if (project::SessionNode* graph_node = graph_.find(target_id);
+      graph_node != nullptr) {
+    graph_node->purpose = title;
+    graph_node->updatedAt = session::iso8601_now();
+  }
+  if (auto node_it = nodes_.find(target_id); node_it != nodes_.end()) {
+    node_it->second.purpose = title;
+  }
+  persist_graph();
+  result.session_id = target_id;
+  result.data = {{"sessionId", target_id}, {"title", title}};
+  record_audit("rename", actor, request.rationale, target_id, result.data);
+  return result;
+}
+
 SessionManageResult SessionManager::publish(
     const SessionManageRequest& request, const std::string& actor) {
   SessionManageResult result;
@@ -883,6 +986,14 @@ SessionManageResult SessionManager::publish(
     result.error =
         "publish_output requires an 'output' object with a non-empty 'summary'";
     result.next_actions = {"include summary, decisions, artifacts and openIssues"};
+    return result;
+  }
+
+  std::string reload_error;
+  if (!reload_session_from_disk(target_id, &reload_error)) {
+    result.ok = false;
+    result.error_class = "session_reload_failed";
+    result.error = reload_error;
     return result;
   }
 
@@ -1208,6 +1319,13 @@ SessionManageResult SessionManager::send(
     result.error = "session not found: " + request.session_id;
     return result;
   }
+  std::string reload_error;
+  if (!reload_session_from_disk(request.session_id, &reload_error)) {
+    result.ok = false;
+    result.error_class = "session_reload_failed";
+    result.error = reload_error;
+    return result;
+  }
   it->second.append_session_input(request.message, current_session_id_,
                                   "in.instructions");
   std::string error;
@@ -1459,6 +1577,13 @@ SessionManageResult SessionManager::handle_ports(
     }
     auto session_it = sessions_.find(target_id);
     if (session_it != sessions_.end()) {
+      std::string reload_error;
+      if (!reload_session_from_disk(target_id, &reload_error)) {
+        result.ok = false;
+        result.error_class = "session_reload_failed";
+        result.error = reload_error;
+        return result;
+      }
       session_it->second.append_session_input(
           "[manual port input] " + request.port_name + " = " +
               request.port_value.dump(),

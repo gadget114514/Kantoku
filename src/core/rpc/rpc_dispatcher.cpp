@@ -858,6 +858,9 @@ void RpcDispatcher::register_methods() {
   register_method("session.switch", [this](const auto& p) {
     return session_manage("switch", p);
   });
+  register_method("session.rename", [this](const auto& p) {
+    return session_manage("rename", p);
+  });
   register_method("session.plan", [this](const auto& p) {
     return session_manage("plan", p);
   });
@@ -1843,7 +1846,8 @@ nlohmann::json RpcDispatcher::harness_list(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::session_manage(const std::string& action,
-                                             nlohmann::json params) {
+                                             nlohmann::json params,
+                                             const std::string& actor) {
   std::lock_guard<std::mutex> guard(state_mutex_);
   if (!params.is_object()) {
     params = nlohmann::json::object();
@@ -1876,7 +1880,7 @@ nlohmann::json RpcDispatcher::session_manage(const std::string& action,
   }
 
   auto request = supervisor::SessionManageRequest::from_json(params);
-  auto result = sessions_.handle(request, "user", request.rationale);
+  auto result = sessions_.handle(request, actor, request.rationale);
 
   if (!result.ok) {
     ErrorCode code = ErrorCode::ApplicationError;
@@ -1926,6 +1930,8 @@ nlohmann::json RpcDispatcher::session_manage(const std::string& action,
     emit_event("session.disconnected", event_params);
   } else if (action == "move") {
     emit_event("session.moved", event_params);
+  } else if (action == "rename") {
+    emit_event("session.renamed", event_params);
   } else if (action == "archive" || action == "delete") {
     emit_event("session.archived", event_params);
   } else if (action == "plan") {
@@ -1939,6 +1945,33 @@ nlohmann::json RpcDispatcher::session_manage(const std::string& action,
   }
 
   return session_manage_result_json(result);
+}
+
+nlohmann::json RpcDispatcher::session_action(const std::string& action,
+                                             nlohmann::json params,
+                                             const std::string& actor) {
+  try {
+    return session_manage(action, std::move(params), actor);
+  } catch (const RpcFailure& failure) {
+    nlohmann::json result = {{"ok", false},
+                             {"error", failure.error.message},
+                             {"errorClass", ""}};
+    if (failure.error.data.is_object()) {
+      result["data"] = failure.error.data;
+      if (failure.error.data.contains("errorClass") &&
+          failure.error.data.at("errorClass").is_string()) {
+        result["errorClass"] =
+            failure.error.data.at("errorClass").get<std::string>();
+      }
+    } else if (!failure.error.data.is_null()) {
+      result["data"] = failure.error.data;
+    }
+    return result;
+  } catch (const std::exception& error) {
+    return {{"ok", false},
+            {"error", error.what()},
+            {"errorClass", "internal_error"}};
+  }
 }
 
 // ---------------------------------------------------------------------------

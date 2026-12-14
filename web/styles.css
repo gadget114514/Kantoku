@@ -664,6 +664,23 @@ button.tiny:hover {
   color: var(--warn);
 }
 
+.status-dot.agent-running {
+  color: var(--accent);
+  animation: kantoku-running-pulse 1.15s ease-in-out infinite;
+}
+
+@keyframes kantoku-running-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.78);
+  }
+}
+
 .caret {
   width: 14px;
   flex: none;
@@ -1083,6 +1100,57 @@ button.tiny:hover {
   color: var(--faint);
   font-family: var(--mono);
   font-size: 10px;
+}
+
+/* Live agent activity: static dot when idle, spinning ring while a run is in
+   flight so the operator can tell at a glance whether the LLM is working. */
+.chat-activity {
+  display: inline-flex;
+  flex: none;
+  gap: 5px;
+  align-items: center;
+  padding: 1px 8px 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.chat-activity[hidden] {
+  display: none;
+}
+
+.chat-activity-icon {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--faint);
+  border-radius: 50%;
+}
+
+.chat-activity.idle .chat-activity-icon {
+  border: 0;
+  background: var(--faint);
+  opacity: 0.55;
+}
+
+.chat-activity.running {
+  border-color: rgb(110 168 254 / 45%);
+  color: var(--accent);
+}
+
+.chat-activity.running .chat-activity-icon {
+  border-color: rgb(110 168 254 / 25%);
+  border-top-color: var(--accent);
+  animation: kantoku-spin 0.7s linear infinite;
+}
+
+@keyframes kantoku-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .chat-timeline {
@@ -1513,6 +1581,11 @@ button.tiny:hover {
 /* When a fold is open the body shows the same text as the preview hint. */
 .fold[open] > summary .fold-hint {
   display: none;
+}
+
+/* The activity group's hint is a live counter breakdown, not a preview. */
+.fold.virtual-parent[open] > summary .fold-hint {
+  display: block;
 }
 
 .fold-body {

@@ -189,6 +189,13 @@ void test_projects_and_sessions(mcp::McpServer& server, McpTestClient& client) {
   const json sessions = structured(client.call_tool("session_list"));
   CHECK(sessions.value("count", 0) >= 1);
 
+  const json renamed = structured(
+      client.call_tool("session_rename", {{"title", "mcp renamed"}}));
+  CHECK(renamed.value("ok", false));
+  const json renamed_get = structured(client.call_tool("session_get"));
+  CHECK(renamed_get.at("session").value("title", std::string()) ==
+        "mcp renamed");
+
   const json published = structured(client.call_tool(
       "session_publish", {{"output", {{"summary", "mcp output"}}}}));
   CHECK(published.value("ok", false));

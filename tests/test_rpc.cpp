@@ -26,6 +26,7 @@
 #include "core/session/session.h"
 #include "core/supervisor/runtime.h"
 #include "core/tools/tool_registry.h"
+#include "core/tools/session_tools.h"
 #include "platform/platform.h"
 #include "test_support.h"
 
@@ -442,6 +443,27 @@ void test_sessions(rpc::RpcDispatcher& dispatcher, RpcClient& client) {
       result_of(client.call("session.pin", {{"pinned", true}}));
   CHECK(pinned.value("pinned", false));
 
+  // session.rename updates the header and the graph title that the UI shows.
+  const json renamed = result_of(
+      client.call("session.rename", {{"title", "RPC RENAMED"}}));
+  CHECK(renamed.value("ok", false));
+  CHECK(renamed.at("data").value("title", std::string()) == "RPC RENAMED");
+  CHECK(has_event(client.events(), "session.renamed"));
+  const json after_rename = result_of(client.call("session.get"));
+  CHECK(after_rename.at("session").value("title", std::string()) ==
+        "RPC RENAMED");
+  bool saw_renamed_purpose = false;
+  const json after_rename_list = result_of(client.call("session.list"));
+  for (const auto& item : after_rename_list.at("sessions")) {
+    if (item.value("sessionId", std::string()) == session_id) {
+      saw_renamed_purpose =
+          item.value("purpose", std::string()) == "RPC RENAMED";
+    }
+  }
+  CHECK(saw_renamed_purpose);
+  const json blank_rename = client.call("session.rename", {{"title", "  "}});
+  CHECK(blank_rename.contains("error"));
+
   const json status =
       result_of(client.call("session.status", {{"status", "idle"}}));
   CHECK(status.value("status", std::string()) == "idle");
@@ -530,6 +552,36 @@ void test_sessions(rpc::RpcDispatcher& dispatcher, RpcClient& client) {
       "session.archive", {{"sessionId", child_id}, {"approved", true}}));
   CHECK(archived.value("ok", false));
   CHECK(archived.at("data").value("status", std::string()) == "archived");
+
+  // The `session` tool's publish subcommand goes through the dispatcher's
+  // thread-safe session_action wrapper and reports refresh_session.
+  kantoku::tools::SessionToolDeps deps;
+  deps.handle = [&dispatcher](const std::string& action,
+                              const nlohmann::json& params) {
+    return dispatcher.session_action(action, params);
+  };
+  kantoku::tools::ToolRegistry registry;
+  kantoku::tools::register_session_tools(registry, std::move(deps));
+  kantoku::tools::ToolContext context;
+  context.session_id = session_id;
+  const auto tool_published = registry.invoke(
+      "session", {{"action", "publish"}, {"summary", "TOOL-SUMMARY"}},
+      context);
+  CHECK(tool_published.ok);
+  CHECK(tool_published.refresh_session);
+  const json tool_output = result_of(
+      client.call("session.output", {{"sessionId", session_id}}));
+  CHECK(tool_output.at("output").value("summary", std::string()) ==
+        "TOOL-SUMMARY");
+
+  const auto unknown =
+      registry.invoke("session", {{"action", "nope"}}, context);
+  CHECK(!unknown.ok);
+  CHECK(unknown.error.find("unknown session action") != std::string::npos);
+  const json error_envelope = dispatcher.session_action(
+      "publish_output", {{"output", nlohmann::json::object()}});
+  CHECK(!error_envelope.value("ok", true));
+  CHECK(error_envelope.contains("error"));
 }
 
 void test_tasks(rpc::RpcDispatcher& dispatcher, RpcClient& client) {

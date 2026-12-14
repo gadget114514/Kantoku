@@ -126,6 +126,8 @@ constexpr CanonicalTool kCanonicalTools[] = {
      "'register'."},
     {"memory_query", "search workspace logs and session history."},
     {"skill_load", "load a skill's full instructions by name."},
+    {"session",
+     "publish session output to the graph with action 'publish'."},
 };
 
 const char* canonical_description(std::string_view name) {

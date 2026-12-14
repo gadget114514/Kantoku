@@ -135,6 +135,8 @@ class SessionManager {
                              const std::string& actor);
   SessionManageResult switch_to(const SessionManageRequest& request,
                                 const std::string& actor);
+  SessionManageResult rename(const SessionManageRequest& request,
+                             const std::string& actor);
   SessionManageResult publish(const SessionManageRequest& request,
                               const std::string& actor);
   SessionManageResult archive(const SessionManageRequest& request,
@@ -165,6 +167,10 @@ class SessionManager {
   void sync_all_from_graph();
   void restore_graph_sessions();
   void persist_graph();
+  // Reloads a session from its file before a full save().  GUI agent runs
+  // append to a separate Session instance; without this, save() would truncate
+  // entries written by the active run.
+  bool reload_session_from_disk(const std::string& id, std::string* error);
   void apply_deliveries(const project::PublishOutcome& outcome,
                         SessionManageResult* result);
   std::string effective_project(const std::string& id) const;

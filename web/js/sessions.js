@@ -43,7 +43,7 @@ export class SessionsView {
     this.onReorderPin = onReorderPin;
   }
 
-  render(tree, { activeSessionId = "" } = {}) {
+  render(tree, { activeSessionId = "", runningSessionId = "" } = {}) {
     this.container.replaceChildren();
     if (!tree || tree.groups.length === 0) {
       this.container.append(
@@ -57,7 +57,7 @@ export class SessionsView {
       return;
     }
     for (const group of tree.groups) {
-      this.container.append(this.renderGroup(group, activeSessionId));
+      this.container.append(this.renderGroup(group, activeSessionId, runningSessionId));
     }
   }
 
@@ -67,7 +67,7 @@ export class SessionsView {
       .forEach((node) => node.classList.remove("drop-target", "pin-drop"));
   }
 
-  renderGroup(group, activeSessionId) {
+  renderGroup(group, activeSessionId, runningSessionId = "") {
     const section = h("section", {
       class: `project-group${group.unclassified ? " unclassified" : ""}`,
       dataset: { projectId: group.id },
@@ -236,13 +236,13 @@ export class SessionsView {
         );
       }
       for (const session of group.sessions) {
-        this.appendSessionNode(section, session, activeSessionId);
+        this.appendSessionNode(section, session, activeSessionId, runningSessionId);
       }
     }
     return section;
   }
 
-  appendSessionNode(section, session, activeSessionId) {
+  appendSessionNode(section, session, activeSessionId, runningSessionId = "") {
     const row = h("div", {
       class: `session-row${session.id === activeSessionId ? " active" : ""}`,
       draggable: "true",
@@ -273,8 +273,13 @@ export class SessionsView {
     const rowItems = [
       caret,
       h("span", {
-        class: `status-dot ${session.kind}`,
-        title: sessionStatusTitle(session),
+        class: `status-dot ${session.kind}${
+          session.id === runningSessionId ? " agent-running" : ""
+        }`,
+        title:
+          session.id === runningSessionId
+            ? "Agent is running in this session"
+            : sessionStatusTitle(session),
         text: session.symbol,
       }),
       h("span", { class: "session-title", text: session.title }),

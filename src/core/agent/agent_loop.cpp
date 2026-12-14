@@ -420,6 +420,17 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
           tool_result = tools_.invoke(call.name, arguments, tool_context);
         }
 
+        // Tools such as `session` publish may append entries to the session
+        // file through SessionManager.  Reload before continuing so the next
+        // message follows the new active leaf instead of branching around it.
+        if (tool_result.refresh_session && !session_.path().empty()) {
+          std::string reload_error;
+          auto reloaded = session::Session::load(session_.path(), &reload_error);
+          if (reloaded.has_value()) {
+            session_ = std::move(*reloaded);
+          }
+        }
+
         ++result.tool_calls;
         if (on_event) {
           AgentEvent emitted;

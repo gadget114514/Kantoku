@@ -158,6 +158,12 @@ const state = {
 
 let jumpCursor = 0;
 let sending = false;
+let sendingSessionId = "";
+let interruptPending = false;
+let interruptRequested = false;
+let queueing = false;
+let autoCreatingSession = false;
+let lastRunningSessionId = "";
 let selectionToken = 0;
 let leftTabs = null;
 let rightTabs = null;
@@ -791,15 +797,20 @@ function openWorkspaceMenu(anchor) {
 }
 
 function requestWorkspaceSwitch(path = "", { create = false } = {}) {
+  const target = typeof path === "string" ? path.trim() : "";
+  if (target && !create && target === (state.workspace?.workspace || "")) {
+    return Promise.resolve();
+  }
   if (rpc.available) {
     return rpc
       .request("gui.workspace.open", {
         create,
-        initialDir: state.workspace?.workspace || "",
+        path: target,
+        initialDir: target || state.workspace?.workspace || "",
       })
       .then((result) => {
         if (result && result.opened) {
-          showToast(`Opening Workspace ${result.path || path}…`, { kind: "info" });
+          showToast(`Opening Workspace ${result.path || target}…`, { kind: "info" });
           return;
         }
         if (result && result.opened === false) return; // cancelled
@@ -1254,6 +1265,7 @@ function saveSelectedProviderModel(provider, model) {
   } catch {
     // Ignore storage failures.
   }
+  renderBadges();
 }
 
 function sessionProviderLabel() {
@@ -1371,6 +1383,7 @@ function renderHeader() {
           : "Connecting…";
   renderHarnessPill();
   renderSessionProviderModelControls();
+  renderActivity();
 }
 
 function renderSessionProviderModelControls() {
@@ -1559,7 +1572,10 @@ function activeProjectTitle() {
 }
 
 function renderSessions() {
-  sessionsView.render(state.leftTree, { activeSessionId: state.activeSessionId });
+  sessionsView.render(state.leftTree, {
+    activeSessionId: state.activeSessionId,
+    runningSessionId: runningAgentSessionId(),
+  });
 }
 
 function renderTasks() {
@@ -1607,10 +1623,127 @@ function renderBadges() {
   taskBadge.hidden = open === 0;
 
   $("new-session-button").disabled = !rpc.available;
-  $("send-button").disabled = !state.activeSessionId || sending;
+  $("send-button").disabled =
+    (!state.activeSessionId && (!canAutoCreateSession() || autoCreatingSession)) ||
+    isAnyRunInProgress();
   $("send-button").textContent = sending ? "Sending…" : "Send";
   $("steer-button").disabled = !state.activeSessionId;
+  const queueButton = $("queue-button");
+  if (queueButton) {
+    queueButton.disabled =
+      !state.activeSessionId || !isActiveRunInProgress() || queueing;
+  }
   updateComposerHint();
+  renderActivity();
+}
+
+// A run belongs to the session it was started from; while it is in flight the
+// active session shows a live activity spinner and the Interrupt button.
+function runningAgentSessionId() {
+  if (sending && sendingSessionId) return sendingSessionId;
+  const status = state.agentStatus;
+  if (status?.running) return String(status.sessionId || "");
+  return "";
+}
+
+function isActiveRunInProgress() {
+  if (!state.activeSessionId) return false;
+  if (sending && (!sendingSessionId || sendingSessionId === state.activeSessionId)) {
+    return true;
+  }
+  const status = state.agentStatus;
+  if (!status?.running) return false;
+  return !status.sessionId || status.sessionId === state.activeSessionId;
+}
+
+function isAnyRunInProgress() {
+  if (sending) return true;
+  return Boolean(state.agentStatus?.running);
+}
+
+function renderActivity() {
+  const running = isActiveRunInProgress();
+  const indicator = $("chat-activity");
+  if (indicator) {
+    indicator.hidden = !state.activeSessionId;
+    indicator.classList.toggle("running", running);
+    indicator.classList.toggle("idle", !running);
+    let labelKey = "chat.activity.idle";
+    let labelFallback = "Idle";
+    if (running) {
+      if (chat.stream) {
+        labelKey = "chat.activity.streaming";
+        labelFallback = "Streaming…";
+      } else if (chat.pendingNode) {
+        labelKey = "chat.activity.thinking";
+        labelFallback = "Thinking…";
+      } else {
+        labelKey = "chat.activity.running";
+        labelFallback = "Running…";
+      }
+    }
+    const label = t(labelKey, labelFallback);
+    const labelNode = $("chat-activity-label");
+    if (labelNode) labelNode.textContent = label;
+    indicator.setAttribute("aria-label", label);
+    indicator.title = running
+      ? t("chat.activity.title.running", "The agent is still working on this session")
+      : t("chat.activity.title.idle", "The agent is idle in this session");
+  }
+
+  const interrupt = $("interrupt-button");
+  if (interrupt) {
+    interrupt.hidden = !running;
+    interrupt.disabled = !running || interruptPending;
+    interrupt.classList.toggle("armed", interruptRequested);
+    interrupt.title = interruptRequested
+      ? t("composer.interrupt.pending", "Interrupt already requested — waiting for the agent to stop")
+      : t("composer.interrupt.title", "Stop the current LLM turn (agent.cancel)");
+  }
+
+  const queueButton = $("queue-button");
+  if (queueButton) {
+    queueButton.disabled = !running || queueing;
+    queueButton.title = t(
+      "composer.queue.title",
+      "Queue this message to run after the current turn finishes (agent.follow_up, Ctrl+Enter)",
+    );
+  }
+
+  const runningId = runningAgentSessionId();
+  if (runningId !== lastRunningSessionId) {
+    lastRunningSessionId = runningId;
+    renderSessions();
+  }
+}
+
+async function interruptActiveRun() {
+  if (!state.activeSessionId || interruptPending) return;
+  if (!isActiveRunInProgress()) {
+    showToast(t("composer.interrupt.idle", "Nothing is running in this session"), {
+      kind: "info",
+    });
+    return;
+  }
+  interruptPending = true;
+  renderActivity();
+  try {
+    await call("agent.cancel", { sessionId: state.activeSessionId });
+    interruptRequested = true;
+    chat.appendNoticeEvent({
+      name: "interrupt",
+      text: t(
+        "composer.interrupt.notice",
+        "Interrupt requested: the in-flight stream was stopped and the agent will report.",
+      ),
+    });
+    showToast(t("composer.interrupt.toast", "Interrupt requested"));
+  } catch (error) {
+    showToast(describeError(error), { kind: "error" });
+  } finally {
+    interruptPending = false;
+    renderActivity();
+  }
 }
 
 function updateComposerHint() {
@@ -1620,14 +1753,29 @@ function updateComposerHint() {
     input.placeholder = state.activeSessionId
       ? t(
           "composer.placeholder",
-          "Message the supervisor or type / for commands…  Enter to send, Shift+Enter for a newline",
+          "Message the supervisor or type / for commands…  Enter to send, Ctrl+Enter to queue, Shift+Enter for a newline",
         )
-      : t("composer.placeholder.noSession", "No session");
+      : canAutoCreateSession()
+        ? t(
+            "composer.placeholder.autoCreate",
+            "Type a message to start a new session…",
+          )
+        : t("composer.placeholder.noSession", "No session");
   }
   if (!rpc.available) hint.textContent = "Native bridge unavailable";
-  else if (!state.activeSessionId) hint.textContent = "Select a session";
-  else if (sending) hint.textContent = "Running… use Steer to inject";
-  else hint.textContent = "Enter to send · Shift+Enter for a newline";
+  else if (!state.activeSessionId)
+    hint.textContent = canAutoCreateSession()
+      ? t("composer.hint.autoCreate", "Send a message to start a new session")
+      : "Select a session";
+  else if (isActiveRunInProgress())
+    hint.textContent = t(
+      "composer.hint.running",
+      "Running… Interrupt to stop · Add queue / Steer to inject",
+    );
+  else hint.textContent = t(
+    "composer.hint.idle",
+    "Enter to send · Ctrl+Enter to queue · Shift+Enter for a newline",
+  );
 }
 
 function jumpTo(kind) {
@@ -1789,6 +1937,41 @@ function createProjectInline() {
   input.focus();
 }
 
+function renameSessionDialog(session) {
+  formModal({
+    title: "Rename session",
+    subtitle: session.id,
+    submitLabel: "Rename",
+    fields: [
+      {
+        name: "title",
+        label: "Title",
+        type: "text",
+        required: true,
+        value: session.title || "",
+      },
+    ],
+    onSubmit: async (values) => {
+      const title = String(values.title || "").trim();
+      if (!title || title === session.title) return;
+      await call("session.rename", { sessionId: session.id, title });
+      await refreshSessionsNow();
+      if (state.activeSessionId === session.id) {
+        const detail = await attempt("session.get", { sessionId: session.id });
+        if (detail.ok) {
+          state.activeSession = detail.value;
+          chat.setTitle(
+            detail.value.info?.purpose || detail.value.session?.title || title,
+            sessionMetaSummary(),
+          );
+          renderHeader();
+        }
+      }
+      showToast(`Renamed session to "${title}"`);
+    },
+  });
+}
+
 function sessionMenu(session, anchor) {
   const pinned = Boolean(session.pinned);
   const projectChoices = [
@@ -1835,6 +2018,7 @@ function sessionMenu(session, anchor) {
   openMenu(anchor, [
     { heading: truncate(session.title, 40) },
     { label: "Open", icon: "↗", onSelect: () => selectSession(session.id) },
+    { label: "Rename…", icon: "✎", onSelect: () => renameSessionDialog(session) },
     {
       label: pinned ? "Unpin session" : "Pin session",
       icon: "★",
@@ -2013,6 +2197,52 @@ async function runAction(method, params) {
   }
 }
 
+function autoSessionPurpose(text) {
+  const line =
+    String(text || "")
+      .split(/\r?\n/)
+      .map((item) => item.trim())
+      .find((item) => item.length > 0) || "";
+  if (!line) return "New session";
+  return line.length > 60 ? `${line.slice(0, 57)}…` : line;
+}
+
+function canAutoCreateSession() {
+  if (!rpc.available) return false;
+  if (state.agentStatus && state.agentStatus.configured === false) return false;
+  return Boolean(state.selectedProvider || state.providerConfig?.providerKind);
+}
+
+// Chat-first flow: with a provider selected, the first message creates a
+// session instead of forcing the user through the New Session dialog.
+async function autoCreateSessionForChat(text) {
+  if (!canAutoCreateSession()) {
+    showToast(
+      t(
+        "session.autoCreate.unavailable",
+        "Select a provider or create a session first",
+      ),
+      { kind: "info" },
+    );
+    return false;
+  }
+  const workspace = state.workspace?.workspace || "";
+  const provider =
+    state.selectedProvider || state.providerConfig?.providerKind || "";
+  const model = state.selectedModel || state.providerConfig?.model || "";
+  const id = await createSession({
+    purpose: autoSessionPurpose(text),
+    cwd: workspace,
+    folders: workspace ? [workspace] : [],
+    harness: sessionHarnessId(),
+    provider,
+    model,
+  });
+  if (!id) return false;
+  showToast(t("session.autoCreate.created", "Started a new session"));
+  return true;
+}
+
 async function createSession({
   parentSessionId = "",
   projectId,
@@ -2057,8 +2287,10 @@ async function createSession({
     }
     await refreshSessionsNow();
     if (result?.sessionId) await selectSession(result.sessionId);
+    return result?.sessionId || "";
   } catch (error) {
     showToast(describeError(error), { kind: "error" });
+    return "";
   }
 }
 
@@ -2454,6 +2686,7 @@ async function loadProviderConfig() {
   if (res.ok && res.value) {
     state.providerConfig = res.value;
     renderHeader();
+    renderBadges();
   }
   await loadProviderEntries();
 }
@@ -5541,10 +5774,7 @@ async function runSlashCommand(rawText) {
     return true;
   }
   if (cmd === "/cancel") {
-    if (!state.activeSessionId) return true;
-    const res = await attempt("agent.cancel", { sessionId: state.activeSessionId });
-    if (res.ok) showToast("Cancellation requested");
-    else showToast(describeError(res.error), { kind: "error" });
+    await interruptActiveRun();
     return true;
   }
   if (cmd === "/folder") {
@@ -5873,15 +6103,17 @@ function toggleHistoryMenu() {
   menu.hidden = false;
 }
 
-async function submitComposer(steer = false) {
+async function submitComposer(mode = "send") {
+  const steer = mode === "steer";
+  const queue = mode === "queue";
   const input = $("composer-input");
   const text = input.value.trim();
   const attachments = currentAttachments();
-  if ((!text && attachments.length === 0) || !state.activeSessionId) return;
+  if (!text && attachments.length === 0) return;
   if (text) recordInputHistory(text);
   hideHistoryMenu();
 
-  if (!steer && text.startsWith("/") && attachments.length === 0) {
+  if (!steer && !queue && text.startsWith("/") && attachments.length === 0) {
     hideSlashMenu();
     input.value = "";
     autosizeComposer();
@@ -5890,8 +6122,29 @@ async function submitComposer(steer = false) {
     return;
   }
 
-  if (!steer && sending) {
-    showToast("A run is already in progress; use Steer", { kind: "info" });
+  if (!steer && !queue && !state.activeSessionId) {
+    if (autoCreatingSession) return;
+    autoCreatingSession = true;
+    renderBadges();
+    try {
+      const created = await autoCreateSessionForChat(text);
+      if (!created) return;
+    } finally {
+      autoCreatingSession = false;
+      renderBadges();
+    }
+  }
+  if (!state.activeSessionId) return;
+
+  if (queue && !isAnyRunInProgress()) {
+    showToast(t("composer.queue.idle", "Nothing is running to queue behind"), {
+      kind: "info",
+    });
+    return;
+  }
+  if (!steer && !queue && isAnyRunInProgress()) {
+    // Enter/Return is intentionally inert while the LLM is thinking.  Use
+    // Add queue or Steer to interact with the running turn.
     return;
   }
   hideSlashMenu();
@@ -5967,6 +6220,27 @@ async function submitComposer(steer = false) {
     return;
   }
 
+  if (queue) {
+    queueing = true;
+    renderBadges();
+    try {
+      const result = await attempt("agent.follow_up", {
+        text: promptBody,
+        sessionId,
+      });
+      if (result.ok) {
+        chat.appendNoticeEvent({ name: "follow_up", text: displayText });
+        showToast(t("composer.queue.toast", "Message queued for the next turn"));
+      } else {
+        showToast(describeError(result.error), { kind: "error" });
+      }
+    } finally {
+      queueing = false;
+      renderBadges();
+    }
+    return;
+  }
+
   chat.appendModel({
     kind: "message",
     category: "prompt",
@@ -5986,6 +6260,8 @@ async function submitComposer(steer = false) {
       : "Waiting for response…",
   );
   sending = true;
+  sendingSessionId = sessionId;
+  interruptRequested = false;
   renderBadges();
   let pendingError = null;
   let deliveredNotice = false;
@@ -6078,6 +6354,8 @@ async function submitComposer(steer = false) {
     }
   } finally {
     sending = false;
+    sendingSessionId = "";
+    interruptRequested = false;
     chat.clearPending();
     renderBadges();
     if (!topicShiftProposal) {
@@ -6108,6 +6386,8 @@ async function resolveTopicShiftProposal(proposalId, accept) {
       : "Waiting for response…",
   );
   sending = true;
+  sendingSessionId = state.activeSessionId;
+  interruptRequested = false;
   renderBadges();
   let pendingError = null;
   let result = null;
@@ -6127,6 +6407,8 @@ async function resolveTopicShiftProposal(proposalId, accept) {
     pendingError = { message: describeError(error), detail: error.data || null };
   } finally {
     sending = false;
+    sendingSessionId = "";
+    interruptRequested = false;
     chat.clearPending();
     renderBadges();
     if (accept && result?.childSessionId) {
@@ -6251,7 +6533,19 @@ function handleHarnessChanged(params = {}) {
 function handleAgentEvent(params) {
   const type = String(params.type || "");
   const sessionId = String(params.sessionId || "");
+  if (type === "agent.done") {
+    state.agentStatus = { ...(state.agentStatus || {}), running: false };
+    interruptRequested = false;
+  } else if (type.startsWith("agent.")) {
+    state.agentStatus = {
+      ...(state.agentStatus || {}),
+      running: true,
+      sessionId: sessionId || state.agentStatus?.sessionId || "",
+      runId: String(params.runId || state.agentStatus?.runId || ""),
+    };
+  }
   if (sessionId && state.activeSessionId && sessionId !== state.activeSessionId) {
+    renderActivity();
     return;
   }
   switch (type) {
@@ -6283,6 +6577,7 @@ function handleAgentEvent(params) {
     default:
       break;
   }
+  renderActivity();
 }
 
 async function refreshLight() {
@@ -6549,7 +6844,7 @@ function setupShortcuts() {
     .add("Ctrl+1", "Focus the navigation pane", () => focusPane("left"))
     .add("Ctrl+2", "Focus the chat composer", () => $("composer-input").focus())
     .add("Ctrl+3", "Focus the resources / graph pane", () => focusPane("right"))
-    .add("Ctrl+Enter", "Send the composer message", () => submitComposer(false))
+    .add("Ctrl+Enter", "Add the composer message to the queue", () => submitComposer("queue"))
     .add("Ctrl+F", "Search sessions, tasks and projects", () => openSearch())
     .add("Ctrl+Shift+F", "Filter the Tasks list", () => {
       leftTabs.activate("tasks");
@@ -6707,6 +7002,7 @@ async function boot() {
       event.keyCode !== 229
     ) {
       event.preventDefault();
+      if (isAnyRunInProgress()) return;
       if (menuOpen) {
         const matches = matchingSlashCommands(input.value);
         const exact = matches.find(
@@ -6719,7 +7015,7 @@ async function boot() {
           return;
         }
       }
-      submitComposer(false);
+      submitComposer("send");
     }
   });
   $("history-button")?.addEventListener("click", (event) => {
@@ -6749,8 +7045,10 @@ async function boot() {
   $("chat-meta")?.addEventListener("click", () => {
     if (state.activeSessionId) openSessionFoldersDialog();
   });
-  $("send-button").addEventListener("click", () => submitComposer(false));
-  $("steer-button").addEventListener("click", () => submitComposer(true));
+  $("send-button").addEventListener("click", () => submitComposer("send"));
+  $("steer-button").addEventListener("click", () => submitComposer("steer"));
+  $("queue-button")?.addEventListener("click", () => submitComposer("queue"));
+  $("interrupt-button")?.addEventListener("click", () => interruptActiveRun());
 
   subscribeEvents();
 

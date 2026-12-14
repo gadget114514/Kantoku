@@ -143,6 +143,7 @@
 | `session.fork` | `sessionId`, `entryId?` | 分岐コピーを作る。 |
 | `session.branch` | `sessionId`, `entryId` | アクティブリーフを切り替える。 |
 | `session.switch` | `sessionId` | Supervisor の現在 Session を切り替える。 |
+| `session.rename` | `sessionId?`, `title` | Session の表示名（ヘッダ `title` とグラフ `purpose`）を変更する。空文字は拒否。 |
 | `session.harness.get` | `sessionId?`, `leaf?` | `{sessionId, harness, source, entryId, leaf}`。`source` は `header` / `change` / `default`。 |
 | `session.harness.set` | `sessionId?`, `harness`, `reason?` | `harness_change` エントリを追加する。実行中なら `{pending:true}` を返し、次ターンから適用する。 |
 | `session.topic_shift.resolve` | `proposalId`, `accept` | 話題転換の提案を解決する。`accept:true` は子セッション（`parentSessionId` = 親）を作成し、そこで元の入力を実行する。`accept:false` は現セッションで実行し、クールダウンを開始する。結果は `agent.prompt` と同じ形式に `accepted` / `proposalId`（accept 時は `parentSessionId` / `childSessionId`）を加えたもの。 |

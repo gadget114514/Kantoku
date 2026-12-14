@@ -158,6 +158,13 @@ class RpcDispatcher {
   static nlohmann::json session_manage_result_json(
       const supervisor::SessionManageResult& result);
 
+  // Thread-safe entry point for in-process tools (for example the `session`
+  // tool's `publish` subcommand).  Serializes with the RPC state mutex and
+  // returns a {ok, error, errorClass, data} envelope instead of throwing.
+  nlohmann::json session_action(const std::string& action,
+                                nlohmann::json params,
+                                const std::string& actor = "agent");
+
   // Method names understood by handle().  Used by docs and tests.
   std::vector<std::string> method_names() const;
 
@@ -196,7 +203,8 @@ class RpcDispatcher {
   nlohmann::json session_harness_get(const nlohmann::json& params);
   nlohmann::json session_harness_set(const nlohmann::json& params);
   nlohmann::json session_manage(const std::string& action,
-                                nlohmann::json params);
+                                nlohmann::json params,
+                                const std::string& actor = "user");
 
   nlohmann::json harness_list(const nlohmann::json& params);
 

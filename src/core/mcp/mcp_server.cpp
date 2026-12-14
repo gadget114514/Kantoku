@@ -224,6 +224,15 @@ void McpServer::register_tools() {
                    {"output"}),
             false, false, false});
 
+  add_tool({"session_rename",
+            "Rename a Session (its display title).",
+            "session.rename",
+            schema({{"sessionId",
+                     text_prop("Session id (defaults to the current one).")},
+                    {"title", text_prop("New display title.")}},
+                   {"title"}),
+            false, false, true});
+
   add_tool({"session_archive",
             "Archive a Session and its descendants (requires approval).",
             "session.archive",

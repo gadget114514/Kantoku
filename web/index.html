@@ -170,6 +170,10 @@
       <main class="pane pane-center" id="pane-center">
         <div class="pane-head chat-head">
           <span class="chat-title" id="chat-title">No session selected</span>
+          <span class="chat-activity idle" id="chat-activity" role="status" aria-live="polite" hidden>
+            <span class="chat-activity-icon" aria-hidden="true"></span>
+            <span class="chat-activity-label" id="chat-activity-label">Idle</span>
+          </span>
           <span class="chat-meta" id="chat-meta"></span>
           <span class="chat-usage" id="chat-usage" hidden></span>
         </div>
@@ -211,7 +215,7 @@
             id="composer-input"
             rows="1"
             data-i18n-placeholder="composer.placeholder"
-            placeholder="Message the supervisor or type / for commands…  Enter to send, Shift+Enter for a newline"
+            placeholder="Message the supervisor or type / for commands…  Enter to send, Ctrl+Enter to queue, Shift+Enter for a newline"
             aria-label="Message"
           ></textarea>
           <div class="composer-actions">
@@ -219,8 +223,10 @@
             <button type="button" class="ghost small" id="history-button" data-i18n="composer.history" data-i18n-title="composer.history.title" title="過去に送信した入力文字列の履歴を呼び出して再挿入">🕘 History</button>
             <button type="button" class="ghost small" id="permissions-button" data-i18n="composer.permissions" data-i18n-title="composer.permissions.title" title="このセッションのフォルダ単位 Read/Write 権限ツリーを設定 (/permissions)">🔒 Permissions</button>
             <button type="button" class="ghost small" id="attach-button" data-i18n="composer.attach" data-i18n-title="composer.attach.title" title="プロンプトに添付するファイルを選択 (/attach)">📎 Attach</button>
+            <button type="button" class="small danger" id="interrupt-button" data-i18n="composer.interrupt" data-i18n-title="composer.interrupt.title" title="実行中の LLM 出力を中断して停止を指示 (agent.cancel)" hidden>■ Interrupt</button>
+            <button type="button" class="ghost small" id="queue-button" data-i18n="composer.queue" data-i18n-title="composer.queue.title" title="実行中のターンが終わったら送るメッセージをキューに追加 (agent.follow_up / Ctrl+Enter)" disabled>Add queue</button>
             <button type="button" class="ghost" id="steer-button" data-i18n="composer.steer" data-i18n-title="composer.steer.title" title="エージェントが実行中のとき、止めずに次のターンへ割り込み指示（軌道修正）を差し込む">Steer</button>
-            <button type="button" class="primary" id="send-button" data-i18n="composer.send" data-i18n-title="composer.send.title" title="入力内容（および / コマンド）を送信 (Enter / Ctrl+Enter)">Send</button>
+            <button type="button" class="primary" id="send-button" data-i18n="composer.send" data-i18n-title="composer.send.title" title="入力内容（および / コマンド）を送信 (Enter。Ctrl+Enter はキュー追加)">Send</button>
           </div>
         </div>
       </main>

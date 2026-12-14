@@ -448,7 +448,8 @@ void test_coding_prefix_matches_static() {
 void test_builtin_tool_sets() {
   const ToolRegistry registry =
       make_registry({"read", "write", "edit", "bash", "mcp", "memory_query",
-                     "skill_load", "exec", "dispatch", "session_manage"});
+                     "skill_load", "exec", "dispatch", "session_manage",
+                     "session"});
   ResolveInputs inputs;
   inputs.all_tools = &registry;
   inputs.workspace = unique_dir("builtin_tools");
@@ -479,6 +480,7 @@ void test_builtin_tool_sets() {
   CHECK(!has_tool(design.tools, "bash"));
   CHECK(has_tool(design.tools, "write"));
   CHECK(has_tool(design.tools, "edit"));
+  CHECK(has_tool(design.tools, "session"));
   CHECK(design.permissions.exec == ExecPermission::None);
   CHECK(design.permissions.write == WritePermission::Scoped);
   CHECK_EQ(design.permissions.write_dirs.size(), std::size_t(1));
@@ -491,6 +493,7 @@ void test_builtin_tool_sets() {
   CHECK(has_tool(coding.tools, "bash"));
   CHECK(has_tool(coding.tools, "write"));
   CHECK(has_tool(coding.tools, "edit"));
+  CHECK(has_tool(coding.tools, "session"));
   CHECK(coding.permissions.write == WritePermission::Session);
   CHECK(coding.permissions.exec == ExecPermission::Full);
   CHECK_EQ(coding.summary_focus, std::string("code_changes"));

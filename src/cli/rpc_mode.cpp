@@ -17,6 +17,7 @@
 #include "core/rpc/rpc_server.h"
 #include "core/tools/builtin_tools.h"
 #include "core/tools/recall_tool.h"
+#include "core/tools/session_tools.h"
 #include "core/tools/tool_registry.h"
 #include "platform/platform.h"
 
@@ -189,6 +190,13 @@ int run_rpc_mode(const std::string& data_dir_arg,
       skills_dir = data_dir / "skills";
     }
     const auto skills = tools::scan_skills(skills_dir);
+    tools::SessionToolDeps session_tool_deps;
+    session_tool_deps.handle = [&dispatcher](const std::string& action,
+                                             const nlohmann::json& params) {
+      return dispatcher.session_action(action, params);
+    };
+    tools::register_session_tools(tool_registry,
+                                  std::move(session_tool_deps));
     rpc::SessionAgentServiceOptions agent_options;
     agent_options.data_dir = data_dir;
     agent_options.workspace = workspace;

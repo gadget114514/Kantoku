@@ -785,6 +785,19 @@ export function installDemoBridge() {
         }
         return { ok: true };
       }
+      case "session.rename": {
+        const title = String(params.title || "").trim();
+        if (!title) {
+          throw Object.assign(new Error("rename requires a title"), { code: -32602 });
+        }
+        for (const item of [SESSIONS, sessions]) {
+          const session = item.find((entry) => entry.sessionId === params.sessionId);
+          if (session) session.purpose = title;
+        }
+        const node = GRAPH_NODES.find((item) => item.sessionId === params.sessionId);
+        if (node) node.purpose = title;
+        return { ok: true, sessionId: params.sessionId, data: { title } };
+      }
       case "session.move": {
         const session = sessions.find((item) => item.sessionId === params.sessionId);
         if (session) {
@@ -987,6 +1000,10 @@ export function installDemoBridge() {
       }
       case "agent.steer":
         return { ok: true, sessionId: params.sessionId, action: "steer" };
+      case "agent.follow_up":
+        return { ok: true, sessionId: params.sessionId, action: "follow_up" };
+      case "agent.cancel":
+        return { ok: true, sessionId: params.sessionId, action: "cancel" };
       default:
         throw Object.assign(new Error(`demo: unknown method ${method}`), { code: -32601 });
     }
