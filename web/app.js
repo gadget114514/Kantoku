@@ -3867,6 +3867,14 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       "When a session has no title, the first message is sent to the LLM to generate one (one extra short request).",
     ),
   );
+  const chkComfyui = mkCheck(
+    t("settings.comfyui", "Enable ComfyUI tool (local image generation)"),
+    current.comfyuiEnabled === true,
+    t(
+      "settings.comfyui.hint",
+      "Exposes the comfyui tool for the native ComfyUI API. Off by default.",
+    ),
+  );
   const chkFolders = mkCheck("Session folders ([Session folders])", autoCfg.includeWorkspaceFolders);
   const chkMode = mkCheck("Session harness & Design writable folder ([Session harness])", autoCfg.includeMode);
   const chkAttach = mkCheck("Attached file paths ([Attached files])", autoCfg.includeAttachments);
@@ -5320,6 +5328,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     "div",
     { class: "modal-form", hidden: true },
     h("div", { class: "field" }, h("label", { class: "field-label", text: t("settings.language", "UI Language") }), langSelect),
+    chkComfyui.node,
     h(
       "div",
       { class: "field" },
@@ -5438,6 +5447,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
               model: modelInput.value.trim(),
               apiKeyInput: keyInput.value.trim(),
               autoTitle: chkAutoTitle.input.checked,
+              comfyuiEnabled: chkComfyui.input.checked,
             });
             state.providerConfig = saved;
             if (state.workspace) {

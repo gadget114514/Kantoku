@@ -77,6 +77,9 @@ struct AgentConfig {
   // When true, an untitled session gets an LLM-generated title from its
   // first prompt. config.json: "autoTitle": true. Off by default.
   bool auto_title = false;
+  // Exposes the local ComfyUI image tool. config.json: "comfyuiEnabled": true.
+  // Off by default.
+  bool comfyui_enabled = false;
   int max_turns = 0;
 };
 

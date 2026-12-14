@@ -356,6 +356,7 @@ std::optional<std::string> handle_gui_async_message(
           {"model", cfg.provider.model},
           {"apiKeySpec", cfg.provider.provider.api_key_spec},
           {"autoTitle", cfg.auto_title},
+          {"comfyuiEnabled", cfg.comfyui_enabled},
           {"apiKeyResolved", resolved.has_value() && !resolved->empty()}}}};
     host.post_message(dump_json_safe(response));
     return reply;
@@ -423,6 +424,10 @@ std::optional<std::string> handle_gui_async_message(
       if (params.contains("autoTitle") && params["autoTitle"].is_boolean()) {
         doc["autoTitle"] = params["autoTitle"].get<bool>();
       }
+      if (params.contains("comfyuiEnabled") &&
+          params["comfyuiEnabled"].is_boolean()) {
+        doc["comfyuiEnabled"] = params["comfyuiEnabled"].get<bool>();
+      }
 
       std::string write_err;
       if (!kantoku::platform::write_file_atomic(cfg_path, doc.dump(2) + "\n",
@@ -458,6 +463,7 @@ std::optional<std::string> handle_gui_async_message(
         {"model", reloaded.config.provider.model},
         {"apiKeySpec", reloaded.config.provider.provider.api_key_spec},
         {"autoTitle", reloaded.config.auto_title},
+        {"comfyuiEnabled", reloaded.config.comfyui_enabled},
         {"apiKeyResolved", resolved.has_value() && !resolved->empty()}};
     host.post_message(dump_json_safe(response));
     return reply;

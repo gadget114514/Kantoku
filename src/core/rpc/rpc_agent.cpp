@@ -73,6 +73,19 @@ tools::ToolRegistry without_write_tools(const tools::ToolRegistry& source) {
   return filtered;
 }
 
+// Removes one named tool from a registry (used for opt-in tools).
+tools::ToolRegistry without_tool(const tools::ToolRegistry& source,
+                                 std::string_view name) {
+  tools::ToolRegistry filtered;
+  for (const auto& tool : source.tools()) {
+    if (tool.name == name) {
+      continue;
+    }
+    filtered.add(tool);
+  }
+  return filtered;
+}
+
 // Readonly mode: also drop shell tools that could modify files indirectly.
 tools::ToolRegistry without_mutating_tools(const tools::ToolRegistry& source) {
   tools::ToolRegistry filtered;
@@ -291,10 +304,14 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
   }
   const harness::HarnessDefinition* harness_definition =
       options_.harness_registry.find(effective_harness_id);
+  tools::ToolRegistry available_tools = options_.tools;
+  if (!effective_config.comfyui_enabled) {
+    available_tools = without_tool(available_tools, "comfyui");
+  }
   std::optional<harness::ResolvedHarness> resolved;
   if (harness_definition != nullptr) {
     harness::ResolveInputs inputs;
-    inputs.all_tools = &options_.tools;
+    inputs.all_tools = &available_tools;
     inputs.workspace = options_.workspace;
     inputs.skill_index_lines = options_.skill_index_lines;
     for (const auto& raw : request.allowed_read_dirs) {
@@ -325,7 +342,7 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
     session_mode.push_back(static_cast<char>(
         std::tolower(static_cast<unsigned char>(ch))));
   }
-  tools::ToolRegistry run_tools = options_.tools;
+  tools::ToolRegistry run_tools = available_tools;
   if (resolved.has_value()) {
     run_tools = resolved->tools;
     // An empty write list means workspace-wide in the tool layer, so the

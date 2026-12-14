@@ -100,6 +100,8 @@ export default {
   "settings.maxTurns.hint": "0 significa sin límite. Un valor positivo detiene el bucle del agente tras ese número de turnos.",
   "settings.autoTitle": "Nombrar automáticamente las sesiones sin título con el LLM",
   "settings.autoTitle.hint": "Si una sesión no tiene título, el primer mensaje se envía al LLM para generarlo (una solicitud corta adicional).",
+  "settings.comfyui": "Activar la herramienta ComfyUI (generación de imágenes local)",
+  "settings.comfyui.hint": "Expone la herramienta comfyui para la API nativa de ComfyUI. Desactivada por defecto.",
   "composer.send": "Enviar",
   "composer.send.title": "Enviar mensaje o comando / (Enter; Ctrl+Enter añade a la cola)",
 

@@ -100,6 +100,8 @@ export default {
   "settings.maxTurns.hint": "0 は無制限。正の値にすると、その回数の LLM ターンでエージェントループを停止します。",
   "settings.autoTitle": "タイトル未設定のセッションに LLM で自動命名する",
   "settings.autoTitle.hint": "タイトルのないセッションでは、最初のメッセージを LLM に送ってタイトルを生成します（短いリクエストが 1 回増えます）。",
+  "settings.comfyui": "ComfyUI ツールを有効化（ローカル画像生成）",
+  "settings.comfyui.hint": "native ComfyUI API を使う comfyui ツールを有効にします。既定はオフです。",
   "composer.send": "Send",
   "composer.send.title": "入力内容（および / コマンド）を送信 (Enter。Ctrl+Enter はキュー追加)",
 

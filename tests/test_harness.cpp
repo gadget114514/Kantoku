@@ -449,7 +449,7 @@ void test_builtin_tool_sets() {
   const ToolRegistry registry =
       make_registry({"read", "write", "edit", "bash", "mcp", "memory_query",
                      "skill_load", "exec", "dispatch", "session_manage",
-                     "session"});
+                     "session", "comfyui"});
   ResolveInputs inputs;
   inputs.all_tools = &registry;
   inputs.workspace = unique_dir("builtin_tools");
@@ -477,11 +477,12 @@ void test_builtin_tool_sets() {
 
   const ResolvedHarness design =
       kantoku::harness::resolve(builtin("design"), inputs);
-  CHECK(!has_tool(design.tools, "bash"));
+  CHECK(has_tool(design.tools, "bash"));
   CHECK(has_tool(design.tools, "write"));
   CHECK(has_tool(design.tools, "edit"));
   CHECK(has_tool(design.tools, "session"));
-  CHECK(design.permissions.exec == ExecPermission::None);
+  CHECK(has_tool(design.tools, "comfyui"));
+  CHECK(design.permissions.exec == ExecPermission::Full);
   CHECK(design.permissions.write == WritePermission::Scoped);
   CHECK_EQ(design.permissions.write_dirs.size(), std::size_t(1));
   CHECK(contains_path(design.permissions.write_dirs,
@@ -511,7 +512,7 @@ void test_builtin_tool_sets() {
       kantoku::harness::resolve(builtin("design"), outside);
   CHECK(design_outside.permissions.write_dirs.empty());
   CHECK(design_outside.permissions.write_scope_empty);
-  CHECK(!has_tool(design_outside.tools, "bash"));
+  CHECK(has_tool(design_outside.tools, "bash"));
 }
 
 }  // namespace

@@ -34,9 +34,10 @@ ComfyUI は LLM provider ではなく、`comfyui` ツールで native API
 （`POST /prompt` → `/history/{id}` → `/view`）を呼び出します。
 
 1. ComfyUI を起動（既定 `http://127.0.0.1:8188`）
-2. `misc/comfyui-workflows/` に API 形式の workflow JSON を置く
+2. **Settings → Display** で **Enable ComfyUI tool** をオン（既定はオフ）
+3. `misc/comfyui-workflows/` に API 形式の workflow JSON を置く
    - `z_image_turbo.json` / `sdxl_lightning.json` / `sd15.json` を同梱
-3. セッションで `comfyui` ツールを呼ぶ
+4. セッションで `comfyui` ツールを呼ぶ
 
 ```json
 { "action": "workflows" }

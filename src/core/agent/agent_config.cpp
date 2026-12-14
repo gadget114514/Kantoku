@@ -560,6 +560,8 @@ AgentConfig parse_agent_config(const nlohmann::json& document,
 
   config.auto_title =
       read_bool(document, {"autoTitle", "auto_title"}, config.auto_title);
+  config.comfyui_enabled = read_bool(
+      document, {"comfyuiEnabled", "comfyui_enabled"}, config.comfyui_enabled);
 
   if (document.contains("agent") && document.at("agent").is_object()) {
     const auto turns = read_int(document.at("agent"),

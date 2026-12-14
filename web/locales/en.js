@@ -100,6 +100,8 @@ export default {
   "settings.maxTurns.hint": "0 means no limit. A positive value stops the agent loop after that many LLM turns.",
   "settings.autoTitle": "Auto-name untitled sessions with the LLM",
   "settings.autoTitle.hint": "When a session has no title, the first message is sent to the LLM to generate one (one extra short request).",
+  "settings.comfyui": "Enable ComfyUI tool (local image generation)",
+  "settings.comfyui.hint": "Exposes the comfyui tool for the native ComfyUI API. Off by default.",
   "composer.send": "Send",
   "composer.send.title": "Send message or /command (Enter; Ctrl+Enter adds to queue)",
 

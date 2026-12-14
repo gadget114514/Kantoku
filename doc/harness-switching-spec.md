@@ -65,13 +65,13 @@
     "include_tool_summary": true      // 実効ツール一覧から自動生成（手書き一覧と実ツールの乖離を防ぐ）
   },
   "tools": {
-    "allow": ["read", "memory_query", "skill_load", "write", "edit", "mcp:*"],  // glob。省略時は全部
-    "deny":  ["bash"]                 // allow の後に適用
+    "allow": ["read", "memory_query", "skill_load", "write", "edit", "mcp:*", "bash"],  // glob。省略時は全部
+    "deny":  []                       // allow の後に適用
   },
   "permissions": {
     "write": "scoped",                // "none" | "scoped" | "session"
     "write_scope": ["doc/", "${plan_dir}"],  // scoped 時の書込許可（ワークスペース相対 / 変数）
-    "exec": "none"                    // "none" | "read_only" | "full"
+    "exec": "full"                    // "none" | "read_only" | "full"
   },
   "context": {
     "brief": false,                   // SUPERVISOR BRIEF を ephemeral 注入するか
@@ -98,9 +98,9 @@
 | driver | `supervisor`（`SupervisorLoop`） | `agent` | `agent` |
 | model_role | supervisor | design | default |
 | 目的 | ゴール分解・委譲・監視。自分では書かない | 調査・設計・仕様書作成 | 実装・ビルド・テスト |
-| ツール | read, memory_query, skill_load, supervisor 系（dispatch/session/hancho）, exec(read_only) | read, memory_query, skill_load, mcp, write/edit（scoped） | 全 builtin + mcp |
+| ツール | read, memory_query, skill_load, supervisor 系（dispatch/session/hancho）, exec(read_only) | read, memory_query, skill_load, mcp, bash, write/edit（scoped）, comfyui | 全 builtin + mcp |
 | write | none | scoped（`doc/` と plan 用フォルダ） | session（権限ツリーどおり） |
-| exec | read_only（既存 BoundaryGuard） | none | full |
+| exec | read_only（既存 BoundaryGuard） | full | full |
 | brief | あり | なし | なし |
 | 圧縮 focus | progress | decisions | code_changes |
 | loop | 1 手ずつ、`SupervisorLimits` | max_turns 12 | max_turns 12（設定値） |

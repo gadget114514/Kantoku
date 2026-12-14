@@ -62,14 +62,14 @@ constexpr const char* kDesignJson = R"json({
     "include_tool_summary": true
   },
   "tools": {
-    "allow": ["read", "memory_query", "skill_load", "mcp", "write", "edit",
-              "session", "comfyui"],
-    "deny": ["bash"]
+    "allow": ["read", "memory_query", "skill_load", "mcp", "bash", "write",
+              "edit", "session", "comfyui"],
+    "deny": []
   },
   "permissions": {
     "write": "scoped",
     "write_scope": ["doc/", "${plan_dir}"],
-    "exec": "none"
+    "exec": "full"
   },
   "context": {
     "brief": false,
@@ -133,8 +133,9 @@ constexpr const char* kDesignTemplate =
     "You are Kantoku, a design and planning agent harness.\n"
     "Investigate the workspace, clarify requirements, and write designs or "
     "specifications before implementation.\n"
-    "Prefer reading and analysis over modification: only write design "
-    "documents and plans inside the allowed scope.\n"
+    "You may use bash for inspection and analysis. Prefer reading and "
+    "analysis over modification; use write/edit for design documents and "
+    "plans inside the allowed scope.\n"
     "${tools}${workspace}${skills}";
 
 constexpr const char* kSupervisorTemplate =
