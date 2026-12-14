@@ -1,5 +1,6 @@
 #include "core/proxy/llm_proxy.h"
 
+#include <cctype>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -139,6 +140,12 @@ int main() {
     r.url = base + "/health";
     const auto resp = http->send(r);
     CHECK(resp.status_code == 200);
+    std::string lower_headers = resp.headers;
+    for (char& c : lower_headers) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    CHECK(lower_headers.find("access-control-allow-origin") ==
+          std::string::npos);
     const auto doc = nlohmann::json::parse(resp.body, nullptr, false);
     CHECK(doc.is_object() && doc.value("running", false));
   }

@@ -29,11 +29,11 @@
                     "driver": "agent",
                     "modelRole": "design",
                     "tools": {
-                      "deny": ["bash"]
+                      "deny": []
                     },
                     "permissions": {
                       "write": "scoped",
-                      "exec": "none"
+                      "exec": "full"
                     }
                   },
                   {
