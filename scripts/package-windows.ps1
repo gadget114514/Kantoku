@@ -156,6 +156,10 @@ if ($replay) {
     Copy-Item -LiteralPath $replay -Destination $StageDir
 }
 Copy-Item -LiteralPath (Join-Path $RootDir 'LICENSE') -Destination $StageDir
+$skills = Join-Path $RootDir 'skills'
+if (Test-Path -LiteralPath $skills) {
+    Copy-Item -LiteralPath $skills -Destination $StageDir -Recurse -Force
+}
 
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 
