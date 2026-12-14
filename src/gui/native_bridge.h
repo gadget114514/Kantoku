@@ -44,6 +44,15 @@ class NativeBridge {
   void start();
   void stop();
 
+  // Keeps the worker threads (and any running agent turn) alive but stops
+  // delivering messages to the host and drops queued requests. Used when the
+  // window switches to another workspace while a run is still in progress.
+  void detach();
+
+  // Re-enables host delivery for a detached bridge (switching back to the
+  // workspace while its run is still in progress).
+  void reattach(HWND target, OutgoingObserver observer);
+
   // Queues one UTF-8 JSON document from the WebView.  Thread-safe.
   void submit(std::string message);
 
@@ -61,6 +70,7 @@ class NativeBridge {
   std::condition_variable wakeup_;
   std::deque<std::string> queue_;
   bool stop_ = false;
+  bool detached_ = false;
   std::vector<std::thread> workers_;
 };
 

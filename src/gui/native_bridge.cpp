@@ -64,10 +64,25 @@ void NativeBridge::stop() {
   dispatcher_.set_event_sink(nullptr);
 }
 
+void NativeBridge::detach() {
+  std::lock_guard<std::mutex> guard(mutex_);
+  detached_ = true;
+  target_ = nullptr;
+  observer_ = {};
+  queue_.clear();
+}
+
+void NativeBridge::reattach(HWND target, OutgoingObserver observer) {
+  std::lock_guard<std::mutex> guard(mutex_);
+  detached_ = false;
+  target_ = target;
+  observer_ = std::move(observer);
+}
+
 void NativeBridge::submit(std::string message) {
   {
     std::lock_guard<std::mutex> guard(mutex_);
-    if (stop_) {
+    if (stop_ || detached_) {
       return;
     }
     queue_.push_back(std::move(message));
@@ -107,14 +122,24 @@ void NativeBridge::run() {
 }
 
 void NativeBridge::post(std::string message) {
-  if (observer_) {
-    observer_(message);
+  OutgoingObserver observer;
+  HWND target = nullptr;
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (detached_) {
+      return;
+    }
+    observer = observer_;
+    target = target_;
   }
-  if (target_ == nullptr) {
+  if (observer) {
+    observer(message);
+  }
+  if (target == nullptr) {
     return;
   }
   auto* payload = new std::string(std::move(message));
-  if (!PostMessageW(target_, output_message_, 0,
+  if (!PostMessageW(target, output_message_, 0,
                     reinterpret_cast<LPARAM>(payload))) {
     delete payload;
   }

@@ -22,6 +22,7 @@
 #include <sstream>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -54,6 +55,7 @@ constexpr UINT kBridgeOutputMessage = WM_APP + 1;
 constexpr UINT kSmokePassMessage = WM_APP + 2;
 constexpr UINT kSwitchWorkspaceMessage = WM_APP + 3;
 constexpr UINT_PTR kSmokeTimerId = 1;
+constexpr UINT_PTR kDetachedReapTimerId = 2;
 
 struct WorkspaceSwitchRequest {
   std::filesystem::path path;
@@ -63,7 +65,7 @@ struct WorkspaceSwitchRequest {
 // GUI-only JSON-RPC methods handled by the native host before the message
 // reaches the core dispatcher (which knows nothing about windows or dialogs):
 //   gui.workspace.open  - reopen a known workspace path, or folder picker +
-//                         relaunch with --dir
+//                         in-place runtime swap
 //   gui.folder.pick     - folder picker returning the chosen path
 //   gui.config.get      - read provider settings (without returning secrets)
 //   gui.config.save     - persist provider settings + store raw keys in the key store
@@ -1302,10 +1304,18 @@ bool handle_gui_dialog_message(const std::string& message, HWND hwnd,
 }
 
 
+struct DetachedRuntime {
+  std::unique_ptr<GuiRuntime> runtime;
+  std::unique_ptr<kantoku::gui::NativeBridge> bridge;
+};
+
 struct AppState {
   kantoku::gui::WebViewHost host;
   std::unique_ptr<GuiRuntime> runtime;
   std::unique_ptr<kantoku::gui::NativeBridge> bridge;
+  // Runtimes whose workspace was left while an agent turn was still running.
+  // Their bridge is detached (no host traffic) until the run finishes.
+  std::vector<DetachedRuntime> detached;
   std::filesystem::path data_dir;
   // Set when --data-dir was supplied: keep that location when switching
   // workspaces instead of resolving <workspace>/.kantoku again.
@@ -1316,29 +1326,20 @@ struct AppState {
   bool smoke_ok = false;
 };
 
-void attach_bridge(AppState& state, HWND hwnd) {
-  if (!state.runtime || !state.runtime->dispatcher) {
-    return;
-  }
-  state.bridge = std::make_unique<kantoku::gui::NativeBridge>(
-      *state.runtime->dispatcher, hwnd, kBridgeOutputMessage,
-      [&state, hwnd](const std::string& message) {
-        if (should_log_rpc_message(message)) {
-          gui_log(state.data_dir, "rpc.out", message);
-        }
-        if (state.smoke_test &&
-            message.find("\"name\":\"kantoku-core-rpc\"") !=
-                std::string::npos) {
-          PostMessageW(hwnd, kSmokePassMessage, 0, 0);
-        }
-      },
-      [&state](const std::string& message) -> std::optional<std::string> {
-        if (!state.runtime || !state.runtime->dispatcher) {
-          return std::nullopt;
-        }
-        return handle_gui_async_message(message, *state.runtime->dispatcher);
-      });
-  state.bridge->start();
+kantoku::gui::NativeBridge::OutgoingObserver make_bridge_observer(
+    AppState& state, HWND hwnd) {
+  return [&state, hwnd](const std::string& message) {
+    if (should_log_rpc_message(message)) {
+      gui_log(state.data_dir, "rpc.out", message);
+    }
+    if (state.smoke_test &&
+        message.find("\"name\":\"kantoku-core-rpc\"") != std::string::npos) {
+      PostMessageW(hwnd, kSmokePassMessage, 0, 0);
+    }
+  };
+}
+
+void install_host_handler(AppState& state, HWND hwnd) {
   state.host.set_message_handler([&state, hwnd](std::string message) {
     if (should_log_rpc_message(message)) {
       gui_log(state.data_dir, "rpc.in", redact_gui_log_payload(message));
@@ -1355,11 +1356,54 @@ void attach_bridge(AppState& state, HWND hwnd) {
   });
 }
 
+void attach_bridge(AppState& state, HWND hwnd) {
+  if (!state.runtime || !state.runtime->dispatcher) {
+    return;
+  }
+  GuiRuntime* bound_runtime = state.runtime.get();
+  state.bridge = std::make_unique<kantoku::gui::NativeBridge>(
+      *bound_runtime->dispatcher, hwnd, kBridgeOutputMessage,
+      make_bridge_observer(state, hwnd),
+      [bound_runtime](const std::string& message)
+          -> std::optional<std::string> {
+        if (bound_runtime == nullptr || !bound_runtime->dispatcher) {
+          return std::nullopt;
+        }
+        return handle_gui_async_message(message, *bound_runtime->dispatcher);
+      });
+  state.bridge->start();
+  install_host_handler(state, hwnd);
+}
+
+void reap_detached(AppState& state) {
+  for (auto it = state.detached.begin(); it != state.detached.end();) {
+    bool running = false;
+    if (it->runtime && it->runtime->agent_service) {
+      running = it->runtime->agent_service->status().value("running", false);
+    }
+    if (running) {
+      ++it;
+      continue;
+    }
+    if (it->bridge) {
+      it->bridge->stop();
+    }
+    it = state.detached.erase(it);
+  }
+}
+
+bool same_workspace_path(const std::filesystem::path& a,
+                         const std::filesystem::path& b) {
+  return path_is_within_root(a, b) && path_is_within_root(b, a);
+}
+
 void switch_workspace(AppState& state, HWND hwnd,
                       const WorkspaceSwitchRequest& request) {
   if (request.path.empty()) {
     return;
   }
+  reap_detached(state);
+
   std::filesystem::path next_data_dir;
   if (state.data_dir_explicit) {
     next_data_dir = state.data_dir;
@@ -1371,15 +1415,46 @@ void switch_workspace(AppState& state, HWND hwnd,
   }
   kantoku::platform::ensure_directory(next_data_dir);
 
+  const auto observer = make_bridge_observer(state, hwnd);
+
+  // Leaving a workspace with a running turn: keep the runtime and its worker
+  // threads alive, but stop routing its messages to the newly loaded page.
   if (state.bridge) {
-    state.bridge->stop();
-    state.bridge.reset();
+    state.bridge->detach();
+    state.detached.push_back(
+        {std::move(state.runtime), std::move(state.bridge)});
+  } else if (state.runtime) {
+    state.runtime.reset();
   }
+
+  // Switching back to a workspace whose run is still in progress resumes the
+  // same runtime (and its live stream) instead of building a second one.
+  for (auto it = state.detached.begin(); it != state.detached.end(); ++it) {
+    if (!it->runtime ||
+        !same_workspace_path(it->runtime->workspace, request.path)) {
+      continue;
+    }
+    DetachedRuntime resumed = std::move(*it);
+    state.detached.erase(it);
+    state.runtime = std::move(resumed.runtime);
+    state.bridge = std::move(resumed.bridge);
+    state.data_dir = state.runtime->data_dir;
+    if (state.bridge) {
+      state.bridge->reattach(hwnd, observer);
+    } else {
+      attach_bridge(state, hwnd);
+    }
+    install_host_handler(state, hwnd);
+    gui_log(state.data_dir, "workspace",
+            "resumed " + kantoku::platform::path_to_utf8(request.path));
+    state.host.reload();
+    return;
+  }
+
   auto runtime = build_gui_runtime(request.path, next_data_dir, "",
                                    state.provider_override,
                                    state.model_override);
   if (!runtime) {
-    attach_bridge(state, hwnd);
     return;
   }
 
@@ -1504,13 +1579,24 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam,
           !state->smoke_ok) {
         KillTimer(hwnd, kSmokeTimerId);
         PostMessageW(hwnd, WM_CLOSE, 0, 0);
+      } else if (state != nullptr && wparam == kDetachedReapTimerId) {
+        reap_detached(*state);
       }
       return 0;
     case WM_DESTROY:
       if (state != nullptr && state->bridge) {
         state->bridge->stop();
       }
+      if (state != nullptr) {
+        for (auto& detached : state->detached) {
+          if (detached.bridge) {
+            detached.bridge->stop();
+          }
+        }
+        state->detached.clear();
+      }
       KillTimer(hwnd, kSmokeTimerId);
+      KillTimer(hwnd, kDetachedReapTimerId);
       PostQuitMessage(0);
       return 0;
     default:
@@ -1683,6 +1769,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   if (smoke_test) {
     SetTimer(hwnd, kSmokeTimerId, 15000, nullptr);
   }
+  SetTimer(hwnd, kDetachedReapTimerId, 1000, nullptr);
 
   MSG message{};
   while (GetMessageW(&message, nullptr, 0, 0) > 0) {
@@ -1692,6 +1779,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
   state.bridge->stop();
   state.bridge.reset();
+  for (auto& detached : state.detached) {
+    if (detached.bridge) {
+      detached.bridge->stop();
+    }
+  }
+  state.detached.clear();
   state.runtime.reset();
   state.host.close();
   if (SUCCEEDED(com_result)) {
