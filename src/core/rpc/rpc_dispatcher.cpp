@@ -60,11 +60,15 @@ nlohmann::json port_value_json(const project::PortValue& value) {
 }
 
 nlohmann::json received_input_json(const project::ReceivedInput& input) {
-  return {{"fromSession", input.fromSession},
-          {"port", input.port},
-          {"version", input.version},
-          {"value", input.value},
-          {"at", input.at}};
+  nlohmann::json value = {{"fromSession", input.fromSession},
+                          {"port", input.port},
+                          {"version", input.version},
+                          {"value", input.value},
+                          {"at", input.at}};
+  if (!input.attachments.empty()) {
+    value["attachments"] = input.attachments;
+  }
+  return value;
 }
 
 nlohmann::json session_info_json(const supervisor::SessionNodeInfo& info,

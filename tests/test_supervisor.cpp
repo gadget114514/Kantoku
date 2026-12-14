@@ -906,7 +906,8 @@ void test_session_graph_tool() {
        {"summary", "done"},
        {"decisions",
         nlohmann::json::array(
-            {{{"key", "one"}, {"rationale", "because"}}})}},
+            {{{"key", "one"}, {"rationale", "because"}}})},
+       {"attachments", nlohmann::json::array({"doc/tool.md"})}},
       context);
   CHECK(published.ok);
   CHECK(published.refresh_session);
@@ -919,6 +920,9 @@ void test_session_graph_tool() {
   CHECK_EQ(
       captured.at("params").at("output").at("decisions").at(0).at("key").get<std::string>(),
       std::string("one"));
+  CHECK_EQ(
+      captured.at("params").at("output").at("attachments").at(0).get<std::string>(),
+      std::string("doc/tool.md"));
 
   const auto explicit_session = registry.invoke(
       "session",

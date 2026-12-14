@@ -60,6 +60,7 @@ struct SessionManageRequest {
   std::string harness;
   std::string status;
   std::string message;
+  std::vector<std::string> attachments;
   std::string from_port;
   std::string to_port;
   std::string port_name;

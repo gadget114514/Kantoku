@@ -69,6 +69,14 @@ ToolResult publish_action(const nlohmann::json& arguments,
         "invalid_arguments",
         {"include summary, decisions, artifacts and openIssues"});
   }
+  if (arguments.contains("attachments")) {
+    if (!arguments.at("attachments").is_array()) {
+      return ToolResult::failure(
+          "session publish 'attachments' must be an array of file paths",
+          "invalid_arguments");
+    }
+    output["attachments"] = arguments.at("attachments");
+  }
 
   nlohmann::json params = {{"output", output}};
   std::string session_id = string_field(arguments, "sessionId");
@@ -139,7 +147,8 @@ std::vector<ToolDefinition> make_session_tools(SessionToolDeps deps) {
       "manager validates ports, increments the output version, delivers the "
       "value to connected sessions, and wakes a receiver when its required "
       "inputs are satisfied. decisions is an array of {key, rationale} "
-      "objects; openIssues is a string (use newlines for multiple items). "
+      "objects; openIssues is a string (use newlines for multiple items); "
+      "attachments is an array of file paths passed to connected sessions. "
       "Provide summary/decisions/artifacts/openIssues, or an explicit output "
       "object (including custom output.ports).";
   session.parameters = {
@@ -169,6 +178,12 @@ std::vector<ToolDefinition> make_session_tools(SessionToolDeps deps) {
               {"rationale", {{"type", "string"}}}}},
             {"required", nlohmann::json::array({"key", "rationale"})}}}}},
         {"artifacts", {{"type", "array"}, {"items", {{"type", "string"}}}}},
+        {"attachments",
+         {{"type", "array"},
+          {"items", {{"type", "string"}}},
+          {"description",
+           "File paths to pass to connected sessions. They are delivered as "
+           "paths (not file contents); the receiver needs read access."}}},
         {"openIssues",
          {{"type", "string"},
           {"description",

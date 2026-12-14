@@ -2981,6 +2981,11 @@ button.solid.danger:hover:not(:disabled) {
   font-family: var(--mono);
 }
 
+.io-history-attachments {
+  color: var(--muted);
+  font-family: var(--mono);
+}
+
 .io-history-details {
   min-width: 0;
 }

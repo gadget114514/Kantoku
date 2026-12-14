@@ -102,7 +102,8 @@ Then produce a compact structured summary:
   "summary": "one paragraph: what was done and the current state",
   "decisions": [{"key": "decision or trade-off", "rationale": "why"}],
   "artifacts": ["path or id produced"],
-  "openIssues": "unresolved item or next step (string; use \\n for multiple)"
+  "openIssues": "unresolved item or next step (string; use \\n for multiple)",
+  "attachments": ["path/to/file"]
 }
 ```
 
@@ -122,6 +123,7 @@ If your tool list contains `session`, call:
   "decisions": [{"key": "...", "rationale": "..."}],
   "artifacts": ["..."],
   "openIssues": "...",
+  "attachments": ["doc/example.md"],
   "rationale": "hand off the summary to connected sessions"
 }
 ```
@@ -217,6 +219,10 @@ view has the full arguments; the transcript may not. Do not rely on it for exact
 - `out.openIssues`: builtin kind is **text**, so send a **string** (e.g. `"none"` or
   `"issue A\nissue B"`). An array is rejected. Use a custom `text`/`json` port if you need a
   structured list.
+- `attachments`: an array of **file paths** (not file contents). They are appended to the
+  delivered `session_input` as `[Attached files]` and stored in its `attachments` metadata.
+  The receiver needs read permission for those paths; sessions normally share the workspace.
+- `session.send` also accepts a top-level `attachments` array for the same path-based handoff.
 - On validation failure, read `errorClass` / `nextActions`; only the named port is rejected.
   Other ports in the same publish may already be stored. Fix and republish; after two failures
   the port escalates.

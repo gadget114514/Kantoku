@@ -126,7 +126,7 @@ std::map<std::string, nlohmann::json> ports_from_output(
   // Anything else is treated as a custom output port.
   for (const auto& [name, value] : output.items()) {
     if (name == "summary" || name == "decisions" || name == "artifacts" ||
-        name == "openIssues" || name == "ports") {
+        name == "openIssues" || name == "ports" || name == "attachments") {
       continue;
     }
     ports[name] = value;
@@ -193,6 +193,7 @@ SessionManageRequest SessionManageRequest::from_json(
   request.harness = json_string(arguments, "harness");
   request.status = json_string(arguments, "status");
   request.message = json_string(arguments, "message");
+  request.attachments = json_strings(arguments, "attachments");
   request.from_port = json_string(arguments, "fromPort");
   request.to_port = json_string(arguments, "toPort");
   request.port_name = json_string(arguments, "portName");
@@ -548,7 +549,15 @@ void SessionManager::apply_deliveries(
         {"when", delivery.when},
         {"diff", delivery.diff},
     };
-    it->second.append_session_input(delivery.content, delivery.fromSession,
+    std::string content = delivery.content;
+    if (!delivery.attachments.empty()) {
+      meta["attachments"] = delivery.attachments;
+      content += "\n\n[Attached files]\n";
+      for (const auto& attachment : delivery.attachments) {
+        content += "- " + attachment + "\n";
+      }
+    }
+    it->second.append_session_input(content, delivery.fromSession,
                                     "in." + delivery.toPort, delivery.version,
                                     meta);
     std::string error;
@@ -997,8 +1006,24 @@ SessionManageResult SessionManager::publish(
     return result;
   }
 
+  std::vector<std::string> attachments;
+  if (request.output.contains("attachments")) {
+    if (!request.output.at("attachments").is_array()) {
+      result.ok = false;
+      result.error_class = "invalid_arguments";
+      result.error = "publish_output 'attachments' must be an array of paths";
+      return result;
+    }
+    for (const auto& item : request.output.at("attachments")) {
+      if (item.is_string()) {
+        attachments.push_back(item.get<std::string>());
+      }
+    }
+  }
+
   auto& target = it->second;
-  const project::PublishOutcome outcome = graph_.publish(target_id, ports);
+  const project::PublishOutcome outcome =
+      graph_.publish(target_id, ports, attachments);
   apply_deliveries(outcome, &result);
 
   const int version = outcome.outputVersion;
@@ -1326,8 +1351,17 @@ SessionManageResult SessionManager::send(
     result.error = reload_error;
     return result;
   }
-  it->second.append_session_input(request.message, current_session_id_,
-                                  "in.instructions");
+  std::string content = request.message;
+  nlohmann::json extra = nlohmann::json::object();
+  if (!request.attachments.empty()) {
+    extra["attachments"] = request.attachments;
+    content += "\n\n[Attached files]\n";
+    for (const auto& attachment : request.attachments) {
+      content += "- " + attachment + "\n";
+    }
+  }
+  it->second.append_session_input(content, current_session_id_,
+                                  "in.instructions", 0, extra);
   std::string error;
   if (!it->second.save(&error)) {
     result.ok = false;
@@ -1337,7 +1371,7 @@ SessionManageResult SessionManager::send(
   }
   std::string graph_error;
   graph_.set_input(request.session_id, "instructions", request.message,
-                   current_session_id_, &graph_error);
+                   current_session_id_, &graph_error, request.attachments);
   graph_.wake(request.session_id);
   sync_node_from_graph(request.session_id);
   persist_graph();

@@ -162,11 +162,15 @@ nlohmann::json SessionNode::to_json() const {
     for (const auto& [name, list] : inValues) {
       nlohmann::json items = nlohmann::json::array();
       for (const auto& item : list) {
-        items.push_back({{"fromSession", item.fromSession},
-                         {"port", item.port},
-                         {"version", item.version},
-                         {"value", item.value},
-                         {"at", item.at}});
+        nlohmann::json entry = {{"fromSession", item.fromSession},
+                                {"port", item.port},
+                                {"version", item.version},
+                                {"value", item.value},
+                                {"at", item.at}};
+        if (!item.attachments.empty()) {
+          entry["attachments"] = item.attachments;
+        }
+        items.push_back(std::move(entry));
       }
       inputs[name] = std::move(items);
     }
@@ -282,6 +286,14 @@ SessionNode SessionNode::from_json(const nlohmann::json& value) {
         input.value = item.is_object() ? item.value("value", nlohmann::json())
                                        : item;
         input.at = string_field(item, "at");
+        if (item.is_object() && item.contains("attachments") &&
+            item.at("attachments").is_array()) {
+          for (const auto& attachment : item.at("attachments")) {
+            if (attachment.is_string()) {
+              input.attachments.push_back(attachment.get<std::string>());
+            }
+          }
+        }
         node.inValues[name].push_back(std::move(input));
       }
     }
@@ -993,7 +1005,8 @@ nlohmann::json WorkspaceGraph::compute_diff(
 
 PublishOutcome WorkspaceGraph::publish(
     const std::string& session_id,
-    const std::map<std::string, nlohmann::json>& ports) {
+    const std::map<std::string, nlohmann::json>& ports,
+    const std::vector<std::string>& attachments) {
   PublishOutcome outcome;
   SessionNode* node = find(session_id);
   if (node == nullptr) {
@@ -1166,6 +1179,7 @@ PublishOutcome WorkspaceGraph::publish(
     delivery.version = source_value.version;
     delivery.diff = prior_version > 0;
     delivery.value = *converted;
+    delivery.attachments = attachments;
     if (delivery.diff) {
       const nlohmann::json diff = compute_diff(prior_value, *converted);
       delivery.content =
@@ -1182,6 +1196,7 @@ PublishOutcome WorkspaceGraph::publish(
     input.version = source_value.version;
     input.value = *converted;
     input.at = session::iso8601_now();
+    input.attachments = attachments;
     if (to_def->accept == "many") {
       received.erase(std::remove_if(received.begin(), received.end(),
                                     [&](const ReceivedInput& item) {
@@ -1250,7 +1265,8 @@ PublishOutcome WorkspaceGraph::publish(
 bool WorkspaceGraph::set_input(const std::string& session_id,
                                const std::string& port_name,
                                const nlohmann::json& value,
-                               const std::string& from, std::string* error) {
+                               const std::string& from, std::string* error,
+                               const std::vector<std::string>& attachments) {
   SessionNode* node = find(session_id);
   if (node == nullptr) {
     if (error != nullptr) {
@@ -1282,6 +1298,7 @@ bool WorkspaceGraph::set_input(const std::string& session_id,
   }
   input.value = validation.normalized;
   input.at = session::iso8601_now();
+  input.attachments = attachments;
   if (port->accept == "many") {
     received.push_back(std::move(input));
   } else {

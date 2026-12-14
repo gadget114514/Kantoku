@@ -28,6 +28,7 @@ struct ReceivedInput {
   int version = 0;
   nlohmann::json value;
   std::string at;
+  std::vector<std::string> attachments;
 };
 
 // A Session node in the Workspace graph (design §6.0.6).
@@ -87,6 +88,7 @@ struct Delivery {
   bool wake = true;
   nlohmann::json value;
   std::string content;
+  std::vector<std::string> attachments;
 };
 
 struct PublishOutcome {
@@ -159,11 +161,13 @@ class WorkspaceGraph {
   // child->parent connection.  Does not persist; call save() afterwards.
   PublishOutcome publish(
       const std::string& session_id,
-      const std::map<std::string, nlohmann::json>& ports);
+      const std::map<std::string, nlohmann::json>& ports,
+      const std::vector<std::string>& attachments = {});
 
   bool set_input(const std::string& session_id, const std::string& port,
                  const nlohmann::json& value, const std::string& from,
-                 std::string* error = nullptr);
+                 std::string* error = nullptr,
+                 const std::vector<std::string>& attachments = {});
   bool required_satisfied(const std::string& session_id) const;
   std::vector<std::string> missing_required(
       const std::string& session_id) const;

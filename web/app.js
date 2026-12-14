@@ -2440,6 +2440,13 @@ function showEdgeHistory(edge) {
     for (const item of items) {
       const isOutput = item.direction === "out";
       const value = isOutput ? item.value : item.content;
+      const attachments = isOutput
+        ? Array.isArray(item.entry.output?.attachments)
+          ? item.entry.output.attachments
+          : []
+        : Array.isArray(item.entry.attachments)
+          ? item.entry.attachments
+          : [];
       const meta = h(
         "div",
         { class: "io-history-meta" },
@@ -2463,6 +2470,13 @@ function showEdgeHistory(edge) {
           ? h("span", {
               class: "io-history-used",
               text: `used v${item.entry.usedVersion}`,
+            })
+          : null,
+        attachments.length > 0
+          ? h("span", {
+              class: "io-history-attachments",
+              title: attachments.join("\n"),
+              text: `📎 ${attachments.length}`,
             })
           : null,
       );

@@ -59,6 +59,7 @@ ISCC.exe installer\Kantoku.iss
 - [タスクカード](doc/task-cards.md)
 - [ハーネス切替仕様](doc/harness-switching-spec.md)
 - [無料プロバイダのカタログ取り込みと自動ルーティング仕様](doc/free-provider-routing-spec.md)
+- [ローカル LLM プロバイダの追加](doc/local-llm-provider.md)
 
 ## ライセンス
 

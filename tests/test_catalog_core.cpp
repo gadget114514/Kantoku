@@ -209,6 +209,16 @@ void test_validation() {
   no_https["providers"][0]["endpoints"]["openai"] = "http://plain.example";
   CHECK(!validate_catalog(no_https).empty());
 
+  nlohmann::json loopback = valid;
+  loopback["providers"][0]["endpoints"]["openai"] =
+      "http://127.0.0.1:11434/v1";
+  CHECK(validate_catalog(loopback).empty());
+  loopback["providers"][0]["endpoints"]["openai"] =
+      "http://localhost:11434/v1";
+  CHECK(validate_catalog(loopback).empty());
+  loopback["providers"][0]["endpoints"]["openai"] = "http://[::1]:11434/v1";
+  CHECK(validate_catalog(loopback).empty());
+
   nlohmann::json no_endpoints = valid;
   no_endpoints["providers"][0].erase("endpoints");
   CHECK(!validate_catalog(no_endpoints).empty());

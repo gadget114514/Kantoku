@@ -59,6 +59,7 @@ The installer uses `images\appicon2.ico` (`images\appicon.ico` for `kantoku.exe`
 - [Task Cards](doc/task-cards.md)
 - [Harness Switching](doc/harness-switching-spec.md)
 - [Free Provider Catalog & Routing](doc/free-provider-routing-spec.md)
+- [Adding a Local LLM Provider](doc/local-llm-provider.md)
 
 ## License
 

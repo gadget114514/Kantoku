@@ -598,7 +598,9 @@ void test_session_io_regression(rpc::RpcDispatcher& dispatcher,
   // --- input: session.send -> session.read(session_input) + port.list -----
   const json sent = result_of(client.call(
       "session.send",
-      {{"sessionId", consumer_id}, {"message", "IO-INPUT-MESSAGE"}}));
+      {{"sessionId", consumer_id},
+       {"message", "IO-INPUT-MESSAGE"},
+       {"attachments", json::array({"doc/io-input.md"})}}));
   CHECK(sent.value("ok", false));
 
   const json input_read = result_of(client.call(
@@ -611,6 +613,10 @@ void test_session_io_regression(rpc::RpcDispatcher& dispatcher,
     if (content.find("IO-INPUT-MESSAGE") != std::string::npos) {
       CHECK_EQ(entry.value("port", std::string()),
                std::string("in.instructions"));
+      CHECK(entry.contains("attachments"));
+      CHECK_EQ(entry.at("attachments").at(0).get<std::string>(),
+               std::string("doc/io-input.md"));
+      CHECK(content.find("[Attached files]") != std::string::npos);
       saw_input = true;
     }
   }
@@ -642,7 +648,8 @@ void test_session_io_regression(rpc::RpcDispatcher& dispatcher,
          {"decisions",
           json::array({{{"key", "io"},
                         {"rationale", "first decision"}}})},
-         {"openIssues", "none"}}}}));
+         {"openIssues", "none"},
+         {"attachments", json::array({"doc/io-output.md"})}}}}));
   CHECK(first_publish.value("ok", false));
   CHECK_EQ(first_publish.at("data").value("version", 0), 1);
 
@@ -663,7 +670,10 @@ void test_session_io_regression(rpc::RpcDispatcher& dispatcher,
   // --- output -> input delivery: second publish is a diff ----------------
   const json second_publish = result_of(client.call(
       "session.publish",
-      {{"sessionId", producer_id}, {"output", {{"summary", "IO-OUTPUT-2"}}}}));
+      {{"sessionId", producer_id},
+       {"output",
+        {{"summary", "IO-OUTPUT-2"},
+         {"attachments", json::array({"doc/io-output-2.md"})}}}}));
   CHECK(second_publish.value("ok", false));
   CHECK_EQ(second_publish.at("data").value("version", 0), 2);
 
@@ -681,6 +691,9 @@ void test_session_io_regression(rpc::RpcDispatcher& dispatcher,
     CHECK_EQ(entry.value("port", std::string()), std::string("in.instructions"));
     CHECK_EQ(entry.value("version", 0), 2);
     CHECK(entry.value("diff", false));
+    CHECK(entry.contains("attachments"));
+    CHECK_EQ(entry.at("attachments").at(0).get<std::string>(),
+             std::string("doc/io-output-2.md"));
     saw_delivery = true;
   }
   CHECK(saw_delivery);
@@ -697,6 +710,10 @@ void test_session_io_regression(rpc::RpcDispatcher& dispatcher,
     }
   }
   CHECK(saw_delivered_value);
+  CHECK(!instructions_after.empty());
+  CHECK(instructions_after.back().contains("attachments"));
+  CHECK_EQ(instructions_after.back().at("attachments").at(0).get<std::string>(),
+           std::string("doc/io-output-2.md"));
 
   const json second_output = result_of(
       client.call("session.output", {{"sessionId", producer_id}}));

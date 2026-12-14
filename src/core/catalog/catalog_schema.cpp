@@ -12,16 +12,58 @@ namespace {
 
 bool is_https_url(std::string_view value) {
   static constexpr std::string_view kPrefix = "https://";
-  if (value.size() < kPrefix.size()) {
+  if (value.size() >= kPrefix.size()) {
+    bool matches = true;
+    for (std::size_t i = 0; i < kPrefix.size(); ++i) {
+      if (std::tolower(static_cast<unsigned char>(value[i])) != kPrefix[i]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      return true;
+    }
+  }
+  // Local LLM servers (Ollama, LM Studio, vLLM, ...) usually listen on plain
+  // HTTP on loopback.  Allow only explicit loopback hosts; remote endpoints
+  // still require HTTPS.
+  static constexpr std::string_view kHttpPrefix = "http://";
+  if (value.size() <= kHttpPrefix.size()) {
     return false;
   }
-  for (std::size_t i = 0; i < kPrefix.size(); ++i) {
-    if (std::tolower(static_cast<unsigned char>(value[i])) !=
-        kPrefix[i]) {
+  for (std::size_t i = 0; i < kHttpPrefix.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(value[i])) != kHttpPrefix[i]) {
       return false;
     }
   }
-  return true;
+  std::string_view rest = value.substr(kHttpPrefix.size());
+  const auto at = rest.rfind('@');
+  if (at != std::string_view::npos) {
+    rest = rest.substr(at + 1);
+  }
+  std::string_view host;
+  if (!rest.empty() && rest.front() == '[') {
+    const auto end = rest.find(']');
+    if (end == std::string_view::npos) {
+      return false;
+    }
+    host = rest.substr(1, end - 1);
+  } else {
+    const auto slash = rest.find('/');
+    if (slash != std::string_view::npos) {
+      rest = rest.substr(0, slash);
+    }
+    const auto colon = rest.find(':');
+    host = rest.substr(0, colon);
+  }
+  std::string lowered;
+  lowered.reserve(host.size());
+  for (const char c : host) {
+    lowered.push_back(
+        static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  }
+  return lowered == "127.0.0.1" || lowered == "localhost" ||
+         lowered == "::1";
 }
 
 std::string read_string(const nlohmann::json& node, const char* key,
@@ -323,7 +365,7 @@ std::vector<std::string> validate_catalog(const nlohmann::json& document) {
         }
         if (!is_https_url(url)) {
           errors.emplace_back(prefix + ": endpoints." + key +
-                              " must be an https URL");
+                              " must be an https URL (or a loopback http URL)");
         } else {
           has_https_endpoint = true;
         }
@@ -331,7 +373,8 @@ std::vector<std::string> validate_catalog(const nlohmann::json& document) {
     }
     if (!has_https_endpoint) {
       errors.emplace_back(prefix +
-                          ": endpoints must contain at least one https URL");
+                          ": endpoints must contain at least one https URL "
+                          "(or a loopback http URL)");
     }
 
     if (provider.contains("models")) {
