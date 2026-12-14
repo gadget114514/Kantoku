@@ -402,7 +402,7 @@ std::vector<Path> WorkspaceTrustStore::trusted_workspaces() const {
   if (config_dir_.empty()) {
     return result;
   }
-  const Path path = config_dir_ / "workspaces.json";
+  const Path path = config_dir_ / "workspace-trust.json";
   if (!file_exists(path)) {
     return result;
   }
@@ -473,7 +473,7 @@ bool WorkspaceTrustStore::set_trusted(const Path& workspace, bool trusted) {
   platform::ensure_directory(config_dir_);
   nlohmann::json document;
   document["trustedWorkspaces"] = entries;
-  const Path path = config_dir_ / "workspaces.json";
+  const Path path = config_dir_ / "workspace-trust.json";
   std::ofstream stream(path, std::ios::binary | std::ios::trunc);
   if (!stream) {
     return false;

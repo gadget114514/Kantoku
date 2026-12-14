@@ -31,6 +31,7 @@
 #include "core/harness/harness_registry.h"
 #include "core/llm/model_catalog.h"
 #include "core/llm/provider.h"
+#include "core/mcp/mcp_config.h"
 #include "core/mcp/mcp_manager.h"
 #include "core/mcp/mcp_tools.h"
 #include "core/recall/recall.h"
@@ -390,7 +391,6 @@ std::optional<std::string> handle_gui_async_message(
           {"apiKeySpec", cfg.provider.provider.api_key_spec},
           {"autoTitle", cfg.auto_title},
           {"comfyuiEnabled", cfg.comfyui_enabled},
-          {"trustWorkspace", cfg.trust_workspace},
           {"apiKeyResolved", resolved.has_value() && !resolved->empty()}}}};
     host.post_message(dump_json_safe(response));
     return reply;
@@ -462,10 +462,6 @@ std::optional<std::string> handle_gui_async_message(
           params["comfyuiEnabled"].is_boolean()) {
         doc["comfyuiEnabled"] = params["comfyuiEnabled"].get<bool>();
       }
-      if (params.contains("trustWorkspace") &&
-          params["trustWorkspace"].is_boolean()) {
-        doc["trustWorkspace"] = params["trustWorkspace"].get<bool>();
-      }
 
       std::string write_err;
       if (!kantoku::platform::write_file_atomic(cfg_path, doc.dump(2) + "\n",
@@ -502,7 +498,6 @@ std::optional<std::string> handle_gui_async_message(
         {"apiKeySpec", reloaded.config.provider.provider.api_key_spec},
         {"autoTitle", reloaded.config.auto_title},
         {"comfyuiEnabled", reloaded.config.comfyui_enabled},
-        {"trustWorkspace", reloaded.config.trust_workspace},
         {"apiKeyResolved", resolved.has_value() && !resolved->empty()}};
     host.post_message(dump_json_safe(response));
     return reply;
@@ -1035,7 +1030,9 @@ std::unique_ptr<GuiRuntime> build_gui_runtime(
   }
 
   std::vector<std::string> harness_errors;
-  const bool workspace_trusted = runtime->config.trust_workspace;
+  kantoku::mcp::WorkspaceTrustStore trust_store(
+      kantoku::platform::resolve_config_dir());
+  const bool workspace_trusted = trust_store.is_trusted(workspace);
   runtime->harness_registry = kantoku::harness::HarnessRegistry::load(
       {data_dir, workspace, workspace_trusted}, &harness_errors);
 

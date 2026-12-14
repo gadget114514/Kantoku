@@ -9,6 +9,7 @@
 #include "core/agent/compactor.h"
 #include "core/harness/harness_registry.h"
 #include "core/llm/provider.h"
+#include "core/mcp/mcp_config.h"
 #include "core/mcp/mcp_manager.h"
 #include "core/mcp/mcp_tools.h"
 #include "core/recall/recall.h"
@@ -90,7 +91,10 @@ int run_rpc_mode(const std::string& data_dir_arg,
   agent::AgentConfig config = loaded.ok ? loaded.config
                                         : agent::default_agent_config(data_dir);
   std::string config_error = loaded.ok ? std::string() : loaded.error;
-  const bool workspace_trusted = config.trust_workspace || trust_workspace;
+  const bool workspace_trusted =
+      trust_workspace ||
+      mcp::WorkspaceTrustStore(platform::resolve_config_dir())
+          .is_trusted(workspace);
 
   std::vector<std::string> harness_errors;
   harness::HarnessRegistry harness_registry = harness::HarnessRegistry::load(

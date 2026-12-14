@@ -563,6 +563,8 @@ export default {
   "settings.proxy.mode.anthropic": "Anthropic 互換 (/v1/messages)",
   "settings.proxy.bind": "ローカルエンドポイント (127.0.0.1 のみ)",
   "settings.proxy.stats": "リクエスト: {total} (成功: {ok}, 失敗: {failed}, フォールバック: {fallbacks}){last}{error}",
-  "settings.trustWorkspace": "ワークスペース内の MCP サーバーとハーネス上書きを信頼する",
-  "settings.trustWorkspace.hint": "現在のワークスペースの .kantoku/mcp.json と .kantoku/harnesses/*.json を読み込みます。既定はオフで、再起動またはワークスペース切替時に反映されます。",
+  "workspace.trust": "このワークスペースを信頼",
+  "workspace.untrust": "このワークスペースの信頼を解除",
+  "workspace.trusted": "信頼済み",
+  "workspace.trust.updated": "ワークスペースの信頼設定を更新しました。反映にはワークスペース切替または再起動が必要です。",
 };

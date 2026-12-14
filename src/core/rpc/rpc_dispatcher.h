@@ -181,6 +181,9 @@ class RpcDispatcher {
   nlohmann::json workspace_status(const nlohmann::json& params);
   nlohmann::json workspace_graph(const nlohmann::json& params);
   nlohmann::json workspace_list(const nlohmann::json& params);
+  nlohmann::json workspace_trust_get(const nlohmann::json& params);
+  nlohmann::json workspace_trust_set(const nlohmann::json& params);
+  nlohmann::json workspace_trust_list(const nlohmann::json& params);
   nlohmann::json workspace_pin(const nlohmann::json& params);
 
   nlohmann::json memory_query(const nlohmann::json& params);

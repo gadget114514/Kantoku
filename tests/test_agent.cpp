@@ -287,7 +287,6 @@ void test_role_models_and_config_parse() {
   CHECK_EQ(config.max_turns, 5);
   CHECK_EQ(config.tools.read_max_lines, std::size_t{42});
   CHECK(!config.comfyui_enabled);
-  CHECK(!config.trust_workspace);
   {
     nlohmann::json with_comfy = document;
     with_comfy["comfyuiEnabled"] = true;
@@ -295,14 +294,6 @@ void test_role_models_and_config_parse() {
         kantoku::agent::parse_agent_config(with_comfy, dir, &error);
     CHECK(error.empty());
     CHECK(enabled.comfyui_enabled);
-  }
-  {
-    nlohmann::json trusted = document;
-    trusted["trustWorkspace"] = true;
-    const AgentConfig enabled =
-        kantoku::agent::parse_agent_config(trusted, dir, &error);
-    CHECK(error.empty());
-    CHECK(enabled.trust_workspace);
   }
 
   AgentConfig defaults = kantoku::agent::default_agent_config(dir);

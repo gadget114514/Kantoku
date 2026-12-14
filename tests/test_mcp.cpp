@@ -237,6 +237,30 @@ void test_config_loading() {
   CHECK(trust_store.is_trusted(workspace));
   CHECK(trust_store.set_trusted(workspace, false));
   CHECK(!trust_store.is_trusted(workspace));
+
+  // Trust must not overwrite the workspace pin/recent registry, which shares
+  // the config directory.
+  {
+    const fs::path registry_path = user / "workspaces.json";
+    {
+      std::ofstream out(registry_path, std::ios::binary | std::ios::trunc);
+      out << json({{"workspaces",
+                    json::array({{{"path", "C:/pinned"},
+                                  {"pinned", true},
+                                  {"pinOrder", 1}}})}})
+                 .dump(2);
+    }
+    CHECK(trust_store.set_trusted(workspace, true));
+    std::ifstream in(registry_path, std::ios::binary);
+    std::stringstream buffer;
+    buffer << in.rdbuf();
+    const json registry = json::parse(buffer.str(), nullptr, false);
+    CHECK(registry.is_object());
+    CHECK(registry.contains("workspaces"));
+    CHECK_EQ(registry.at("workspaces").size(), std::size_t{1});
+    CHECK(fs::exists(user / "workspace-trust.json"));
+    CHECK(trust_store.is_trusted(workspace));
+  }
 }
 
 void test_projection_and_errors() {

@@ -740,56 +740,119 @@ function syncWorkspacePin() {
   button.disabled = !path;
 }
 
-function openWorkspaceMenu(anchor) {
+let workspaceTrustedPaths = new Set();
+
+function workspacePathKey(path) {
+  return String(path || "")
+    .replace(/\\/g, "/")
+    .replace(/\/+$/, "")
+    .toLowerCase();
+}
+
+function isWorkspaceTrusted(path) {
+  return workspaceTrustedPaths.has(workspacePathKey(path));
+}
+
+async function refreshWorkspaceTrust() {
+  if (!rpc.available) return;
+  const res = await attempt("workspace.trust.list");
+  if (res.ok && Array.isArray(res.value?.trustedWorkspaces)) {
+    workspaceTrustedPaths = new Set(
+      res.value.trustedWorkspaces.map((item) => workspacePathKey(item)),
+    );
+  }
+}
+
+async function setWorkspaceTrust(path, trusted) {
+  try {
+    const res = await call("workspace.trust.set", { path, trusted });
+    if (!res?.ok) {
+      showToast(res?.error || "Failed to update workspace trust", { kind: "error" });
+      return;
+    }
+    await refreshWorkspaceTrust();
+    showToast(
+      t(
+        "workspace.trust.updated",
+        "Workspace trust updated. Switch workspace or restart to apply.",
+      ),
+      { kind: "info", timeout: 6500 },
+    );
+  } catch (error) {
+    showToast(describeError(error), { kind: "error" });
+  }
+}
+
+async function openWorkspaceMenu(anchor) {
+  await refreshWorkspaceTrust();
   const { current, entries } = orderedWorkspaces();
   const items = [
     { heading: t("workspace.heading", "Workspace") },
-    ...entries.map((entry) => ({
-      icon: entry.pinned ? "★" : "•",
-      label: basename(entry.path) || entry.path,
-      detail: entry.path,
-      hint: entry.path === current ? t("workspace.current", "current") : relativeTime(entry.lastOpenedAt),
-      title: entry.pinned
-        ? t("workspace.reorder.title", "{path}\nDrag onto another pinned workspace to reorder").replace("{path}", entry.path)
-        : entry.path,
-      draggable: Boolean(entry.pinned),
-      dragKey: `ws:${entry.path}`,
-      onReorder: (from, to) => {
-        reorderWorkspacePin(from, to);
-        openWorkspaceMenu(anchor);
-      },
-      submenu: [
-        ...(entry.path === current
-          ? []
-          : [
-              {
-                label: t("workspace.open", "Open"),
-                detail: entry.path,
-                onSelect: () => requestWorkspaceSwitch(entry.path),
-              },
-            ]),
-        {
-          label: entry.pinned ? t("workspace.unpin", "Unpin") : t("workspace.pin", "Pin to top"),
-          onSelect: () => {
-            setWorkspacePinned(entry.path, !entry.pinned);
-            openWorkspaceMenu(anchor);
-          },
+    ...entries.map((entry) => {
+      const trusted = isWorkspaceTrusted(entry.path);
+      const hintParts = [
+        entry.path === current
+          ? t("workspace.current", "current")
+          : relativeTime(entry.lastOpenedAt),
+        trusted ? t("workspace.trusted", "trusted") : "",
+      ].filter(Boolean);
+      return {
+        icon: entry.pinned ? "★" : "•",
+        label: basename(entry.path) || entry.path,
+        detail: entry.path,
+        hint: hintParts.join(" · "),
+        title: entry.pinned
+          ? t("workspace.reorder.title", "{path}\nDrag onto another pinned workspace to reorder").replace("{path}", entry.path)
+          : entry.path,
+        draggable: Boolean(entry.pinned),
+        dragKey: `ws:${entry.path}`,
+        onReorder: (from, to) => {
+          reorderWorkspacePin(from, to);
+          openWorkspaceMenu(anchor);
         },
-        ...(entry.path === current
-          ? []
-          : [
-              {
-                label: t("workspace.removeRecent", "Remove from recents"),
-                danger: true,
-                onSelect: () => {
-                  const registry = loadWorkspaceRegistry();
-                  registry.entries = registry.entries.filter((item) => item.path !== entry.path);
-                  saveWorkspaceRegistry(registry);
+        submenu: [
+          ...(entry.path === current
+            ? []
+            : [
+                {
+                  label: t("workspace.open", "Open"),
+                  detail: entry.path,
+                  onSelect: () => requestWorkspaceSwitch(entry.path),
                 },
-              },
-            ]),
-      ],
-    })),
+              ]),
+          {
+            label: entry.pinned ? t("workspace.unpin", "Unpin") : t("workspace.pin", "Pin to top"),
+            onSelect: () => {
+              setWorkspacePinned(entry.path, !entry.pinned);
+              openWorkspaceMenu(anchor);
+            },
+          },
+          {
+            icon: trusted ? "🔓" : "🔒",
+            label: trusted
+              ? t("workspace.untrust", "Stop trusting this workspace")
+              : t("workspace.trust", "Trust this workspace"),
+            onSelect: async () => {
+              await setWorkspaceTrust(entry.path, !trusted);
+              openWorkspaceMenu(anchor);
+            },
+          },
+          ...(entry.path === current
+            ? []
+            : [
+                {
+                  label: t("workspace.removeRecent", "Remove from recents"),
+                  danger: true,
+                  onSelect: () => {
+                    const registry = loadWorkspaceRegistry();
+                    registry.entries = registry.entries.filter((item) => item.path !== entry.path);
+                    saveWorkspaceRegistry(registry);
+                  },
+                },
+              ]),
+        ],
+      };
+    }),
     "separator",
     {
       icon: "＋",
@@ -4028,17 +4091,6 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       "Exposes the comfyui tool for the native ComfyUI API. Off by default.",
     ),
   );
-  const chkTrustWorkspace = mkCheck(
-    t(
-      "settings.trustWorkspace",
-      "Trust workspace-local MCP servers and harness overrides",
-    ),
-    current.trustWorkspace === true,
-    t(
-      "settings.trustWorkspace.hint",
-      "Loads .kantoku/mcp.json and .kantoku/harnesses/*.json from the current workspace. Off by default; apply on restart or workspace switch.",
-    ),
-  );
   const chkFolders = mkCheck("Session folders ([Session folders])", autoCfg.includeWorkspaceFolders);
   const chkMode = mkCheck("Session harness & Design writable folder ([Session harness])", autoCfg.includeMode);
   const chkAttach = mkCheck("Attached file paths ([Attached files])", autoCfg.includeAttachments);
@@ -5615,7 +5667,6 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     { class: "modal-form", hidden: true },
     h("div", { class: "field" }, h("label", { class: "field-label", text: t("settings.language", "UI Language") }), langSelect),
     chkComfyui.node,
-    chkTrustWorkspace.node,
     h(
       "div",
       { class: "field" },
@@ -5741,7 +5792,6 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
               apiKeyInput: keyInput.value.trim(),
               autoTitle: chkAutoTitle.input.checked,
               comfyuiEnabled: chkComfyui.input.checked,
-              trustWorkspace: chkTrustWorkspace.input.checked,
             });
             state.providerConfig = saved;
             if (state.workspace) {

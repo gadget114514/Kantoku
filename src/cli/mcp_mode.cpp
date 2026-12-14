@@ -8,7 +8,6 @@
 #include <utility>
 #include <vector>
 
-#include "core/agent/agent_config.h"
 #include "core/mcp/mcp_manager.h"
 #include "core/mcp/mcp_server.h"
 #include "core/rpc/rpc_dispatcher.h"
@@ -25,12 +24,6 @@ namespace {
 namespace mcp = kantoku::mcp;
 namespace platform = kantoku::platform;
 namespace rpc = kantoku::rpc;
-namespace agent = kantoku::agent;
-
-bool workspace_trusted_for(const std::filesystem::path& data_dir) {
-  const auto loaded = agent::load_agent_config(data_dir);
-  return loaded.ok && loaded.config.trust_workspace;
-}
 
 std::filesystem::path resolve_data_dir(const std::string& explicit_data_dir,
                                        const std::string& workspace_arg) {
@@ -109,7 +102,7 @@ int run_mcp_list(const std::string& data_dir_arg,
   mcp_options.user_config_dir = platform::resolve_config_dir();
   mcp_options.workspace = workspace;
   mcp_options.data_dir = data_dir;
-  mcp_options.workspace_trusted = workspace_trusted_for(data_dir);
+  mcp_options.workspace_trusted = false;  // WorkspaceTrustStore decides
   mcp::McpManager manager(mcp_options);
 
   const auto servers = manager.statuses();
@@ -145,7 +138,7 @@ int run_mcp_enable(const std::string& data_dir_arg,
   mcp_options.user_config_dir = platform::resolve_config_dir();
   mcp_options.workspace = workspace;
   mcp_options.data_dir = data_dir;
-  mcp_options.workspace_trusted = workspace_trusted_for(data_dir);
+  mcp_options.workspace_trusted = false;  // WorkspaceTrustStore decides
   mcp::McpManager manager(mcp_options);
 
   std::string error;
@@ -185,7 +178,7 @@ int run_mcp_register(const std::string& data_dir_arg,
   mcp_options.user_config_dir = platform::resolve_config_dir();
   mcp_options.workspace = workspace;
   mcp_options.data_dir = data_dir;
-  mcp_options.workspace_trusted = workspace_trusted_for(data_dir);
+  mcp_options.workspace_trusted = false;  // WorkspaceTrustStore decides
   mcp::McpManager manager(mcp_options);
 
   nlohmann::json spec = nlohmann::json::object();

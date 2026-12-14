@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "core/exec/json_utf8.h"
+#include "core/mcp/mcp_config.h"
 #include "core/mcp/mcp_manager.h"
 #include "core/recall/recall.h"
 #include "core/rpc/rpc_catalog.h"
@@ -813,6 +814,15 @@ void RpcDispatcher::register_methods() {
                   [this](const auto& p) { return workspace_list(p); });
   register_method("workspace.pin",
                   [this](const auto& p) { return workspace_pin(p); });
+  register_method("workspace.trust.get", [this](const auto& p) {
+    return workspace_trust_get(p);
+  });
+  register_method("workspace.trust.set", [this](const auto& p) {
+    return workspace_trust_set(p);
+  });
+  register_method("workspace.trust.list", [this](const auto& p) {
+    return workspace_trust_list(p);
+  });
 
   // memory.*
   register_method("memory.query",
@@ -3399,6 +3409,52 @@ nlohmann::json RpcDispatcher::workspace_pin(const nlohmann::json& params) {
           {"path", path},
           {"pinned", pinned},
           {"workspaces", std::move(entries)}};
+}
+
+nlohmann::json RpcDispatcher::workspace_trust_get(
+    const nlohmann::json& params) {
+  std::filesystem::path path = options_.workspace;
+  const std::string raw = param_string(params, "path");
+  if (!raw.empty()) {
+    path = platform::path_from_utf8(raw);
+  }
+  mcp::WorkspaceTrustStore store(platform::resolve_config_dir());
+  return {{"ok", true},
+          {"path", platform::path_to_utf8(path)},
+          {"trusted", store.is_trusted(path)}};
+}
+
+nlohmann::json RpcDispatcher::workspace_trust_set(
+    const nlohmann::json& params) {
+  std::filesystem::path path = options_.workspace;
+  const std::string raw = param_string(params, "path");
+  if (!raw.empty()) {
+    path = platform::path_from_utf8(raw);
+  }
+  if (path.empty()) {
+    fail(ErrorCode::InvalidParams,
+         "workspace.trust.set requires a workspace path");
+  }
+  const bool trusted = param_bool(params, "trusted", true);
+  mcp::WorkspaceTrustStore store(platform::resolve_config_dir());
+  if (!store.set_trusted(path, trusted)) {
+    fail(ErrorCode::InternalError, "failed to update the workspace trust list");
+  }
+  return {{"ok", true},
+          {"path", platform::path_to_utf8(path)},
+          {"trusted", trusted},
+          {"requiresReload", true}};
+}
+
+nlohmann::json RpcDispatcher::workspace_trust_list(
+    const nlohmann::json& params) {
+  (void)params;
+  mcp::WorkspaceTrustStore store(platform::resolve_config_dir());
+  nlohmann::json paths = nlohmann::json::array();
+  for (const auto& path : store.trusted_workspaces()) {
+    paths.push_back(platform::path_to_utf8(path));
+  }
+  return {{"ok", true}, {"trustedWorkspaces", std::move(paths)}};
 }
 
 nlohmann::json RpcDispatcher::memory_query(const nlohmann::json& params) {

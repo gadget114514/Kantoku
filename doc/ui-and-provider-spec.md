@@ -61,7 +61,9 @@
 - **タブ 3：File Permissions（全体設定）**
   - ワークスペース全体に対する読み取り・書き込み・拒否フォルダを遅延ロード式ツリービューで設定し、`gui-state.json`（`globalPermissions`）へ保存する。
 - **Display タブ**
-  - UI 言語、チャット表示、ComfyUI ツールの有効化、および **ワークスペース内の MCP サーバー／ハーネス上書きを信頼するか**（`config.json` の `trustWorkspace`、既定オフ）を設定する。信頼は再起動またはワークスペース切り替え時に反映される。
+  - UI 言語、チャット表示、ComfyUI ツールの有効化を設定する。
+- **ワークスペース単位の信頼**
+  - トップバーのワークスペースメニューから、ワークスペースごとに「このワークスペースを信頼」／「信頼を解除」を切り替える。信頼状態はユーザー設定ディレクトリの `workspace-trust.json` に保存され、信頼したワークスペースのみ `.kantoku/mcp.json` と `.kantoku/harnesses/*.json` を読み込む。反映にはワークスペース切替または再起動が必要。
 - **プロジェクト設定（Project Settings…）**
   - 左ペインのプロジェクトメニューから `Project Settings…` を開き、プロジェクト単位のタイトルとフォルダ単位 Read/Write/Deny 権限を `gui-state.json`（`projectSettings`）へ保存する。
 
