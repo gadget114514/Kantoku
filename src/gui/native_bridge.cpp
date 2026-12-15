@@ -11,7 +11,7 @@ namespace kantoku::gui {
 namespace {
 // Enough workers that a long `agent.prompt` never blocks UI requests such as
 // `agent.steer`, `session.read` or `approval.decide`.
-constexpr std::size_t kWorkerCount = 4;
+constexpr std::size_t kWorkerCount = 8;
 }  // namespace
 
 NativeBridge::NativeBridge(rpc::RpcDispatcher& dispatcher, HWND target,
@@ -51,10 +51,23 @@ void NativeBridge::stop() {
   }
   dispatcher_.request_stop();
   if (auto* agent = dispatcher_.agent_service()) {
-    const std::string active_session =
-        agent->status().value("sessionId", std::string());
-    std::string cancel_error;
-    agent->cancel(active_session, &cancel_error);
+    const nlohmann::json status = agent->status();
+    if (status.contains("activeRuns") && status.at("activeRuns").is_array()) {
+      for (const auto& run : status.at("activeRuns")) {
+        const std::string active_session =
+            run.value("sessionId", std::string());
+        if (active_session.empty()) {
+          continue;
+        }
+        std::string cancel_error;
+        agent->cancel(active_session, &cancel_error);
+      }
+    } else {
+      const std::string active_session =
+          status.value("sessionId", std::string());
+      std::string cancel_error;
+      agent->cancel(active_session, &cancel_error);
+    }
   }
   wakeup_.notify_all();
   for (auto& worker : workers_) {

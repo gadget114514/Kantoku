@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
@@ -6,9 +8,12 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -2308,6 +2313,181 @@ void test_full_jsonl_run() {
   CHECK(events >= 2);  // session.created + server.shutdown
 }
 
+// Provider that blocks every stream until the test releases the gate. Used to
+// verify that two different sessions can run concurrently while the same
+// session rejects a second parallel prompt.
+class ConcurrentGateProvider final : public llm::ILlmProvider {
+ public:
+  llm::ProviderKind kind() const override { return llm::ProviderKind::OpenAi; }
+
+  llm::StreamResult stream(const llm::LlmRequest& request,
+                           const llm::EventCallback& on_event,
+                           const llm::AbortPredicate& is_cancelled) override {
+    (void)is_cancelled;
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      entered_.insert(request.session_id);
+      ++active_;
+      max_active_ = std::max(max_active_, active_);
+      cv_.notify_all();
+      cv_.wait_for(lock, std::chrono::seconds(10),
+                   [this] { return release_; });
+      --active_;
+    }
+    if (on_event) {
+      on_event(llm::LlmEvent::make_text("reply:" + request.session_id));
+      on_event(llm::LlmEvent::make_done());
+    }
+    llm::StreamResult result;
+    result.status = llm::StreamStatus::Completed;
+    return result;
+  }
+
+  bool wait_for_entered(std::size_t count) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::seconds(5),
+                        [this, count] { return entered_.size() >= count; });
+  }
+
+  void release() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      release_ = true;
+    }
+    cv_.notify_all();
+  }
+
+  int max_active() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return max_active_;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::set<std::string> entered_;
+  bool release_ = false;
+  int active_ = 0;
+  int max_active_ = 0;
+};
+
+void test_agent_concurrent_sessions() {
+  Workspace ws = make_workspace("agent_concurrent");
+  const auto session_a =
+      kantoku::session::Session::create_in(ws.data_dir, "Session A");
+  const auto session_b =
+      kantoku::session::Session::create_in(ws.data_dir, "Session B");
+  const std::string id_a = session_a.header().id;
+  const std::string id_b = session_b.header().id;
+  CHECK(!id_a.empty());
+  CHECK(!id_b.empty());
+
+  auto provider = std::make_shared<ConcurrentGateProvider>();
+  rpc::SessionAgentServiceOptions options;
+  options.data_dir = ws.data_dir;
+  options.workspace = ws.workspace;
+  options.provider = provider;
+  options.config = agent::default_agent_config(ws.data_dir);
+  options.config.provider.model = "mock-model";
+  options.system_prefix = "";
+  rpc::SessionAgentService service(std::move(options));
+
+  struct Outcome {
+    json response;
+    std::string error;
+  };
+  Outcome out_a;
+  Outcome out_b;
+  rpc::AgentPromptRequest req_a;
+  req_a.session_id = id_a;
+  req_a.prompt = "work on A";
+  rpc::AgentPromptRequest req_b;
+  req_b.session_id = id_b;
+  req_b.prompt = "work on B";
+
+  std::thread thread_a([&] {
+    out_a.response = service.prompt(req_a, {}, &out_a.error);
+  });
+  std::thread thread_b([&] {
+    out_b.response = service.prompt(req_b, {}, &out_b.error);
+  });
+
+  CHECK(provider->wait_for_entered(2));
+  const json active_status = service.status();
+  CHECK(active_status.value("running", false));
+  const json active_runs = active_status.value("activeRuns", json::array());
+  CHECK(active_runs.is_array());
+  CHECK_EQ(active_runs.size(), std::size_t(2));
+  bool saw_a = false;
+  bool saw_b = false;
+  for (const auto& run : active_runs) {
+    const std::string sid = run.value("sessionId", std::string());
+    if (sid == id_a) saw_a = true;
+    if (sid == id_b) saw_b = true;
+    CHECK(!run.value("runId", std::string()).empty());
+  }
+  CHECK(saw_a);
+  CHECK(saw_b);
+
+  // A second prompt for a session that is already running is still rejected.
+  rpc::AgentPromptRequest duplicate = req_a;
+  duplicate.prompt = "parallel duplicate on A";
+  std::string duplicate_error;
+  const json duplicate_result =
+      service.prompt(duplicate, {}, &duplicate_error);
+  CHECK(duplicate_result.is_null());
+  CHECK(duplicate_error.find("already has an active agent run") !=
+        std::string::npos);
+
+  // Steering targets the run of the requested session; unknown sessions fail.
+  std::string steer_error;
+  CHECK(!service.steer("sess_does_not_exist", "nope", &steer_error));
+  CHECK(!steer_error.empty());
+
+  provider->release();
+  thread_a.join();
+  thread_b.join();
+
+  CHECK(out_a.error.empty());
+  CHECK(out_b.error.empty());
+  CHECK(out_a.response.is_object());
+  CHECK(out_b.response.is_object());
+  CHECK(out_a.response.value("status", std::string()) == "completed");
+  CHECK(out_b.response.value("status", std::string()) == "completed");
+  CHECK(out_a.response.value("text", std::string()) == "reply:" + id_a);
+  CHECK(out_b.response.value("text", std::string()) == "reply:" + id_b);
+  CHECK_EQ(provider->max_active(), 2);
+
+  const json finished_status = service.status();
+  CHECK(!finished_status.value("running", true));
+  CHECK(finished_status.at("activeRuns").empty());
+
+  const auto saved_a = kantoku::session::Session::load(
+      rpc::find_session_file(ws.data_dir, id_a));
+  const auto saved_b = kantoku::session::Session::load(
+      rpc::find_session_file(ws.data_dir, id_b));
+  CHECK(saved_a.has_value());
+  CHECK(saved_b.has_value());
+  const auto has_reply = [](const kantoku::session::Session& saved,
+                            const std::string& reply) {
+    for (const auto& entry : saved.entries()) {
+      if (entry.value.value("type", std::string()) != "message") continue;
+      if (entry.value.value("role", std::string()) != "assistant") continue;
+      const auto& content = entry.value.at("content");
+      if (content.is_string() && content.get<std::string>() == reply) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (saved_a.has_value()) {
+    CHECK(has_reply(*saved_a, "reply:" + id_a));
+  }
+  if (saved_b.has_value()) {
+    CHECK(has_reply(*saved_b, "reply:" + id_b));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2343,6 +2523,7 @@ int main() {
   test_secrets_migration_rpc();
   test_provider_list_collision();
   test_agent_prompt_catalog_provider();
+  test_agent_concurrent_sessions();
   test_topic_shift_rpc();
 
   const int failures = kantoku_test::failures();

@@ -121,7 +121,9 @@ struct SessionAgentServiceOptions {
 
 // Agent service backed by the real AgentLoop: loads the session from disk,
 // runs one prompt, streams AgentEvents as RPC events and saves the session.
-// At most one prompt runs at a time; steer / follow_up / cancel target it.
+// Prompts from different sessions run independently and concurrently; at most
+// one prompt per session may be in flight, and steer / follow_up / cancel
+// target the run belonging to the given session.
 class SessionAgentService final : public IAgentService {
  public:
   explicit SessionAgentService(SessionAgentServiceOptions options);
@@ -148,13 +150,19 @@ class SessionAgentService final : public IAgentService {
       const std::string& session_id, std::string* error) const;
 
   SessionAgentServiceOptions options_;
+  struct ActiveRun {
+    std::shared_ptr<agent::AgentLoop> loop;
+    std::string run_id;
+    // Uncommitted assistant text of the current LLM step. Lets a reloaded page
+    // resume the in-flight stream without duplicating persisted messages.
+    std::string partial_text;
+  };
+
   mutable std::mutex mutex_;
-  std::shared_ptr<agent::AgentLoop> active_;
-  std::string active_session_;
-  std::string active_run_;
-  // Uncommitted assistant text of the current LLM step. Lets a reloaded page
-  // resume the in-flight stream without duplicating persisted messages.
-  std::string partial_text_;
+  std::map<std::string, ActiveRun> active_runs_;
+  // Session of the most recently started run, used for the legacy top-level
+  // status fields while `activeRuns` carries every concurrent run.
+  std::string latest_active_session_;
   int runs_ = 0;
   // Absolute user-turn count until which topic-shift proposals are suppressed
   // for a session (set when the user rejects a proposal).

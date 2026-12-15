@@ -160,13 +160,14 @@ const state = {
 };
 
 let jumpCursor = 0;
-let sending = false;
-let sendingSessionId = "";
-let interruptPending = false;
-let interruptRequested = false;
+// Agent runs are tracked per session so independent sessions can be prompted
+// and streamed at the same time.
+const sendingSessions = new Set();
+const interruptPendingSessions = new Set();
+const interruptRequestedSessions = new Set();
 let queueing = false;
 let autoCreatingSession = false;
-let lastRunningSessionId = "";
+let lastRunningSessionKey = "";
 let docsFiles = [];
 let docsLoaded = false;
 let docsActiveContent = "";
@@ -1051,7 +1052,7 @@ async function refreshWorkspaceData({ reloadActive = false } = {}) {
   else state.mcp = { available: false, servers: [], error: describeError(mcp.error) };
   if (usage.ok) state.usage = usage.value;
   if (approvals.ok) state.approvals = approvals.value.pending || [];
-  if (agent.ok) state.agentStatus = agent.value;
+  if (agent.ok) applyAgentStatus(agent.value);
   if (memory.ok) state.memoryHits = memory.value.fragments || [];
   if (skills.ok) state.skills = skills.value.skills || [];
   if (harnesses.ok) {
@@ -1165,18 +1166,20 @@ async function selectSession(id, { seen = true } = {}) {
   renderHeader();
   renderSessions();
   await loadActiveSession({ seen });
+  await resumeLiveStream();
   renderAll();
 }
 
-async function reloadActiveSessionEntries() {
-  if (!state.activeSessionId) return;
+async function reloadActiveSessionEntries(
+  sessionId = state.activeSessionId,
+) {
+  const id = sessionId;
+  if (!id) return;
   const [read, detail] = await Promise.all([
-    attempt("session.read", {
-      sessionId: state.activeSessionId,
-      limit: 0,
-    }),
-    attempt("session.get", { sessionId: state.activeSessionId }),
+    attempt("session.read", { sessionId: id, limit: 0 }),
+    attempt("session.get", { sessionId: id }),
   ]);
+  if (state.activeSessionId !== id) return;
   if (detail.ok) {
     state.activeSession = detail.value;
     renderHeader();
@@ -1184,7 +1187,7 @@ async function reloadActiveSessionEntries() {
   if (!read.ok) return;
   const entries = read.value.entries || [];
   chat.loadSession({
-    sessionId: state.activeSessionId,
+    sessionId: id,
     header: state.activeSession?.session || null,
     entries,
     escalations: state.escalations.filter((item) => !item.answered),
@@ -1757,7 +1760,7 @@ function activeProjectTitle() {
 function renderSessions() {
   sessionsView.render(state.leftTree, {
     activeSessionId: state.activeSessionId,
-    runningSessionId: runningAgentSessionId(),
+    runningSessionIds: activeRunningSessionIds(),
   });
 }
 
@@ -1906,8 +1909,8 @@ function renderBadges() {
   $("new-session-button").disabled = !rpc.available;
   $("send-button").disabled =
     (!state.activeSessionId && (!canAutoCreateSession() || autoCreatingSession)) ||
-    isAnyRunInProgress();
-  $("send-button").textContent = sending ? "Sending…" : "Send";
+    isActiveRunInProgress();
+  $("send-button").textContent = isActiveRunInProgress() ? "Sending…" : "Send";
   $("steer-button").disabled = !state.activeSessionId;
   const queueButton = $("queue-button");
   if (queueButton) {
@@ -1918,28 +1921,102 @@ function renderBadges() {
   renderActivity();
 }
 
+// Normalizes the server's agent.status payload. `activeRuns` lists every
+// concurrent session run; top-level sessionId/runId/partialText mirror the
+// most recent one for older callers.
+function normalizeAgentStatus(status) {
+  const value = status && typeof status === "object" ? { ...status } : {};
+  const runs = [];
+  const seen = new Set();
+  const addRun = (run) => {
+    const sessionId = String(run?.sessionId || "");
+    if (!sessionId || seen.has(sessionId)) return;
+    seen.add(sessionId);
+    runs.push({
+      sessionId,
+      runId: String(run?.runId || ""),
+      partialText: String(run?.partialText || ""),
+    });
+  };
+  if (Array.isArray(value.activeRuns)) {
+    for (const run of value.activeRuns) addRun(run);
+  }
+  if (value.running && value.sessionId) {
+    addRun({
+      sessionId: value.sessionId,
+      runId: value.runId || "",
+      partialText: value.partialText || "",
+    });
+  }
+  const primary = runs[runs.length - 1] || null;
+  value.activeRuns = runs;
+  value.running = runs.length > 0;
+  value.sessionId = primary?.sessionId || "";
+  value.runId = primary?.runId || "";
+  value.partialText = primary?.partialText || "";
+  return value;
+}
+
+function applyAgentStatus(status) {
+  state.agentStatus = normalizeAgentStatus(status);
+}
+
+function updateAgentRunFromEvent(type, sessionId, params = {}) {
+  if (!sessionId || !type.startsWith("agent.")) return;
+  const base = normalizeAgentStatus(state.agentStatus || {});
+  let runs = base.activeRuns.map((run) => ({ ...run }));
+  if (type === "agent.done") {
+    runs = runs.filter((run) => run.sessionId !== sessionId);
+  } else {
+    let run = runs.find((item) => item.sessionId === sessionId);
+    if (!run) {
+      run = { sessionId, runId: String(params.runId || ""), partialText: "" };
+      runs.push(run);
+    } else if (params.runId) {
+      run.runId = String(params.runId);
+    }
+    if (type === "agent.text_delta") {
+      run.partialText += String(params.text ?? "");
+    } else if (type === "agent.step_committed") {
+      run.partialText = "";
+    }
+  }
+  const primary = runs[runs.length - 1] || null;
+  state.agentStatus = {
+    ...base,
+    activeRuns: runs,
+    running: runs.length > 0,
+    sessionId: primary?.sessionId || "",
+    runId: primary?.runId || "",
+    partialText: primary?.partialText || "",
+  };
+}
+
+function activeRunForSession(sessionId) {
+  if (!sessionId) return null;
+  const runs = state.agentStatus?.activeRuns || [];
+  return runs.find((run) => run.sessionId === sessionId) || null;
+}
+
 // A run belongs to the session it was started from; while it is in flight the
-// active session shows a live activity spinner and the Interrupt button.
-function runningAgentSessionId() {
-  if (sending && sendingSessionId) return sendingSessionId;
-  const status = state.agentStatus;
-  if (status?.running) return String(status.sessionId || "");
-  return "";
+// active session shows a live activity spinner and the Interrupt button, while
+// other sessions stay independently sendable.
+function isSessionRunInProgress(sessionId) {
+  if (!sessionId) return false;
+  if (sendingSessions.has(sessionId)) return true;
+  return Boolean(activeRunForSession(sessionId));
+}
+
+function activeRunningSessionIds() {
+  const ids = new Set(sendingSessions);
+  for (const run of state.agentStatus?.activeRuns || []) {
+    ids.add(run.sessionId);
+  }
+  return ids;
 }
 
 function isActiveRunInProgress() {
-  if (!state.activeSessionId) return false;
-  if (sending && (!sendingSessionId || sendingSessionId === state.activeSessionId)) {
-    return true;
-  }
-  const status = state.agentStatus;
-  if (!status?.running) return false;
-  return !status.sessionId || status.sessionId === state.activeSessionId;
-}
-
-function isAnyRunInProgress() {
-  if (sending) return true;
-  return Boolean(state.agentStatus?.running);
+  return isSessionRunInProgress(state.activeSessionId);
 }
 
 function renderActivity() {
@@ -1987,10 +2064,12 @@ function renderActivity() {
 
   const interrupt = $("interrupt-button");
   if (interrupt) {
+    const activeId = state.activeSessionId;
+    const requested = interruptRequestedSessions.has(activeId);
     interrupt.hidden = !running;
-    interrupt.disabled = !running || interruptPending;
-    interrupt.classList.toggle("armed", interruptRequested);
-    interrupt.title = interruptRequested
+    interrupt.disabled = !running || interruptPendingSessions.has(activeId);
+    interrupt.classList.toggle("armed", requested);
+    interrupt.title = requested
       ? t("composer.interrupt.pending", "Interrupt already requested — waiting for the agent to stop")
       : t("composer.interrupt.title", "Stop the current LLM turn (agent.cancel)");
   }
@@ -2004,38 +2083,41 @@ function renderActivity() {
     );
   }
 
-  const runningId = runningAgentSessionId();
-  if (runningId !== lastRunningSessionId) {
-    lastRunningSessionId = runningId;
+  const runningKey = [...activeRunningSessionIds()].sort().join(",");
+  if (runningKey !== lastRunningSessionKey) {
+    lastRunningSessionKey = runningKey;
     renderSessions();
   }
 }
 
 async function interruptActiveRun() {
-  if (!state.activeSessionId || interruptPending) return;
-  if (!isActiveRunInProgress()) {
+  const sessionId = state.activeSessionId;
+  if (!sessionId || interruptPendingSessions.has(sessionId)) return;
+  if (!isSessionRunInProgress(sessionId)) {
     showToast(t("composer.interrupt.idle", "Nothing is running in this session"), {
       kind: "info",
     });
     return;
   }
-  interruptPending = true;
+  interruptPendingSessions.add(sessionId);
   renderActivity();
   try {
-    await call("agent.cancel", { sessionId: state.activeSessionId });
-    interruptRequested = true;
-    chat.appendNoticeEvent({
-      name: "interrupt",
-      text: t(
-        "composer.interrupt.notice",
-        "Interrupt requested: the in-flight stream was stopped and the agent will report.",
-      ),
-    });
+    await call("agent.cancel", { sessionId });
+    interruptRequestedSessions.add(sessionId);
+    if (state.activeSessionId === sessionId) {
+      chat.appendNoticeEvent({
+        name: "interrupt",
+        text: t(
+          "composer.interrupt.notice",
+          "Interrupt requested: the in-flight stream was stopped and the agent will report.",
+        ),
+      });
+    }
     showToast(t("composer.interrupt.toast", "Interrupt requested"));
   } catch (error) {
     showToast(describeError(error), { kind: "error" });
   } finally {
-    interruptPending = false;
+    interruptPendingSessions.delete(sessionId);
     renderActivity();
   }
 }
@@ -7345,15 +7427,15 @@ async function submitComposer(mode = "send") {
   }
   if (!state.activeSessionId) return;
 
-  if (queue && !isAnyRunInProgress()) {
+  if (queue && !isActiveRunInProgress()) {
     showToast(t("composer.queue.idle", "Nothing is running to queue behind"), {
       kind: "info",
     });
     return;
   }
-  if (!steer && !queue && isAnyRunInProgress()) {
-    // Enter/Return is intentionally inert while the LLM is thinking.  Use
-    // Add queue or Steer to interact with the running turn.
+  if (!steer && !queue && isActiveRunInProgress()) {
+    // Enter/Return is intentionally inert while this session's LLM is
+    // thinking. Use Add queue or Steer to interact with the running turn.
     return;
   }
   hideSlashMenu();
@@ -7468,9 +7550,8 @@ async function submitComposer(mode = "send") {
       ? `Waiting for ${sessionProviderLabel()}/${pendingModel}…`
       : "Waiting for response…",
   );
-  sending = true;
-  sendingSessionId = sessionId;
-  interruptRequested = false;
+  sendingSessions.add(sessionId);
+  interruptRequestedSessions.delete(sessionId);
   renderBadges();
   let pendingError = null;
   let deliveredNotice = false;
@@ -7546,6 +7627,7 @@ async function submitComposer(mode = "send") {
       pendingError = {
         message: promptResult.error || "Agent run failed",
         detail: promptResult,
+        persisted: true,
       };
     }
   } catch (error) {
@@ -7562,41 +7644,47 @@ async function submitComposer(mode = "send") {
       pendingError = { message: describeError(error), detail: error.data || null };
     }
   } finally {
-    sending = false;
-    sendingSessionId = "";
-    interruptRequested = false;
-    chat.clearPending();
+    const stillActive = state.activeSessionId === sessionId;
+    sendingSessions.delete(sessionId);
+    interruptRequestedSessions.delete(sessionId);
+    if (stillActive) {
+      chat.clearPending();
+    }
     renderBadges();
-    if (!topicShiftProposal) {
-      await reloadActiveSessionEntries();
+    if (stillActive && !topicShiftProposal) {
+      await reloadActiveSessionEntries(sessionId);
     }
     refreshUsageDebounced();
-    if (topicShiftProposal) {
+    if (stillActive && topicShiftProposal) {
       chat.addTopicShiftProposal(topicShiftProposal);
     }
-    if (deliveredNotice) {
+    if (stillActive && deliveredNotice) {
       chat.appendNoticeEvent({
         name: "delivered",
         text: "The agent runtime is not configured in this host; the message was written to the session input port.",
       });
     }
     if (pendingError) {
-      chat.showError(pendingError.message, pendingError.detail);
+      if (stillActive && !pendingError.persisted) {
+        chat.showError(pendingError.message, pendingError.detail);
+      }
       showToast(pendingError.message, { kind: "error" });
     }
   }
 }
 
 async function resolveTopicShiftProposal(proposalId, accept) {
+  const sessionId = state.activeSessionId;
   const pendingModel = sessionModelLabel();
   chat.showPending(
     pendingModel && pendingModel !== "default"
       ? `Waiting for ${sessionProviderLabel()}/${pendingModel}…`
       : "Waiting for response…",
   );
-  sending = true;
-  sendingSessionId = state.activeSessionId;
-  interruptRequested = false;
+  if (sessionId) {
+    sendingSessions.add(sessionId);
+    interruptRequestedSessions.delete(sessionId);
+  }
   renderBadges();
   let pendingError = null;
   let result = null;
@@ -7615,20 +7703,26 @@ async function resolveTopicShiftProposal(proposalId, accept) {
   } catch (error) {
     pendingError = { message: describeError(error), detail: error.data || null };
   } finally {
-    sending = false;
-    sendingSessionId = "";
-    interruptRequested = false;
-    chat.clearPending();
+    const stillActive = state.activeSessionId === sessionId;
+    if (sessionId) {
+      sendingSessions.delete(sessionId);
+      interruptRequestedSessions.delete(sessionId);
+    }
+    if (stillActive) {
+      chat.clearPending();
+    }
     renderBadges();
     if (accept && result?.childSessionId) {
       await refreshSessionsNow();
       await selectSession(result.childSessionId);
-    } else {
-      await reloadActiveSessionEntries();
+    } else if (stillActive) {
+      await reloadActiveSessionEntries(sessionId);
     }
     refreshUsageDebounced();
     if (pendingError) {
-      chat.showError(pendingError.message, pendingError.detail);
+      if (stillActive) {
+        chat.showError(pendingError.message, pendingError.detail);
+      }
       showToast(pendingError.message, { kind: "error" });
     }
   }
@@ -7642,16 +7736,27 @@ async function resolveTopicShiftProposal(proposalId, accept) {
 // ---------------------------------------------------------------------------
 
 function setupTabs(tabbar, panels, { onActivate = null } = {}) {
-  const buttons = [...tabbar.querySelectorAll("[data-tab]")];
-  let currentTab = buttons[0]?.dataset.tab || Object.keys(panels)[0];
+  const availablePanels = Object.fromEntries(
+    Object.entries(panels).filter(([, panel]) => Boolean(panel)),
+  );
+  const buttons = [...tabbar.querySelectorAll("[data-tab]")].filter(
+    (button) => !button.hidden && Boolean(availablePanels[button.dataset.tab]),
+  );
+  const fallbackTab =
+    buttons[0]?.dataset.tab || Object.keys(availablePanels)[0] || "";
+  let currentTab = fallbackTab;
   const activate = (name) => {
+    // Ignore hidden/removed tabs (for example stale "tasks" UI state).
+    if (!availablePanels[name] || !buttons.some((button) => button.dataset.tab === name)) {
+      name = currentTab && availablePanels[currentTab] ? currentTab : fallbackTab;
+    }
     currentTab = name;
     for (const button of buttons) {
       const selected = button.dataset.tab === name;
       button.classList.toggle("active", selected);
       button.setAttribute("aria-selected", String(selected));
     }
-    for (const [key, panel] of Object.entries(panels)) {
+    for (const [key, panel] of Object.entries(availablePanels)) {
       panel.classList.toggle("hidden", key !== name);
     }
     if (onActivate) onActivate(name);
@@ -7742,19 +7847,15 @@ function handleHarnessChanged(params = {}) {
 function handleAgentEvent(params) {
   const type = String(params.type || "");
   const sessionId = String(params.sessionId || "");
-  if (type === "agent.done") {
-    state.agentStatus = { ...(state.agentStatus || {}), running: false };
-    interruptRequested = false;
-  } else if (type.startsWith("agent.")) {
-    state.agentStatus = {
-      ...(state.agentStatus || {}),
-      running: true,
-      sessionId: sessionId || state.agentStatus?.sessionId || "",
-      runId: String(params.runId || state.agentStatus?.runId || ""),
-    };
+  if (type === "agent.done" && sessionId) {
+    interruptRequestedSessions.delete(sessionId);
+  }
+  if (type === "agent.done" || type.startsWith("agent.")) {
+    updateAgentRunFromEvent(type, sessionId, params);
   }
   if (sessionId && state.activeSessionId && sessionId !== state.activeSessionId) {
-    renderActivity();
+    if (type !== "agent.text_delta") renderBadges();
+    else renderActivity();
     return;
   }
   switch (type) {
@@ -7789,25 +7890,51 @@ function handleAgentEvent(params) {
     default:
       break;
   }
-  renderActivity();
+  if (type !== "agent.text_delta") renderBadges();
+  else renderActivity();
 }
 
 async function resumeLiveStream() {
   if (!rpc.available || !state.activeSessionId) return;
-  const wasRunning = Boolean(state.agentStatus?.running);
+  const activeId = state.activeSessionId;
+  const wasRunning = isSessionRunInProgress(activeId);
   const res = await attempt("agent.status");
   if (!res.ok) return;
-  const status = res.value || {};
-  state.agentStatus = status;
-  const sessionId = String(status.sessionId || "");
-  const text = String(status.partialText || "");
-  if (status.running && sessionId && sessionId === state.activeSessionId && text) {
-    chat.seedStream({ sessionId, runId: String(status.runId || ""), text });
-  } else if (wasRunning && !status.running) {
-    // The turn finished while this page was booting; pull the persisted one.
-    await reloadActiveSessionEntries();
+  applyAgentStatus(res.value || {});
+  if (state.activeSessionId !== activeId) return;
+  const run = activeRunForSession(activeId);
+  const running = isSessionRunInProgress(activeId);
+  if (run) {
+    if (run.partialText) {
+      chat.seedStream({
+        sessionId: activeId,
+        runId: run.runId || "",
+        text: run.partialText,
+      });
+    } else if (!chat.stream && !chat.pendingNode) {
+      const pendingModel = sessionModelLabel();
+      chat.showPending(
+        pendingModel && pendingModel !== "default"
+          ? `Waiting for ${sessionProviderLabel()}/${pendingModel}…`
+          : "Waiting for response…",
+      );
+    }
+  } else if (running) {
+    if (!chat.stream && !chat.pendingNode) {
+      const pendingModel = sessionModelLabel();
+      chat.showPending(
+        pendingModel && pendingModel !== "default"
+          ? `Waiting for ${sessionProviderLabel()}/${pendingModel}…`
+          : "Waiting for response…",
+      );
+    }
+  } else if (wasRunning) {
+    // The turn finished while this page was booting or switching sessions;
+    // pull the persisted transcript.
+    await reloadActiveSessionEntries(activeId);
   }
   renderActivity();
+  renderBadges();
 }
 
 async function refreshLight() {
@@ -7818,7 +7945,7 @@ async function refreshLight() {
   ]);
   if (status.ok) applyWorkspaceStatus(status.value);
   if (usage.ok) state.usage = usage.value;
-  if (agent.ok) state.agentStatus = agent.value;
+  if (agent.ok) applyAgentStatus(agent.value);
   renderHeader();
 }
 
@@ -7941,7 +8068,7 @@ function openSearch() {
   const input = h("input", {
     type: "search",
     class: "text-input search-input",
-    placeholder: "Search sessions, tasks and projects…",
+    placeholder: "Search sessions and projects…",
     "aria-label": "Search",
   });
   const results = h("div", { class: "search-results" });
@@ -7977,7 +8104,7 @@ function openSearch() {
       results.append(
         h("div", {
           class: "empty-hint",
-          text: "Type to filter Sessions, Tasks and Projects.",
+          text: "Type to filter Sessions and Projects.",
         }),
       );
       return;
@@ -7990,16 +8117,6 @@ function openSearch() {
         resultButton("⑂", session.purpose || session.sessionId, session.sessionId, () =>
           selectSession(session.sessionId),
         ),
-      );
-    }
-    for (const task of state.tasks) {
-      const text = `${task.id} ${task.title || ""} ${(task.labels || []).join(" ")}`.toLowerCase();
-      if (!text.includes(query)) continue;
-      matches.push(
-        resultButton("☑", `${task.id} · ${task.title || ""}`, task.status, () => {
-          leftTabs.activate("tasks");
-          tasksView.focusTask(task.id);
-        }),
       );
     }
     for (const project of state.projects) {
@@ -8069,15 +8186,7 @@ function setupShortcuts() {
     .add("Ctrl+2", "Focus the chat composer", () => $("composer-input").focus())
     .add("Ctrl+3", "Focus the resources / graph pane", () => focusPane("right"))
     .add("Ctrl+Enter", "Add the composer message to the queue", () => submitComposer("queue"))
-    .add("Ctrl+F", "Search sessions, tasks and projects", () => openSearch())
-    .add("Ctrl+Shift+F", "Filter the Tasks list", () => {
-      leftTabs.activate("tasks");
-      $("task-filter").focus();
-    })
-    .add("Ctrl+T", "Create a task", () => {
-      leftTabs.activate("tasks");
-      openTaskForm();
-    })
+    .add("Ctrl+F", "Search sessions and projects", () => openSearch())
     .add("Ctrl+N", "Create a session", () => createSession({ projectId: activeProjectId() }))
     .add("Ctrl+G", "Show the session graph", () => rightTabs.activate("graph"))
     .add("Ctrl+Shift+H", "Cycle the session harness", () => cycleHarness())
@@ -8108,7 +8217,6 @@ async function boot() {
     {
       providers: $("panel-providers"),
       sessions: $("panel-sessions"),
-      tasks: $("panel-tasks"),
     },
     {
       onActivate: (name) => {
@@ -8136,10 +8244,9 @@ async function boot() {
       },
     },
   );
-  // Deep links for previews and debugging: ?tab=tasks, ?tab=graph or ?tab=pty.
+  // Deep links for previews and debugging: ?tab=providers, ?tab=graph or ?tab=pty.
   const requestedTab = new URLSearchParams(window.location.search).get("tab");
   if (requestedTab === "providers") leftTabs.activate("providers");
-  if (requestedTab === "tasks") leftTabs.activate("tasks");
   if (requestedTab === "graph") rightTabs.activate("graph");
   if (requestedTab === "docs") rightTabs.activate("docs");
   if (requestedTab === "pty") rightTabs.activate("pty");
@@ -8250,7 +8357,7 @@ async function boot() {
       event.keyCode !== 229
     ) {
       event.preventDefault();
-      if (isAnyRunInProgress()) return;
+      if (isActiveRunInProgress()) return;
       if (menuOpen) {
         const matches = matchingSlashCommands(input.value);
         const exact = matches.find(

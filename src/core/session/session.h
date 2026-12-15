@@ -148,6 +148,8 @@ class Session {
                                   bool exclude = false);
   std::string append_usage(const nlohmann::json& usage,
                            const std::string& role = {});
+  std::string append_agent_error(const std::string& message,
+                                 const std::string& errorClass = {});
   std::string append_label(const std::string& targetId,
                            const std::string& note = {});
   std::string append_task_link(const std::string& action,

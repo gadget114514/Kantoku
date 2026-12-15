@@ -44,7 +44,10 @@ export class SessionsView {
     this.onReorderPin = onReorderPin;
   }
 
-  render(tree, { activeSessionId = "", runningSessionId = "" } = {}) {
+  render(
+    tree,
+    { activeSessionId = "", runningSessionId = "", runningSessionIds = null } = {},
+  ) {
     this.container.replaceChildren();
     if (!tree || tree.groups.length === 0) {
       this.container.append(
@@ -57,8 +60,15 @@ export class SessionsView {
       );
       return;
     }
+    const running =
+      runningSessionIds instanceof Set
+        ? runningSessionIds
+        : new Set([
+            ...(Array.isArray(runningSessionIds) ? runningSessionIds : []),
+            ...(runningSessionId ? [runningSessionId] : []),
+          ]);
     for (const group of tree.groups) {
-      this.container.append(this.renderGroup(group, activeSessionId, runningSessionId));
+      this.container.append(this.renderGroup(group, activeSessionId, running));
     }
   }
 
@@ -68,7 +78,7 @@ export class SessionsView {
       .forEach((node) => node.classList.remove("drop-target", "pin-drop"));
   }
 
-  renderGroup(group, activeSessionId, runningSessionId = "") {
+  renderGroup(group, activeSessionId, runningSessionIds = new Set()) {
     const section = h("section", {
       class: `project-group${group.unclassified ? " unclassified" : ""}`,
       dataset: { projectId: group.id },
@@ -251,13 +261,17 @@ export class SessionsView {
         );
       }
       for (const session of group.sessions) {
-        this.appendSessionNode(section, session, activeSessionId, runningSessionId);
+        this.appendSessionNode(section, session, activeSessionId, runningSessionIds);
       }
     }
     return section;
   }
 
-  appendSessionNode(section, session, activeSessionId, runningSessionId = "") {
+  appendSessionNode(section, session, activeSessionId, runningSessionIds = new Set()) {
+    const isRunning =
+      runningSessionIds instanceof Set
+        ? runningSessionIds.has(session.id)
+        : runningSessionIds === session.id;
     const row = h("div", {
       class: `session-row${session.id === activeSessionId ? " active" : ""}`,
       draggable: "true",
@@ -291,12 +305,11 @@ export class SessionsView {
       caret,
       h("span", {
         class: `status-dot ${session.kind}${
-          session.id === runningSessionId ? " agent-running" : ""
+          isRunning ? " agent-running" : ""
         }`,
-        title:
-          session.id === runningSessionId
-            ? t("sessions.session.agentRunning", "Agent is running in this session")
-            : sessionStatusTitle(session),
+        title: isRunning
+          ? t("sessions.session.agentRunning", "Agent is running in this session")
+          : sessionStatusTitle(session),
         text: session.symbol,
       }),
       h("span", { class: "session-title", text: session.title }),

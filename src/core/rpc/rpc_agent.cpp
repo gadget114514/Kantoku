@@ -223,6 +223,13 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
     *target_error = "sessionId is required";
     return nullptr;
   }
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (active_runs_.count(request.session_id) > 0) {
+      *target_error = "this session already has an active agent run";
+      return nullptr;
+    }
+  }
   std::shared_ptr<llm::ILlmProvider> effective_provider;
   agent::AgentConfig effective_config;
   {
@@ -500,18 +507,19 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
   std::string run_id;
   {
     std::lock_guard<std::mutex> guard(mutex_);
-    if (active_ != nullptr) {
-      *target_error = "another agent run is active";
+    if (active_runs_.count(request.session_id) > 0) {
+      *target_error = "this session already has an active agent run";
       return nullptr;
     }
-    active_ = loop;
-    active_session_ = request.session_id;
     ++runs_;
-    active_run_ = request.run_id.empty()
-                      ? "run-" + std::to_string(runs_)
-                      : request.run_id;
-    partial_text_.clear();
-    run_id = active_run_;
+    ActiveRun active;
+    active.loop = loop;
+    active.run_id = request.run_id.empty()
+                        ? "run-" + std::to_string(runs_)
+                        : request.run_id;
+    run_id = active.run_id;
+    active_runs_.emplace(request.session_id, std::move(active));
+    latest_active_session_ = request.session_id;
   }
 
   const std::string session_id = request.session_id;
@@ -524,28 +532,35 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
     on_event(type, std::move(params));
   };
 
-  // Clears the active-run registration even if the loop throws.
+  // Clears this session's active-run registration even if the loop throws.
   struct ActiveRunGuard {
     SessionAgentService* service;
+    std::string session_id;
     ~ActiveRunGuard() {
       std::lock_guard<std::mutex> guard(service->mutex_);
-      service->active_.reset();
-      service->active_session_.clear();
-      service->active_run_.clear();
-      service->partial_text_.clear();
+      service->active_runs_.erase(session_id);
+      if (service->latest_active_session_ == session_id) {
+        service->latest_active_session_ =
+            service->active_runs_.empty()
+                ? std::string()
+                : service->active_runs_.begin()->first;
+      }
     }
   };
 
   agent::AgentRunResult result;
   {
-    ActiveRunGuard guard{this};
+    ActiveRunGuard guard{this, session_id};
     result = loop->run(request.prompt, [&](const agent::AgentEvent& event) {
       nlohmann::json params = nlohmann::json::object();
       switch (event.type) {
         case agent::AgentEventType::TextDelta:
           {
             std::lock_guard<std::mutex> guard(mutex_);
-            partial_text_ += event.text;
+            const auto active = active_runs_.find(session_id);
+            if (active != active_runs_.end()) {
+              active->second.partial_text += event.text;
+            }
           }
           params["text"] = event.text;
           break;
@@ -575,7 +590,10 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
         case agent::AgentEventType::StepCommitted:
           {
             std::lock_guard<std::mutex> guard(mutex_);
-            partial_text_.clear();
+            const auto active = active_runs_.find(session_id);
+            if (active != active_runs_.end()) {
+              active->second.partial_text.clear();
+            }
           }
           break;
       }
@@ -638,7 +656,7 @@ bool SessionAgentService::check_topic_shift(
     std::lock_guard<std::mutex> guard(mutex_);
     provider = options_.provider;
     config = options_.config;
-    run_active = active_ != nullptr;
+    run_active = active_runs_.count(request.session_id) > 0;
     const auto cooldown = topic_cooldown_until_.find(request.session_id);
     if (cooldown != topic_cooldown_until_.end()) {
       cooldown_until = cooldown->second;
@@ -733,19 +751,29 @@ void SessionAgentService::note_topic_shift_rejected(
 std::shared_ptr<agent::AgentLoop> SessionAgentService::active_loop(
     const std::string& session_id, std::string* error) const {
   std::lock_guard<std::mutex> guard(mutex_);
-  if (active_ == nullptr) {
+  if (active_runs_.empty()) {
     if (error != nullptr) {
       *error = "no active agent run";
     }
     return nullptr;
   }
-  if (!session_id.empty() && session_id != active_session_) {
+  if (session_id.empty()) {
+    if (active_runs_.size() == 1) {
+      return active_runs_.begin()->second.loop;
+    }
     if (error != nullptr) {
-      *error = "the active agent run belongs to " + active_session_;
+      *error = "sessionId is required when multiple agent runs are active";
     }
     return nullptr;
   }
-  return active_;
+  const auto found = active_runs_.find(session_id);
+  if (found == active_runs_.end()) {
+    if (error != nullptr) {
+      *error = "no active agent run for session " + session_id;
+    }
+    return nullptr;
+  }
+  return found->second.loop;
 }
 
 bool SessionAgentService::update_config(agent::AgentConfig new_config,
@@ -805,11 +833,32 @@ bool SessionAgentService::cancel(const std::string& session_id,
 
 nlohmann::json SessionAgentService::status() const {
   std::lock_guard<std::mutex> guard(mutex_);
-  return {{"running", active_ != nullptr},
-          {"sessionId", active_session_},
-          {"runId", active_run_},
+  nlohmann::json active = nlohmann::json::array();
+  std::string primary_session;
+  std::string primary_run;
+  std::string primary_partial;
+  for (const auto& [session_id, run] : active_runs_) {
+    active.push_back({{"sessionId", session_id},
+                      {"runId", run.run_id},
+                      {"partialText", run.partial_text}});
+    if (session_id == latest_active_session_) {
+      primary_session = session_id;
+      primary_run = run.run_id;
+      primary_partial = run.partial_text;
+    }
+  }
+  if (primary_session.empty() && !active_runs_.empty()) {
+    const auto& first = active_runs_.begin()->second;
+    primary_session = active_runs_.begin()->first;
+    primary_run = first.run_id;
+    primary_partial = first.partial_text;
+  }
+  return {{"running", !active_runs_.empty()},
+          {"sessionId", primary_session},
+          {"runId", primary_run},
           {"runs", runs_},
-          {"partialText", partial_text_}};
+          {"partialText", primary_partial},
+          {"activeRuns", std::move(active)}};
 }
 
 }  // namespace kantoku::rpc

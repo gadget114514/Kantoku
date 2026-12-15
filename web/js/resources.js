@@ -103,7 +103,17 @@ export class ResourcesView {
     const running = sessions.filter((item) => String(item.status) === "active");
     const runs = Number(agentStatus?.runs) || 0;
     const body = [];
-    if (agentStatus && agentStatus.running) {
+    const activeRuns = Array.isArray(agentStatus?.activeRuns)
+      ? agentStatus.activeRuns
+      : agentStatus?.running
+        ? [
+            {
+              sessionId: agentStatus.sessionId || "",
+              runId: agentStatus.runId || "",
+            },
+          ]
+        : [];
+    for (const run of activeRuns) {
       const ptyJump = h("button", {
         type: "button",
         class: "small ghost pty-jump",
@@ -113,8 +123,8 @@ export class ResourcesView {
       ptyJump.addEventListener("click", () => {
         if (this.onOpenPty) {
           this.onOpenPty({
-            sessionId: agentStatus.sessionId || "",
-            purpose: agentStatus.runId || "agent run",
+            sessionId: run.sessionId || "",
+            purpose: run.runId || "agent run",
           });
         }
       });
@@ -123,8 +133,8 @@ export class ResourcesView {
           "div",
           { class: "worker-row running" },
           h("span", { class: "status-dot running", text: "●" }),
-          h("span", { class: "worker-name", text: agentStatus.sessionId || t("resources.worker.agentRun", "agent run") }),
-          h("span", { class: "chip", text: agentStatus.runId || t("resources.worker.run", "run {id}").replace("{id}", String(runs)) }),
+          h("span", { class: "worker-name", text: run.sessionId || t("resources.worker.agentRun", "agent run") }),
+          h("span", { class: "chip", text: run.runId || t("resources.worker.run", "run {id}").replace("{id}", String(runs)) }),
           ptyJump,
         ),
       );

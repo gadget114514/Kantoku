@@ -38,7 +38,7 @@
           "id": "design",
           "driver": "agent",
           "modelRole": "design",
-          "tools": ["read", "edit", "write"],
+          "tools": ["read", "bash", "edit", "write"],
           "writeScopeEmpty": false,
           "allowOutsidePath": true
         },

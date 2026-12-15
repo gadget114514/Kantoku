@@ -649,6 +649,18 @@ std::string Session::append_usage(const nlohmann::json& usage,
   return append_entry(std::move(value));
 }
 
+std::string Session::append_agent_error(const std::string& message,
+                                        const std::string& errorClass) {
+  nlohmann::json value = {
+      {"type", "agent_error"},
+      {"message", message},
+  };
+  if (!errorClass.empty()) {
+    value["errorClass"] = errorClass;
+  }
+  return append_entry(std::move(value));
+}
+
 std::string Session::append_label(const std::string& targetId,
                                   const std::string& note) {
   nlohmann::json value = {

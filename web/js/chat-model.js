@@ -214,6 +214,16 @@ export function entryToModel(entry) {
         reason: String(entry.reason || ""),
         ts: entry.ts || "",
       };
+    case "agent_error":
+      return {
+        kind: "notice",
+        tone: "error",
+        id: entry.id || "",
+        title: "Error",
+        text: String(entry.message || entry.error || ""),
+        meta: String(entry.errorClass || ""),
+        ts: entry.ts || "",
+      };
     case "usage":
       return {
         kind: "usage",

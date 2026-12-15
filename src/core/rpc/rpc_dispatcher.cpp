@@ -2504,6 +2504,9 @@ nlohmann::json RpcDispatcher::run_agent_prompt(
       },
       &error);
   if (result.is_null()) {
+    if (error.find("already has an active agent run") != std::string::npos) {
+      fail(ErrorCode::Busy, error, {{"sessionId", id}});
+    }
     fail(ErrorCode::ApplicationError,
          error.empty() ? "agent prompt failed" : error);
   }

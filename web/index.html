@@ -110,7 +110,8 @@
             <button class="tab active" role="tab" data-tab="sessions" aria-selected="true" data-i18n-title="left.tab.sessions.title" title="プロジェクトとセッション一覧を表示">
               <span data-i18n="left.tab.sessions">Sessions</span> <span class="badge" id="sessions-badge" hidden></span>
             </button>
-            <button class="tab" role="tab" data-tab="tasks" aria-selected="false" data-i18n-title="left.tab.tasks.title" title="タスクカード一覧と状態を表示">
+            <!-- Tasks are hidden for now: task dispatch is not wired into the GUI yet. -->
+            <button class="tab" role="tab" data-tab="tasks" aria-selected="false" hidden>
               <span data-i18n="left.tab.tasks">Tasks</span> <span class="badge" id="tasks-badge" hidden></span>
             </button>
           </div>
@@ -137,7 +138,7 @@
           </div>
           <div class="scroll" id="session-tree"></div>
         </div>
-        <div class="pane-body hidden" id="panel-tasks" role="tabpanel" aria-label="Tasks">
+        <div class="pane-body hidden" id="panel-tasks" role="tabpanel" aria-label="Tasks" hidden>
           <div class="pane-toolbar task-toolbar">
             <span class="toolbar-label" id="task-summary-label" data-i18n="left.noTasks">No tasks</span>
             <button type="button" class="small primary" id="new-task-button" data-i18n="left.newTask" data-i18n-title="left.newTask.title" title="新しいタスクを作成 (Ctrl+T)">+ Task</button>

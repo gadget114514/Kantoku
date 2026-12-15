@@ -929,6 +929,39 @@ void test_agent_textual_tool_call_fallback() {
   CHECK(session_contains(session, "[TOOL CALL echo]"));
 }
 
+void test_agent_persists_run_error() {
+  const auto dir = unique_dir("persist_error");
+  const auto workspace = dir / "workspace";
+  const auto data_dir = dir / ".kantoku";
+  std::filesystem::create_directories(workspace);
+  std::filesystem::create_directories(data_dir);
+
+  auto provider = std::make_shared<MockProvider>();
+  provider->handlers.push_back(
+      [](const LlmRequest&, const EventCallback&, const AbortPredicate&) {
+        StreamResult result;
+        result.status = StreamStatus::Failed;
+        result.error = "provider unavailable";
+        return result;
+      });
+
+  AgentConfig config = make_config();
+  Session session = make_session(data_dir, workspace);
+  AgentLoop loop(session, provider, ToolRegistry{}, nullptr, config,
+                 make_options(workspace, data_dir));
+  const AgentRunResult run = loop.run("go");
+  CHECK(run.status == AgentStatus::Error);
+  bool found_error_entry = false;
+  for (const auto& entry : session.entries()) {
+    if (entry.value.value("type", std::string()) == "agent_error" &&
+        entry.value.value("message", std::string()).find(
+            "provider unavailable") != std::string::npos) {
+      found_error_entry = true;
+    }
+  }
+  CHECK(found_error_entry);
+}
+
 void test_agent_steering_mid_turn() {
   const auto dir = unique_dir("steering");
   const auto workspace = dir / "workspace";
@@ -1216,6 +1249,7 @@ int run_agent_tests() {
   test_agent_tool_loop_and_persistence();
   test_agent_tool_result_truncation_keeps_utf8();
   test_agent_textual_tool_call_fallback();
+  test_agent_persists_run_error();
   test_agent_steering_mid_turn();
   test_agent_mid_stream_interrupt();
   test_agent_follow_up_queue();

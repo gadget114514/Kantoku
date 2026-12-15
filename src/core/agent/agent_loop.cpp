@@ -354,6 +354,7 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
   if (provider_ == nullptr) {
     result.status = AgentStatus::Error;
     result.error = "no LLM provider configured";
+    session_.append_agent_error(result.error);
     return result;
   }
 
@@ -604,6 +605,9 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
     break;
   }
 
+  if (result.status == AgentStatus::Error && !result.error.empty()) {
+    session_.append_agent_error(result.error);
+  }
   return result;
 }
 
