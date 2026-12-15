@@ -344,6 +344,7 @@ void test_envelope_and_errors(rpc::RpcDispatcher& dispatcher, RpcClient& client)
   const json version = result_of(client.call("rpc.version"));
   CHECK(version.value("protocolVersion", std::string()) ==
         std::string(rpc::kProtocolVersion));
+  CHECK(!version.value("version", std::string()).empty());
   CHECK(version.at("methods").is_array());
 
   const json unknown = client.call("does.not.exist");

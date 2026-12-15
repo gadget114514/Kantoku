@@ -596,13 +596,17 @@ std::string Session::append_harness_change(const std::string& harness,
 
 std::string Session::append_compaction(const std::string& summary,
                                        const std::string& firstKeptEntryId,
-                                       std::int64_t tokensBefore) {
+                                       std::int64_t tokensBefore,
+                                       std::int64_t tokensAfter) {
   nlohmann::json value = {
       {"type", std::string(kTypeCompaction)},
       {"summary", summary},
       {"firstKeptEntryId", firstKeptEntryId},
       {"tokensBefore", tokensBefore},
   };
+  if (tokensAfter > 0) {
+    value["tokensAfter"] = tokensAfter;
+  }
   return append_entry(std::move(value));
 }
 

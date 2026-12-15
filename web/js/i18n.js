@@ -73,6 +73,12 @@ export function applyTranslations(
     const key = el.getAttribute("data-i18n-title");
     if (key) el.setAttribute("title", t(key, el.getAttribute("title") || ""));
   }
+  for (const el of root.querySelectorAll("[data-i18n-aria-label]")) {
+    const key = el.getAttribute("data-i18n-aria-label");
+    if (key) {
+      el.setAttribute("aria-label", t(key, el.getAttribute("aria-label") || ""));
+    }
+  }
   for (const el of root.querySelectorAll("[data-i18n-placeholder]")) {
     const key = el.getAttribute("data-i18n-placeholder");
     if (key) el.setAttribute("placeholder", t(key, el.getAttribute("placeholder") || ""));

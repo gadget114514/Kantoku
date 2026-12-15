@@ -432,6 +432,7 @@ const TRANSCRIPT = [
     summary: "Earlier design discussion about the three-pane layout and the RPC bridge was compacted.",
     firstKeptEntryId: "e004",
     tokensBefore: 48200,
+    tokensAfter: 12400,
   },
   {
     id: "e006",
@@ -642,6 +643,7 @@ export function installDemoBridge() {
       case "rpc.version":
         return {
           name: "kantoku-demo",
+          version: "0.0.2",
           protocolVersion: "1.0",
           jsonrpc: "2.0",
           methods: ["workspace.status", "session.list", "task.list"],

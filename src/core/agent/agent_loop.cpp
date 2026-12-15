@@ -182,6 +182,16 @@ void AgentLoop::follow_up(std::string text) {
   followups_.push_back(std::move(text));
 }
 
+void AgentLoop::cancel() {
+  {
+    std::lock_guard<std::mutex> guard(queue_mutex_);
+    steering_.clear();
+    followups_.clear();
+  }
+  cancel_requested_.store(true);
+  abort_requested_.store(true);
+}
+
 bool AgentLoop::has_pending() const {
   std::lock_guard<std::mutex> guard(queue_mutex_);
   return !steering_.empty() || !followups_.empty();
@@ -327,7 +337,7 @@ bool AgentLoop::maybe_compact(const std::string& brief,
   }
 
   session_.append_compaction(outcome.summary, outcome.first_kept_entry_id,
-                             outcome.tokens_before);
+                             outcome.tokens_before, outcome.tokens_after);
   if (outcome.used_llm) {
     record_usage(Role::Compaction, outcome.usage);
   }
@@ -374,6 +384,10 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
 
   int steps = 0;
   while (true) {
+    if (cancel_requested_.load()) {
+      result.status = AgentStatus::Canceled;
+      break;
+    }
     apply_steering(result, on_event);
 
     if (max_turns > 0 && steps >= max_turns) {
@@ -452,7 +466,8 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
         },
         [this]() { return abort_requested_.load(); });
 
-    if (stream_result.status == llm::StreamStatus::Canceled) {
+    if (stream_result.status == llm::StreamStatus::Canceled ||
+        cancel_requested_.load()) {
       canceled = true;
     } else if (stream_result.status == llm::StreamStatus::Failed) {
       failed = true;
@@ -506,6 +521,11 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
       AgentEvent committed;
       committed.type = AgentEventType::StepCommitted;
       on_event(committed);
+    }
+
+    if (cancel_requested_.load()) {
+      result.status = AgentStatus::Canceled;
+      break;
     }
 
     if (failed) {
@@ -595,6 +615,11 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
         on_event(emitted);
       }
       continue;
+    }
+
+    if (cancel_requested_.load()) {
+      result.status = AgentStatus::Canceled;
+      break;
     }
 
     if (steering_pending() > 0) {

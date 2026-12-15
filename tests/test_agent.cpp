@@ -1047,6 +1047,47 @@ void test_agent_mid_stream_interrupt() {
   CHECK(session_contains(session, "interrupt now"));
 }
 
+void test_agent_cancel_stops_immediately() {
+  const auto dir = unique_dir("cancel");
+  const auto workspace = dir / "workspace";
+  const auto data_dir = dir / ".kantoku";
+  std::filesystem::create_directories(workspace);
+  std::filesystem::create_directories(data_dir);
+
+  auto provider = std::make_shared<MockProvider>();
+  AgentLoop* loop_ptr = nullptr;
+  provider->handlers.push_back(
+      [&](const LlmRequest&, const EventCallback& on_event,
+          const AbortPredicate& is_cancelled) {
+        if (on_event) {
+          on_event(LlmEvent::make_text("partial"));
+        }
+        if (loop_ptr != nullptr) {
+          loop_ptr->cancel();
+        }
+        StreamResult result;
+        if (is_cancelled && is_cancelled()) {
+          result.status = StreamStatus::Canceled;
+          return result;
+        }
+        result.status = StreamStatus::Completed;
+        return result;
+      });
+  provider->handlers.push_back(text_response("must not run after cancel"));
+
+  AgentConfig config = make_config();
+  Session session = make_session(data_dir, workspace);
+  AgentLoop loop(session, provider, ToolRegistry{}, nullptr, config,
+                 make_options(workspace, data_dir));
+  loop_ptr = &loop;
+
+  const AgentRunResult result = loop.run("start");
+  CHECK(result.status == AgentStatus::Canceled);
+  CHECK_EQ(result.turns, 1);
+  CHECK_EQ(provider->calls, 1);
+  CHECK(!session_contains(session, "must not run after cancel"));
+}
+
 void test_agent_follow_up_queue() {
   const auto dir = unique_dir("followup");
   const auto workspace = dir / "workspace";
@@ -1113,6 +1154,13 @@ void test_agent_compaction_mechanical_no_llm() {
   CHECK_EQ(summarizer->calls, 0);
   CHECK_EQ(compactor.summarizer_calls(), 0);
   CHECK_EQ(count_entries(session, EntryType::Compaction), std::size_t{1});
+  for (const auto& entry : session.entries()) {
+    if (entry.type != EntryType::Compaction) continue;
+    CHECK(entry.value.value("tokensBefore", 0) > 0);
+    CHECK(entry.value.value("tokensAfter", 0) > 0);
+    CHECK(entry.value.value("tokensAfter", 0) <
+          entry.value.value("tokensBefore", 0));
+  }
   CHECK_EQ(provider->calls, 1);
 }
 
@@ -1252,6 +1300,7 @@ int run_agent_tests() {
   test_agent_persists_run_error();
   test_agent_steering_mid_turn();
   test_agent_mid_stream_interrupt();
+  test_agent_cancel_stops_immediately();
   test_agent_follow_up_queue();
   test_agent_compaction_mechanical_no_llm();
   test_agent_compaction_records_compaction_usage();

@@ -1,5 +1,9 @@
 #include "core/rpc/rpc_dispatcher.h"
 
+#ifndef KANTOKU_VERSION
+#define KANTOKU_VERSION "0.0.0"
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -3373,6 +3377,7 @@ nlohmann::json RpcDispatcher::rpc_ping(const nlohmann::json& params) {
 nlohmann::json RpcDispatcher::rpc_version(const nlohmann::json& params) {
   (void)params;
   return {{"name", "kantoku-core-rpc"},
+          {"version", std::string(KANTOKU_VERSION)},
           {"protocolVersion", std::string(kProtocolVersion)},
           {"jsonrpc", std::string(kJsonRpcVersion)},
           {"methods", method_names()}};

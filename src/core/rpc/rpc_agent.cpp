@@ -21,6 +21,8 @@ std::string status_name(agent::AgentStatus status) {
       return "error";
     case agent::AgentStatus::Empty:
       return "empty";
+    case agent::AgentStatus::Canceled:
+      return "cancelled";
   }
   return "error";
 }
@@ -825,9 +827,9 @@ bool SessionAgentService::cancel(const std::string& session_id,
   if (loop == nullptr) {
     return false;
   }
-  // AgentLoop delivers cancellation as a steering message: the in-flight LLM
-  // stream is aborted and the message is appended for the next turn.
-  loop->steer("[cancel requested by user] Stop the current work and report.");
+  // Stop the run immediately; never schedule another LLM turn just to report
+  // the cancellation.
+  loop->cancel();
   return true;
 }
 

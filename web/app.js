@@ -8,6 +8,7 @@ import {
   cacheRate,
   codePointLength,
   contextUsed,
+  formatClock,
   formatCost,
   formatTokens,
   percent,
@@ -149,6 +150,8 @@ const state = {
   agentStatus: null,
   activeSessionId: "",
   activeSession: null,
+  activeContextTokens: null,
+  activeSessionLastTs: "",
   harnesses: [],
   harnessErrors: [],
   activeHarness: null,
@@ -714,12 +717,6 @@ function reorderWorkspacePin(fromKey, toKey) {
 function applyTheme(theme) {
   state.theme = theme === "light" ? "light" : "dark";
   document.documentElement.dataset.theme = state.theme;
-  const button = $("theme-toggle");
-  if (button) {
-    button.textContent = state.theme === "dark" ? "☾" : "☀";
-    button.title =
-      state.theme === "dark" ? "Switch to the light theme" : "Switch to the dark theme";
-  }
 }
 
 function loadTheme() {
@@ -735,14 +732,17 @@ function loadTheme() {
   applyTheme(stored);
 }
 
-function toggleTheme() {
-  const next = state.theme === "dark" ? "light" : "dark";
-  applyTheme(next);
+function saveThemeSetting(theme) {
+  applyTheme(theme);
   try {
-    localStorage.setItem(THEME_STORAGE_KEY, next);
+    localStorage.setItem(THEME_STORAGE_KEY, state.theme);
   } catch {
     // Theme stays for this run only.
   }
+}
+
+function toggleTheme() {
+  saveThemeSetting(state.theme === "dark" ? "light" : "dark");
 }
 
 function recordWorkspace(path) {
@@ -1113,6 +1113,8 @@ async function loadActiveSession({ seen = false } = {}) {
   if (!detail.ok) {
     state.activeSession = null;
     state.activeHarness = null;
+    state.activeContextTokens = null;
+    state.activeSessionLastTs = "";
     chat.setTitle("Session unavailable");
     chat.clear();
     chat.showError(describeError(detail.error), detail.error?.data || null);
@@ -1123,6 +1125,10 @@ async function loadActiveSession({ seen = false } = {}) {
   await refreshActiveHarness(id);
   if (read.ok) {
     const entries = read.value.entries || [];
+    const lastEntry = entries.length > 0 ? entries[entries.length - 1] : null;
+    state.activeSessionLastTs =
+      String(lastEntry?.ts || detail.value.session?.createdAt || "");
+    state.activeContextTokens = contextTokensFromEntries(entries);
     chat.loadSession({
       sessionId: id,
       header: detail.value.session,
@@ -1141,10 +1147,15 @@ async function loadActiveSession({ seen = false } = {}) {
       detail.value.info?.purpose || detail.value.session?.title || id,
       sessionMetaSummary(),
     );
+    renderHeader();
     restoreSessionScroll(id);
   } else {
+    state.activeSessionLastTs =
+      String(detail.value.session?.createdAt || "");
+    state.activeContextTokens = null;
     chat.loadSession({ sessionId: id, header: detail.value.session, entries: [] });
     chat.showError(describeError(read.error), read.error?.data || null);
+    renderHeader();
   }
 }
 
@@ -1159,6 +1170,8 @@ async function selectSession(id, { seen = true } = {}) {
   if (changed) {
     state.activeSession = null;
     state.activeHarness = null;
+    state.activeContextTokens = null;
+    state.activeSessionLastTs = "";
     chat.setTitle(t("common.loading", "Loading…"));
     chat.clear();
     restoreSessionUiState(id);
@@ -1182,10 +1195,17 @@ async function reloadActiveSessionEntries(
   if (state.activeSessionId !== id) return;
   if (detail.ok) {
     state.activeSession = detail.value;
-    renderHeader();
   }
-  if (!read.ok) return;
+  if (!read.ok) {
+    renderHeader();
+    return;
+  }
   const entries = read.value.entries || [];
+  const lastEntry = entries.length > 0 ? entries[entries.length - 1] : null;
+  state.activeSessionLastTs = String(
+    lastEntry?.ts || state.activeSession?.session?.createdAt || "",
+  );
+  state.activeContextTokens = contextTokensFromEntries(entries);
   chat.loadSession({
     sessionId: id,
     header: state.activeSession?.session || null,
@@ -1200,6 +1220,13 @@ async function reloadActiveSessionEntries(
       state.activeSession?.path || "",
     );
   }
+  chat.setTitle(
+    state.activeSession?.info?.purpose ||
+      state.activeSession?.session?.title ||
+      id,
+    sessionMetaSummary(),
+  );
+  renderHeader();
 }
 
 async function refreshActiveSessionUsage() {
@@ -1459,6 +1486,14 @@ function sessionModelLabel() {
   );
 }
 
+function sessionTimeLabel() {
+  return formatClock(
+    state.activeSessionLastTs ||
+      state.activeSession?.session?.createdAt ||
+      "",
+  );
+}
+
 function sessionMetaSummary() {
   const folders = sessionFoldersList();
   const primary = basename(folders[0] || "") || "–";
@@ -1466,12 +1501,50 @@ function sessionMetaSummary() {
   const harness = sessionHarnessLabel();
   const provider = sessionProviderLabel();
   const model = sessionModelLabel();
-  const parts = [folder, harness, `${provider}/${model}`];
+  const parts = [`${provider}/${model}`, folder, harness];
   const project = activeProjectTitle();
   if (project && project !== "All projects") {
     parts.push(project);
   }
+  const time = sessionTimeLabel();
+  if (time) parts.push(time);
   return parts.join(" · ");
+}
+
+// Prompt tokens of one usage record approximate the current context size.
+// OpenAI-compatible providers report prompt_tokens including cached tokens,
+// while Anthropic reports cached tokens separately.
+function usageContextTokens(usage = {}) {
+  if (!usage || typeof usage !== "object") return 0;
+  const input = Number(usage.input ?? usage.inputTokens ?? 0) || 0;
+  const cacheRead = Number(usage.cacheRead ?? usage.cacheReadTokens ?? 0) || 0;
+  const cacheWrite = Number(usage.cacheWrite ?? usage.cacheWriteTokens ?? 0) || 0;
+  if (cacheRead > 0 && input >= cacheRead && cacheWrite === 0) return input;
+  return input + cacheRead + cacheWrite;
+}
+
+function contextTokensFromEntries(entries = []) {
+  let tokens = null;
+  for (const entry of entries || []) {
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.type === "compaction") {
+      const after = Number(entry.tokensAfter);
+      if (Number.isFinite(after) && after > 0) tokens = after;
+      continue;
+    }
+    if (entry.type === "usage") {
+      // Compaction summariser usage is not the main conversation context.
+      if (String(entry.role || "") === "compaction") continue;
+      const value = usageContextTokens(entry.usage || {});
+      if (value > 0) tokens = value;
+      continue;
+    }
+    if (entry.type === "message" && entry.usage) {
+      const value = usageContextTokens(entry.usage);
+      if (value > 0) tokens = value;
+    }
+  }
+  return tokens;
 }
 
 function renderHeader() {
@@ -1500,11 +1573,36 @@ function renderHeader() {
   const metaEl = $("chat-meta");
   if (metaEl) {
     const folders = sessionFoldersList();
-    metaEl.textContent = sessionMetaSummary();
+    const providerModel = `${sessionProviderLabel()}/${sessionModelLabel()}`;
+    const time = sessionTimeLabel();
+    const primaryFolder = basename(folders[0] || "") || "–";
+    const folder =
+      folders.length > 1 ? `${primaryFolder} (+${folders.length - 1})` : primaryFolder;
+    const project = activeProjectTitle();
+    const detailParts = [folder, sessionHarnessLabel()];
+    if (project && project !== "All projects") detailParts.push(project);
+    metaEl.replaceChildren(
+      h("span", {
+        class: "chat-meta-model",
+        text: providerModel,
+        title: providerModel,
+      }),
+      time
+        ? h("span", {
+            class: "chat-meta-time",
+            text: time,
+            title: t("chat.sessionTime", "Session time"),
+          })
+        : null,
+      h("span", {
+        class: "chat-meta-detail",
+        text: detailParts.join(" · "),
+      }),
+    );
     metaEl.classList.toggle("clickable", Boolean(state.activeSessionId));
     metaEl.title = `Folders (click to manage):\n${
       folders.length ? folders.map((f) => `- ${f}`).join("\n") : "- –"
-    }\nHarness: ${sessionHarnessLabel()}\nProvider: ${sessionProviderLabel()}\nModel: ${sessionModelLabel()}`;
+    }\nHarness: ${sessionHarnessLabel()}\nProvider: ${sessionProviderLabel()}\nModel: ${sessionModelLabel()}${time ? `\nTime: ${time}` : ""}`;
   }
   const chatUsageEl = $("chat-usage");
   if (chatUsageEl) {
@@ -1538,13 +1636,25 @@ function renderHeader() {
 
   // Context remaining is about the open session, not the whole Workspace.
   const activeUsage = state.activeSession?.usage || null;
-  const used = activeUsage ? Number(activeUsage.totalTokens) || 0 : contextUsed(totals);
+  const trackedContext =
+    state.activeContextTokens != null && state.activeContextTokens !== ""
+      ? Number(state.activeContextTokens) || 0
+      : null;
+  const used =
+    trackedContext != null
+      ? trackedContext
+      : activeUsage
+        ? Number(activeUsage.totalTokens) || 0
+        : contextUsed(totals);
   const ratio = percent(used, CONTEXT_WINDOW_TOKENS);
   const remaining = Math.max(0, CONTEXT_WINDOW_TOKENS - used);
   $("context-fill").style.setProperty("--ratio", `${ratio}%`);
   $("context-fill").classList.toggle("hot", ratio >= 90);
-  $("context-value").textContent =
-    used > CONTEXT_WINDOW_TOKENS ? "over" : `${formatTokens(remaining)} left`;
+  const overContext = used > CONTEXT_WINDOW_TOKENS;
+  $("context-value").textContent = overContext
+    ? `${formatTokens(used)}/${formatTokens(CONTEXT_WINDOW_TOKENS)}`
+    : `${formatTokens(remaining)} left`;
+  $("context-value").classList.toggle("over", overContext);
   $("context-bar").title = `Context: ${formatTokens(used)} used of ${formatTokens(CONTEXT_WINDOW_TOKENS)} (${ratio}%)`;
 
   const totalsTree = state.leftTree?.totals || { attention: 0, unread: 0 };
@@ -4203,6 +4313,10 @@ function openProjectSettingsDialog(project) {
 
 async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
   await loadProviderConfig();
+  if (!state.serverInfo?.version) {
+    const versionRes = await attempt("rpc.version");
+    if (versionRes.ok) state.serverInfo = versionRes.value;
+  }
   const current = state.providerConfig || {
     providerKind: "opencode",
     baseUrl: "https://opencode.ai/zen/v1",
@@ -4283,7 +4397,22 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     "aria-selected": "false",
     text: t("settings.tab.display", "Display"),
   });
-  tabBar.append(providerTabBtn, autoTabBtn, permTabBtn, catalogTabBtn, proxyTabBtn, displayTabBtn);
+  const versionTabBtn = h("button", {
+    type: "button",
+    class: "modal-tab",
+    role: "tab",
+    "aria-selected": "false",
+    text: t("settings.tab.version", "Version"),
+  });
+  tabBar.append(
+    providerTabBtn,
+    autoTabBtn,
+    permTabBtn,
+    catalogTabBtn,
+    proxyTabBtn,
+    displayTabBtn,
+    versionTabBtn,
+  );
 
   const providerSelect = h(
     "select",
@@ -6083,9 +6212,33 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     onClick: resetChatDisplay,
   });
 
+  const themeSelect = h(
+    "select",
+    { class: "select" },
+    [
+      { value: "dark", label: t("settings.theme.dark", "Dark") },
+      { value: "light", label: t("settings.theme.light", "Light") },
+    ].map((opt) =>
+      h("option", {
+        value: opt.value,
+        text: opt.label,
+        selected: opt.value === (state.theme || "dark"),
+      }),
+    ),
+  );
+  themeSelect.addEventListener("change", () => {
+    saveThemeSetting(themeSelect.value);
+  });
+
   const displayPanel = h(
     "div",
     { class: "modal-form", hidden: true },
+    h(
+      "div",
+      { class: "field" },
+      h("label", { class: "field-label", text: t("settings.theme", "Theme") }),
+      themeSelect,
+    ),
     h("div", { class: "field" }, h("label", { class: "field-label", text: t("settings.language", "UI Language") }), langSelect),
     chkComfyui.node,
     h(
@@ -6108,6 +6261,84 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     ),
   );
 
+  const appVersion = String(state.serverInfo?.version || "").trim();
+  const protocolVersion = String(
+    state.serverInfo?.protocolVersion || state.workspace?.protocolVersion || "",
+  ).trim();
+  const versionNotice = (text) => h("div", { class: "version-notice", text });
+  const versionPanel = h(
+    "div",
+    { class: "modal-form", hidden: true },
+    h(
+      "div",
+      { class: "field" },
+      h("label", {
+        class: "field-label",
+        text: t("settings.version.app", "Kantoku version"),
+      }),
+      h("div", {
+        class: "version-value",
+        text: appVersion || t("settings.version.unknown", "Unknown"),
+      }),
+      protocolVersion
+        ? h("div", {
+            class: "field-hint",
+            text: `${t("settings.version.protocol", "RPC protocol")}: ${protocolVersion}`,
+          })
+        : null,
+    ),
+    h(
+      "div",
+      { class: "field" },
+      h("label", {
+        class: "field-label",
+        text: t("settings.version.copyright", "Copyright"),
+      }),
+      versionNotice(
+        t(
+          "settings.version.kantoku",
+          "Kantoku — Copyright (c) 2026 2nek — MIT License",
+        ),
+      ),
+    ),
+    h(
+      "div",
+      { class: "field" },
+      h("label", {
+        class: "field-label",
+        text: t("settings.version.thirdParty", "Third-party copyright notices"),
+      }),
+      h(
+        "div",
+        { class: "version-notices" },
+        versionNotice(
+          t(
+            "settings.version.thirdParty.json",
+            "nlohmann/json — MIT License — Copyright (c) 2013-2023 Niels Lohmann",
+          ),
+        ),
+        versionNotice(
+          t(
+            "settings.version.thirdParty.webview2",
+            "Microsoft Edge WebView2 Runtime / SDK — Copyright (c) Microsoft Corporation. All rights reserved.",
+          ),
+        ),
+        versionNotice(
+          t(
+            "settings.version.thirdParty.libcurl",
+            "libcurl (POSIX builds) — curl License — Copyright (c) 1996-2024 Daniel Stenberg and contributors",
+          ),
+        ),
+        versionNotice(
+          t(
+            "settings.version.thirdParty.catalog",
+            "Free provider catalog data: Free-LLM (nejib1) / awesome-free-ai-apis (RitOnchain) — subject to their respective licenses",
+          ),
+        ),
+      ),
+    ),
+  );
+
   let currentSettingsTab = tab;
   const setActiveTab = (which) => {
     currentSettingsTab = which;
@@ -6123,12 +6354,15 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     proxyTabBtn.setAttribute("aria-selected", String(which === "proxy"));
     displayTabBtn.classList.toggle("active", which === "display");
     displayTabBtn.setAttribute("aria-selected", String(which === "display"));
+    versionTabBtn.classList.toggle("active", which === "version");
+    versionTabBtn.setAttribute("aria-selected", String(which === "version"));
     providerPanel.hidden = which !== "provider";
     autoPanel.hidden = which !== "auto";
     permPanel.hidden = which !== "perm";
     catalogPanel.hidden = which !== "catalog";
     proxyPanel.hidden = which !== "proxy";
     displayPanel.hidden = which !== "display";
+    versionPanel.hidden = which !== "version";
     if (which === "provider") {
       providerLoaderMount.append(loaderSection);
     } else if (which === "catalog") {
@@ -6157,10 +6391,22 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     refreshProxyStatus();
   });
   displayTabBtn.addEventListener("click", () => setActiveTab("display"));
+  versionTabBtn.addEventListener("click", () => setActiveTab("version"));
 
-  const body = h("div", {}, tabBar, providerPanel, autoPanel, permPanel, catalogPanel, proxyPanel, displayPanel);
+  const body = h(
+    "div",
+    {},
+    tabBar,
+    providerPanel,
+    autoPanel,
+    permPanel,
+    catalogPanel,
+    proxyPanel,
+    displayPanel,
+    versionPanel,
+  );
   const modal = openModal({
-    title: "Global Settings",
+    title: t("settings.title", "Settings"),
     subtitle: current.apiKeyResolved
       ? "API key is currently resolved."
       : "API key is not resolved yet — set a reference or paste a key.",
@@ -7871,12 +8117,24 @@ function handleAgentEvent(params) {
     case "agent.notice":
       chat.appendNoticeEvent(params);
       break;
-    case "agent.compaction":
+    case "agent.compaction": {
       chat.appendCompactionEvent(params);
+      const tokensAfter = Number(params.tokensAfter);
+      if (Number.isFinite(tokensAfter) && tokensAfter >= 0) {
+        state.activeContextTokens = tokensAfter;
+        renderHeader();
+      }
       break;
-    case "agent.usage":
+    }
+    case "agent.usage": {
+      const contextTokens = usageContextTokens(params.usage || {});
+      if (contextTokens > 0) {
+        state.activeContextTokens = contextTokens;
+        renderHeader();
+      }
       refreshUsageDebounced();
       break;
+    }
     case "agent.step_committed":
       if (chat.stream) chat.endStream({ status: "completed" });
       break;
@@ -7973,6 +8231,7 @@ const chat = new ChatView({
   },
   harnessLabel: (id) => harnessDisplayLabel(id),
   providerLabel: () => sessionProviderLabel(),
+  modelLabel: () => sessionModelLabel(),
 });
 
 const sessionsView = new SessionsView({
@@ -8270,7 +8529,6 @@ async function boot() {
   ptyPanel.render();
   setupShortcuts();
 
-  $("theme-toggle").addEventListener("click", toggleTheme);
   $("settings-button").addEventListener("click", () => openSettingsDialog());
   $("header-project")?.addEventListener("click", () => {
     const id = activeProjectId();

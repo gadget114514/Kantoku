@@ -62,7 +62,7 @@ struct AgentEvent {
   std::int64_t tokens_after = 0;
 };
 
-enum class AgentStatus { Completed, MaxTurns, Error, Empty };
+enum class AgentStatus { Completed, MaxTurns, Error, Empty, Canceled };
 
 struct AgentRunResult {
   AgentStatus status = AgentStatus::Completed;
@@ -86,6 +86,8 @@ class AgentLoop {
 
   void steer(std::string text);
   void follow_up(std::string text);
+  // Stops the run immediately instead of queueing another LLM turn.
+  void cancel();
   bool has_pending() const;
   std::size_t steering_pending() const;
   std::size_t followup_pending() const;
@@ -119,6 +121,7 @@ class AgentLoop {
   std::vector<std::string> followups_;
   bool leading_brief_used_ = false;
   std::atomic<bool> abort_requested_{false};
+  std::atomic<bool> cancel_requested_{false};
 };
 
 }  // namespace kantoku::agent

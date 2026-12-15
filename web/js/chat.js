@@ -172,6 +172,7 @@ export class ChatView {
     onTopicShiftResolve = null,
     harnessLabel = null,
     providerLabel = null,
+    modelLabel = null,
   } = {}) {
     this.timeline = timeline;
     this.onBranch = onBranch;
@@ -183,6 +184,7 @@ export class ChatView {
     this.onTopicShiftResolve = onTopicShiftResolve;
     this.harnessLabel = harnessLabel;
     this.providerLabel = providerLabel;
+    this.modelLabel = modelLabel;
     this.sessionId = "";
     this.header = null;
     this.stream = null;
@@ -904,8 +906,15 @@ export class ChatView {
         collapseBtn,
         kindLabel,
         headerContext,
-        modelChip ? h("span", { class: "chip", text: modelChip }) : null,
-        model.ts ? h("time", { class: "time", text: formatClock(model.ts) }) : null,
+        modelChip
+          ? h("span", { class: "chip message-model-chip", text: modelChip })
+          : null,
+        model.ts
+          ? h("time", {
+              class: "time message-time",
+              text: formatClock(model.ts),
+            })
+          : null,
         model.usage
           ? h("span", {
               class: "chip",
@@ -1302,6 +1311,9 @@ export class ChatView {
       article.classList.toggle("message-collapsed", collapsed);
     };
     collapseBtn.addEventListener("click", () => setCollapsed(!body.hidden));
+    const provider = this.providerLabel ? String(this.providerLabel() || "") : "";
+    const model = this.modelLabel ? String(this.modelLabel() || "") : "";
+    const streamModel = provider && model ? `${provider}/${model}` : model || provider;
     article.append(
       h(
         "header",
@@ -1309,6 +1321,13 @@ export class ChatView {
         h("span", { class: "role", text: t("chat.supervisor", "Supervisor") }),
         collapseBtn,
         kindLabel,
+        streamModel
+          ? h("span", { class: "chip message-model-chip", text: streamModel })
+          : null,
+        h("time", {
+          class: "time message-time",
+          text: formatClock(new Date().toISOString()),
+        }),
         h("span", { class: "chip streaming-chip", text: t("chat.streaming", "streaming…") }),
       ),
       body,

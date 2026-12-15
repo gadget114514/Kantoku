@@ -139,7 +139,8 @@ class Session {
                                     const std::string& reason = {});
   std::string append_compaction(const std::string& summary,
                                 const std::string& firstKeptEntryId,
-                                std::int64_t tokensBefore = 0);
+                                std::int64_t tokensBefore = 0,
+                                std::int64_t tokensAfter = 0);
   std::string append_branch_summary(const std::string& summary,
                                     const std::string& fromSession = {},
                                     const std::string& fromEntry = {});
