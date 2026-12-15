@@ -80,6 +80,7 @@ add_library(kantoku_core STATIC
   src/core/exec/sandbox.cpp
   src/core/exec/stream_json.cpp
   src/core/exec/text.cpp
+  src/core/fs/file_browser.cpp
   src/core/recall/recall.cpp
   src/core/tools/recall_tool.cpp
   src/core/mcp/mcp_types.cpp

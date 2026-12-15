@@ -292,18 +292,122 @@ export function modelsForEntries(entries) {
   return (entries || []).map(entryToModel);
 }
 
-export function summarizeToolInput(input) {
+export function summarizeToolInput(input, toolName = "") {
   if (input == null) return "";
-  if (typeof input === "string") return truncate(input, 100);
-  if (typeof input === "object") {
-    const keys = Object.keys(input);
-    if (keys.length === 0) return "";
-    const first = input[keys[0]];
-    const value =
-      typeof first === "string" ? first : first == null ? "" : JSON.stringify(first);
-    return truncate(`${keys[0]}: ${value}`, 100);
+  let value = input;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return "";
+    if (
+      (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+      (trimmed.startsWith("[") && trimmed.endsWith("]"))
+    ) {
+      try {
+        value = JSON.parse(trimmed);
+      } catch {
+        return truncate(trimmed, 140);
+      }
+    } else {
+      return truncate(trimmed, 140);
+    }
   }
-  return truncate(String(input), 100);
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return truncate(String(value), 120);
+  }
+  const keys = Object.keys(value);
+  if (keys.length === 0) return "";
+  const name = String(toolName || "").trim().toLowerCase();
+  const pick = (...candidates) => {
+    for (const key of candidates) {
+      const candidate = value[key];
+      if (candidate == null) continue;
+      const text =
+        typeof candidate === "string" ? candidate : JSON.stringify(candidate);
+      if (String(text).trim()) return String(text);
+    }
+    return "";
+  };
+  const commandTools = ["bash", "exec", "shell", "command", "cmd", "powershell", "run"];
+  if (commandTools.includes(name)) {
+    return truncate(
+      pick("command", "cmd", "script", "code", "input"),
+      160,
+    );
+  }
+  if (name === "mcp") {
+    const action = pick("action");
+    const target = pick("name", "server", "tool");
+    const endpoint = pick("command", "url", "pipe");
+    if (action && target) {
+      return truncate(
+        `${action} ${target}${endpoint ? ` (${endpoint})` : ""}`,
+        160,
+      );
+    }
+    if (target) return truncate(target, 160);
+    if (action) return truncate(`${action} ${endpoint}`.trim(), 160);
+    if (endpoint) return truncate(endpoint, 160);
+  }
+  if (name.startsWith("mcp__")) {
+    const tool = name.split("__").slice(2).join("__") || name;
+    const detail = pick(
+      "command",
+      "cmd",
+      "path",
+      "file",
+      "query",
+      "pattern",
+      "url",
+      "text",
+      "root",
+      "cwd",
+    );
+    return truncate(detail ? `${tool}: ${detail}` : tool, 160);
+  }
+  if (["mcp_enable", "mcp_disable", "mcp_register"].includes(name)) {
+    return truncate(pick("server", "name", "command", "url", "pipe"), 160);
+  }
+  if (["read", "write", "edit", "delete", "remove", "mkdir", "list_dir"].includes(name)) {
+    const path = pick("path", "file", "dir", "directory");
+    if (path) {
+      if (name === "read") {
+        const start = pick("start_line");
+        const end = pick("end_line");
+        if (start || end) return truncate(`${path} (${start || "1"}-${end || ""})`, 140);
+      }
+      return truncate(path, 140);
+    }
+  }
+  if (name === "session") {
+    const action = pick("action");
+    const target = pick("targetId", "id", "sessionId", "title", "name");
+    if (action && target) return truncate(`${action} ${target}`, 120);
+    if (action) return truncate(action, 120);
+  }
+  if (["memory_query", "query", "search", "skill_load", "skill"].includes(name)) {
+    const query = pick("query", "text", "q", "pattern", "name", "skill");
+    if (query) return truncate(query, 120);
+  }
+  for (const key of [
+    "command",
+    "path",
+    "url",
+    "query",
+    "text",
+    "name",
+    "title",
+    "id",
+    "action",
+  ]) {
+    if (value[key] != null) return truncate(`${key}: ${value[key]}`, 140);
+  }
+  const parts = keys.slice(0, 3).map((key) => {
+    const candidate = value[key];
+    const text =
+      typeof candidate === "string" ? candidate : JSON.stringify(candidate);
+    return `${key}: ${text}`;
+  });
+  return truncate(parts.join(" · "), 140);
 }
 
 export function usageSummary(usage) {

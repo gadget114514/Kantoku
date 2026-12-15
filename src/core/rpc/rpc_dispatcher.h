@@ -292,6 +292,10 @@ class RpcDispatcher {
   nlohmann::json rpc_version(const nlohmann::json& params);
   nlohmann::json rpc_shutdown(const nlohmann::json& params);
 
+  nlohmann::json gui_fs_roots(const nlohmann::json& params);
+  nlohmann::json gui_fs_list(const nlohmann::json& params);
+  nlohmann::json gui_fs_read(const nlohmann::json& params);
+
   // Resolves params.sessionId, falling back to the dispatcher default.
   std::string session_id_param(const nlohmann::json& params) const;
   std::optional<session::Session> load_session(const std::string& id,

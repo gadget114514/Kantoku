@@ -26,7 +26,7 @@ import { eventMatches, parseCombo } from "../web/js/shortcuts.js";
 import { codePointLength, shortenPath, sliceCodePoints, truncate } from "../web/js/format.js";
 import { markdownToText } from "../web/js/markdown.js";
 import { reorderIds } from "../web/js/order.js";
-import { entryToModel } from "../web/js/chat-model.js";
+import { entryToModel, summarizeToolInput } from "../web/js/chat-model.js";
 import {
   cycleHarnessId,
   formatHarnessChange,
@@ -717,6 +717,25 @@ test("GraphView drag-and-drop reparents with Alt, moves on project header, and k
     globalThis.Node = prevNode;
     globalThis.window = prevWindow;
   }
+});
+
+test("tool input summaries show bash commands and MCP targets", () => {
+  assert.equal(summarizeToolInput({ command: "ls -la" }, "bash"), "ls -la");
+  assert.equal(
+    summarizeToolInput({ action: "enable", name: "fastsh" }, "mcp"),
+    "enable fastsh",
+  );
+  assert.equal(
+    summarizeToolInput(
+      { action: "register", name: "fs", command: "fastsh.exe" },
+      "mcp",
+    ),
+    "register fs (fastsh.exe)",
+  );
+  assert.equal(
+    summarizeToolInput({ cmd: "Get-ChildItem" }, "mcp__fastsh__run"),
+    "run: Get-ChildItem",
+  );
 });
 
 test("task actions map onto valid lifecycle transitions", () => {

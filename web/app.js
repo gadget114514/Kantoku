@@ -10,6 +10,8 @@ import {
   contextUsed,
   formatClock,
   formatCost,
+  formatFileSize,
+  formatTimestamp,
   formatTokens,
   percent,
   relativeTime,
@@ -25,6 +27,8 @@ import { TasksView } from "./js/tasks.js";
 import { ResourcesView } from "./js/resources.js";
 import { GraphView, buildConnectParams } from "./js/graph-view.js";
 import { createPtyPanel } from "./js/pty.js";
+import { createFilesPanel } from "./js/files.js";
+import { createViewerPanel } from "./js/viewer.js";
 import { createPaneController } from "./js/splitters.js";
 import { openMenu } from "./js/menu.js";
 import { confirmDialog, formModal, openModal } from "./js/modal.js";
@@ -163,6 +167,7 @@ const state = {
 };
 
 let jumpCursor = 0;
+let filePreviewToken = 0;
 // Agent runs are tracked per session so independent sessions can be prompted
 // and streamed at the same time.
 const sendingSessions = new Set();
@@ -1555,10 +1560,11 @@ function renderHeader() {
     : t("topbar.workspace.prefix", "Workspace");
   $("workspace-name").textContent = workspaceLabel;
   $("workspace-name").title = workspacePath;
-  $("workspace-button").title = workspacePath || "Workspace";
+  const workspaceTitle = t("topbar.workspace.prefix", "Workspace");
+  $("workspace-button").title = workspacePath || workspaceTitle;
   $("workspace-button").setAttribute(
     "aria-label",
-    workspacePath ? `Workspace: ${workspacePath}` : "Workspace",
+    workspacePath ? `${workspaceTitle}: ${workspacePath}` : workspaceTitle,
   );
   const copyIdButton = $("chat-copy-id");
   if (copyIdButton) {
@@ -1903,13 +1909,6 @@ function renderGraph() {
   });
 }
 
-function docSizeLabel(bytes) {
-  const size = Number(bytes) || 0;
-  if (size >= 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(1)} MB`;
-  if (size >= 1024) return `${Math.round(size / 1024)} KB`;
-  return `${size} B`;
-}
-
 async function refreshDocs() {
   const list = $("docs-list");
   if (!list) return;
@@ -1952,20 +1951,30 @@ function renderDocsList() {
     return;
   }
   for (const file of files) {
+    const fullPath = String(file.fullPath || file.path || "");
     list.append(
       h(
         "button",
         {
           type: "button",
-          class: "docs-row",
-          title: file.path || "",
+          class: "docs-row docs-row-compact",
+          title: fullPath,
           onclick: () => openDoc(file.path),
         },
         h("span", { class: "docs-name", text: file.name || file.path }),
-        h("span", { class: "docs-path", text: file.path || "" }),
-        file.size != null
-          ? h("span", { class: "docs-size", text: docSizeLabel(file.size) })
-          : null,
+        h("span", {
+          class: "docs-time",
+          text: formatTimestamp(file.modifiedAt),
+        }),
+        h("span", {
+          class: "docs-size",
+          text: formatFileSize(file.size),
+        }),
+        h("span", {
+          class: "docs-path",
+          text: fullPath,
+          title: fullPath,
+        }),
       ),
     );
   }
@@ -2001,6 +2010,22 @@ function closeDocPreview() {
   $("docs-preview").classList.add("hidden");
   $("docs-list").classList.remove("hidden");
   docsActiveContent = "";
+}
+
+async function openFilePreview(path) {
+  if (!path) return;
+  if (rightTabs) rightTabs.activate("viewer");
+  const token = ++filePreviewToken;
+  viewerPanel.showLoading(path);
+  const res = await attempt("gui.fs.read", { path });
+  if (token !== filePreviewToken) return;
+  if (!res.ok || !res.value?.ok) {
+    const message = describeError(res.error || res.value?.error);
+    viewerPanel.showError(path, message);
+    showToast(message, { kind: "error" });
+    return;
+  }
+  viewerPanel.showFile(res.value);
 }
 
 function renderBadges() {
@@ -8296,6 +8321,12 @@ const ptyPanel = createPtyPanel($("pty-host"), {
   rpc,
   onRequestTab: () => rightTabs?.activate("pty"),
 });
+const viewerPanel = createViewerPanel($("viewer-host"));
+const filesPanel = createFilesPanel($("file-tree"), {
+  call: (method, params) => call(method, params),
+  getWorkspace: () => state.workspace?.workspace || "",
+  onSelectFile: (path) => openFilePreview(path),
+});
 
 // ---------------------------------------------------------------------------
 // Global search, pane focus and keyboard shortcuts
@@ -8476,6 +8507,7 @@ async function boot() {
     {
       providers: $("panel-providers"),
       sessions: $("panel-sessions"),
+      files: $("panel-files"),
     },
     {
       onActivate: (name) => {
@@ -8483,6 +8515,7 @@ async function boot() {
           if (!(state.providerEntries || []).length) loadProviderEntries();
           else renderProviderPanel();
         }
+        if (name === "files") filesPanel.ensureLoaded(state.workspace?.workspace || "");
         saveCurrentSessionUiState();
       },
     },
@@ -8493,6 +8526,7 @@ async function boot() {
       resources: $("panel-resources"),
       graph: $("panel-graph"),
       docs: $("panel-docs"),
+      viewer: $("panel-viewer"),
       pty: $("panel-pty"),
     },
     {
@@ -8506,13 +8540,16 @@ async function boot() {
   // Deep links for previews and debugging: ?tab=providers, ?tab=graph or ?tab=pty.
   const requestedTab = new URLSearchParams(window.location.search).get("tab");
   if (requestedTab === "providers") leftTabs.activate("providers");
+  if (requestedTab === "files") leftTabs.activate("files");
   if (requestedTab === "graph") rightTabs.activate("graph");
   if (requestedTab === "docs") rightTabs.activate("docs");
+  if (requestedTab === "viewer") rightTabs.activate("viewer");
   if (requestedTab === "pty") rightTabs.activate("pty");
   $("provider-panel-filter")?.addEventListener("input", () => renderProviderPanel());
   $("provider-panel-refresh")?.addEventListener("click", () => loadProviderEntries());
   $("docs-filter")?.addEventListener("input", () => renderDocsList());
   $("docs-refresh")?.addEventListener("click", () => refreshDocs());
+  $("files-refresh")?.addEventListener("click", () => filesPanel.refresh());
   $("docs-back")?.addEventListener("click", () => closeDocPreview());
   $("docs-copy")?.addEventListener("click", async () => {
     const copied = await copyText(docsActiveContent);

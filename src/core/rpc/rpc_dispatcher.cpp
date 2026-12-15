@@ -1,5 +1,7 @@
 #include "core/rpc/rpc_dispatcher.h"
 
+#include "core/fs/file_browser.h"
+
 #ifndef KANTOKU_VERSION
 #define KANTOKU_VERSION "0.0.0"
 #endif
@@ -1101,6 +1103,12 @@ void RpcDispatcher::register_methods() {
                   [this](const auto& p) { return rpc_ping(p); });
   register_method("rpc.version",
                   [this](const auto& p) { return rpc_version(p); });
+  register_method("gui.fs.roots",
+                  [this](const auto& p) { return gui_fs_roots(p); });
+  register_method("gui.fs.list",
+                  [this](const auto& p) { return gui_fs_list(p); });
+  register_method("gui.fs.read",
+                  [this](const auto& p) { return gui_fs_read(p); });
   register_method("rpc.shutdown",
                   [this](const auto& p) { return rpc_shutdown(p); });
 }
@@ -3388,6 +3396,39 @@ nlohmann::json RpcDispatcher::rpc_shutdown(const nlohmann::json& params) {
   request_stop();
   emit_event("server.shutdown", nlohmann::json::object());
   return {{"ok", true}, {"stopping", true}};
+}
+
+nlohmann::json RpcDispatcher::gui_fs_roots(const nlohmann::json& params) {
+  (void)params;
+  std::filesystem::path workspace = options_.workspace;
+  if (workspace.empty()) {
+    workspace = options_.data_dir.parent_path();
+  }
+  return fs::list_roots(workspace);
+}
+
+nlohmann::json RpcDispatcher::gui_fs_list(const nlohmann::json& params) {
+  std::filesystem::path workspace = options_.workspace;
+  if (workspace.empty()) {
+    workspace = options_.data_dir.parent_path();
+  }
+  const std::string raw = param_string(params, "path");
+  const std::filesystem::path target = fs::resolve_path(workspace, raw);
+  return fs::list_directory(target,
+                            param_int(params, "limit", 5000));
+}
+
+nlohmann::json RpcDispatcher::gui_fs_read(const nlohmann::json& params) {
+  std::filesystem::path workspace = options_.workspace;
+  if (workspace.empty()) {
+    workspace = options_.data_dir.parent_path();
+  }
+  const std::string raw = param_string(params, "path");
+  if (raw.empty()) {
+    return {{"ok", false}, {"error", "path is required"}};
+  }
+  const std::filesystem::path target = fs::resolve_path(workspace, raw);
+  return fs::read_file(target);
 }
 
 nlohmann::json RpcDispatcher::workspace_list(const nlohmann::json& params) {

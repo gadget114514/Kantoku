@@ -1180,6 +1180,84 @@ void test_harness_agent_runs(rpc::RpcDispatcher& dispatcher, RpcClient& client,
   dispatcher.set_agent_service(nullptr);
 }
 
+void test_file_browser_rpc() {
+  Workspace ws = make_workspace("file_browser");
+  std::error_code ec;
+  fs::create_directories(ws.workspace / "sub", ec);
+  {
+    std::ofstream out(ws.workspace / "hello.txt", std::ios::binary);
+    out << "hello\n";
+  }
+  {
+    std::ofstream out(ws.workspace / "pixel.png", std::ios::binary);
+    out << std::string("\x89PNG\r\n\x1a\n", 8);
+  }
+  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  RpcClient client(dispatcher);
+
+  const json roots = result_of(client.call("gui.fs.roots"));
+  CHECK(roots.value("ok", false));
+  const std::string roots_workspace =
+      kantoku::platform::path_to_utf8(kantoku::platform::canonicalize_for_security(
+          kantoku::platform::path_from_utf8(
+              roots.value("workspace", std::string()))));
+  const std::string expected_workspace =
+      kantoku::platform::path_to_utf8(
+          kantoku::platform::canonicalize_for_security(ws.workspace));
+  CHECK_EQ(roots_workspace, expected_workspace);
+  CHECK(roots.at("roots").is_array());
+  CHECK(roots.contains("home"));
+
+  const json listed = result_of(client.call(
+      "gui.fs.list",
+      {{"path", kantoku::platform::path_to_utf8(ws.workspace)}}));
+  CHECK(listed.value("ok", false));
+  CHECK(listed.at("entries").is_array());
+  bool saw_dir = false;
+  bool saw_file = false;
+  for (const auto& entry : listed.at("entries")) {
+    const std::string name = entry.value("name", std::string());
+    CHECK(!entry.value("modifiedAt", std::string()).empty());
+    if (name == "sub") {
+      saw_dir = true;
+      CHECK(entry.value("kind", std::string()) == "dir");
+    } else if (name == "hello.txt") {
+      saw_file = true;
+      CHECK(entry.value("kind", std::string()) == "file");
+      CHECK_EQ(entry.value("size", std::uintmax_t{0}),
+               std::uintmax_t{6});
+    }
+  }
+  CHECK(saw_dir);
+  CHECK(saw_file);
+  if (listed.at("entries").size() >= 2) {
+    CHECK(listed.at("entries").at(0).value("kind", std::string()) == "dir");
+  }
+
+  const json text = result_of(client.call(
+      "gui.fs.read",
+      {{"path", kantoku::platform::path_to_utf8(ws.workspace / "hello.txt")}}));
+  CHECK(text.value("ok", false));
+  CHECK(text.value("kind", std::string()) == "text");
+  CHECK(text.value("content", std::string()) == "hello\n");
+  CHECK(text.value("name", std::string()) == "hello.txt");
+  CHECK(text.value("fullPath", std::string()).find("hello.txt") !=
+        std::string::npos);
+
+  const json image = result_of(client.call(
+      "gui.fs.read",
+      {{"path", kantoku::platform::path_to_utf8(ws.workspace / "pixel.png")}}));
+  CHECK(image.value("ok", false));
+  CHECK(image.value("kind", std::string()) == "image");
+  CHECK(image.value("mime", std::string()) == "image/png");
+  CHECK(!image.value("base64", std::string()).empty());
+
+  const json missing = result_of(client.call(
+      "gui.fs.read",
+      {{"path", kantoku::platform::path_to_utf8(ws.workspace / "missing.txt")}}));
+  CHECK(!missing.value("ok", true));
+}
+
 void test_topic_shift_rpc() {
   Workspace ws = make_workspace("topic");
   rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
@@ -2525,6 +2603,7 @@ int main() {
   test_provider_list_collision();
   test_agent_prompt_catalog_provider();
   test_agent_concurrent_sessions();
+  test_file_browser_rpc();
   test_topic_shift_rpc();
 
   const int failures = kantoku_test::failures();

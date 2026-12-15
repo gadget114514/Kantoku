@@ -28,6 +28,7 @@
 
 #include "core/agent/agent_config.h"
 #include "core/agent/compactor.h"
+#include "core/fs/file_browser.h"
 #include "core/harness/harness_registry.h"
 #include "core/llm/model_catalog.h"
 #include "core/llm/provider.h"
@@ -736,7 +737,9 @@ std::optional<std::string> handle_gui_async_message(
           if (!item_ec) {
             nlohmann::json item = {
                 {"path", kantoku::platform::path_to_utf8(rel)},
-                {"name", kantoku::platform::path_to_utf8(path.filename())}};
+                {"fullPath", kantoku::platform::path_to_utf8(path)},
+                {"name", kantoku::platform::path_to_utf8(path.filename())},
+                {"modifiedAt", kantoku::fs::modified_time_iso8601(path)}};
             const auto size = std::filesystem::file_size(path, item_ec);
             if (!item_ec) {
               item["size"] = static_cast<std::uintmax_t>(size);

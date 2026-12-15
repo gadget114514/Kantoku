@@ -192,6 +192,7 @@ export class ChatView {
     this.virtualParent = null;
     this.virtualParentBody = null;
     this.virtualParentLabels = [];
+    this.virtualParentToolDetails = [];
     this.virtualParentCount = 0;
     this.virtualParentAllTools = true;
     this.activityCounts = { commands: 0, thoughts: 0, reads: 0, edits: 0, writes: 0, tools: 0 };
@@ -466,6 +467,7 @@ export class ChatView {
     this.virtualParent = null;
     this.virtualParentBody = null;
     this.virtualParentLabels = [];
+    this.virtualParentToolDetails = [];
     this.virtualParentCount = 0;
     this.virtualParentAllTools = true;
     this.activityCounts = { commands: 0, thoughts: 0, reads: 0, edits: 0, writes: 0, tools: 0 };
@@ -535,6 +537,23 @@ export class ChatView {
         if (trimmed) names.push(trimmed);
       }
     }
+    let detailIndex = 0;
+    for (const el of toolNodes) {
+      const title =
+        el.querySelector(":scope > summary .fold-title")?.textContent ||
+        el.querySelector(".fold-title")?.textContent ||
+        "";
+      const match = title.match(/🔧\s*(.+)$/);
+      const hint =
+        el.querySelector(":scope > summary .fold-hint")?.textContent ||
+        el.querySelector(".fold-hint")?.textContent ||
+        "";
+      const toolName = match ? match[1].trim() : "";
+      if (toolName && hint && detailIndex < 4) {
+        this.virtualParentToolDetails.push(`${toolName}: ${hint}`);
+      }
+      if (toolName) detailIndex += 1;
+    }
     counts.tools += names.length;
     for (const name of names) {
       const kind = this.toolActivityKind(name);
@@ -570,11 +589,15 @@ export class ChatView {
     const hint = parent.querySelector(".fold-hint");
     if (hint) {
       const summary = this.activitySummaryText();
-      hint.textContent =
-        summary ||
-        [...new Set(this.virtualParentLabels)].slice(0, 4).join(", ") ||
-        `${this.virtualParentCount} event${this.virtualParentCount === 1 ? "" : "s"}`;
-      hint.title = summary;
+      const details = [...new Set(this.virtualParentToolDetails)];
+      const hintText =
+        details.length > 0
+          ? details.slice(-4).join(" · ")
+          : summary ||
+            [...new Set(this.virtualParentLabels)].slice(0, 4).join(", ") ||
+            `${this.virtualParentCount} event${this.virtualParentCount === 1 ? "" : "s"}`;
+      hint.textContent = hintText;
+      hint.title = summary ? `${hintText} · ${summary}` : hintText;
     }
   }
 
@@ -705,11 +728,23 @@ export class ChatView {
         .map((name) => name.trim())
         .filter(Boolean);
       const payload = calls[2].trim();
+      let payloadSummary = payload;
+      if (payload) {
+        try {
+          const parsed = JSON.parse(payload);
+          payloadSummary =
+            names.length === 1
+              ? summarizeToolInput(parsed, names[0]) || payload
+              : summarizeToolInput(parsed);
+        } catch {
+          payloadSummary = markdownToText(payload, 120);
+        }
+      }
       return fold({
         className: "tool",
         title: `[${actor}] 🔧 ${names.join(", ") || t("chat.tool", "tool")}`,
         tooltip: t("chat.tool.calls", "Tool calls ({actor})").replace("{actor}", actor),
-        hint: payload ? markdownToText(payload, 90) : names.join(", "),
+        hint: payload ? payloadSummary : names.join(", "),
         body: payload
           ? h("pre", { class: "json" }, h("code", { text: payload }))
           : h("div", {
@@ -723,13 +758,22 @@ export class ChatView {
     if (call) {
       const name = call[1].trim();
       const payload = call[2].trim();
+      let summary = "";
+      if (payload) {
+        try {
+          summary = summarizeToolInput(JSON.parse(payload), name);
+        } catch {
+          summary = "";
+        }
+      }
+      if (!summary) summary = markdownToText(payload, 120);
       return fold({
         className: "tool",
         title: `[${actor}] 🔧 ${name}`,
         tooltip: t("chat.tool.call", "Tool: {name} ({actor})")
           .replace("{name}", name)
           .replace("{actor}", actor),
-        hint: markdownToText(payload, 90),
+        hint: summary,
         body: payload
           ? h("pre", { class: "json" }, h("code", { text: payload }))
           : h("div", {
@@ -770,11 +814,12 @@ export class ChatView {
         const rawJson = typeof block.input === "string"
           ? block.input
           : JSON.stringify(block.input ?? {}, null, 2);
+        const summary = summarizeToolInput(block.input, block.name);
         const body = rawJson.length > 180 || rawJson.split("\n").length > 4
           ? h(
               "div",
               { class: "fold-nested-wrap" },
-              h("div", { class: "field-hint", text: summarizeToolInput(block.input) || t("chat.arguments", "Arguments") }),
+              h("div", { class: "field-hint", text: summary || t("chat.arguments", "Arguments") }),
               fold({
                 className: "raw",
                 title: "🧾",
@@ -788,8 +833,10 @@ export class ChatView {
         return fold({
           className: "tool",
           title: `[${actorLabel(role)}] 🔧 ${block.name}`,
-          tooltip: t("chat.tool.name", "Tool: {name}").replace("{name}", block.name),
-          hint: summarizeToolInput(block.input),
+          tooltip: summary
+            ? `${t("chat.tool.name", "Tool: {name}").replace("{name}", block.name)} — ${summary}`
+            : t("chat.tool.name", "Tool: {name}").replace("{name}", block.name),
+          hint: summary,
           body,
           open: true,
         });
@@ -974,10 +1021,17 @@ export class ChatView {
     const body = h("div", { class: "message-body" });
     const toolNodes = [];
     const toolNames = [];
+    const toolHints = [];
     let hasReplyText = false;
     for (const block of model.blocks) {
       if (block.type === "tool" || block.type === "tool_result") {
         if (block.name) toolNames.push(block.name);
+        if (block.type === "tool") {
+          const summary = summarizeToolInput(block.input, block.name);
+          if (block.name) {
+            toolHints.push(`${block.name}${summary ? `: ${summary}` : ""}`);
+          }
+        }
         toolNodes.push(this.renderBlock(block, model.role));
       } else if (block.type === "text" && (model.role === "user" || model.role === "assistant")) {
         const { contexts, mainText } = splitContextSections(block.text);
@@ -1047,7 +1101,7 @@ export class ChatView {
           className: "tool-group",
           title: `🛠️ (${toolNodes.length})`,
           tooltip: t("chat.tools", "Tools"),
-          hint: [...new Set(toolNames)].join(", "),
+          hint: [...new Set(toolHints.length > 0 ? toolHints : toolNames)].join(" · "),
           body: h("div", { class: "tool-group-body" }, ...toolNodes),
           open: false,
         }),
@@ -1465,13 +1519,18 @@ export class ChatView {
     // streaming article.
     const toolName = params.tool || t("chat.tool", "tool");
     const supervisor = t("chat.actor.supervisor", "SUPERVISOR");
+    const summary = summarizeToolInput(params.arguments, toolName);
     const details = fold({
       className: "tool",
       title: `[${supervisor}] 🔧 ${toolName}`,
-      tooltip: t("chat.tool.call", "Tool: {name} ({actor})")
-        .replace("{name}", toolName)
-        .replace("{actor}", supervisor),
-      hint: summarizeToolInput(params.arguments),
+      tooltip: summary
+        ? `${t("chat.tool.call", "Tool: {name} ({actor})")
+            .replace("{name}", toolName)
+            .replace("{actor}", supervisor)} — ${summary}`
+        : t("chat.tool.call", "Tool: {name} ({actor})")
+            .replace("{name}", toolName)
+            .replace("{actor}", supervisor),
+      hint: summary,
       body: jsonBlock(params.arguments),
       open: true,
     });

@@ -101,6 +101,9 @@
             <button class="tab active" role="tab" data-tab="sessions" aria-selected="true" data-i18n-title="left.tab.sessions.title" title="プロジェクトとセッション一覧を表示">
               <span data-i18n="left.tab.sessions">Sessions</span> <span class="badge" id="sessions-badge" hidden></span>
             </button>
+            <button class="tab" role="tab" data-tab="files" aria-selected="false" data-i18n-title="left.tab.files.title" title="フォルダツリーとファイル一覧を表示">
+              <span data-i18n="left.tab.files">Files</span>
+            </button>
             <!-- Tasks are hidden for now: task dispatch is not wired into the GUI yet. -->
             <button class="tab" role="tab" data-tab="tasks" aria-selected="false" hidden>
               <span data-i18n="left.tab.tasks">Tasks</span> <span class="badge" id="tasks-badge" hidden></span>
@@ -128,6 +131,13 @@
             </button>
           </div>
           <div class="scroll" id="session-tree"></div>
+        </div>
+        <div class="pane-body hidden" id="panel-files" role="tabpanel" aria-label="Files">
+          <div class="pane-toolbar file-toolbar">
+            <span class="toolbar-label" data-i18n="files.toolbar.label">Files</span>
+            <button type="button" class="small ghost" id="files-refresh" data-i18n-title="files.refresh.title" title="フォルダツリーを再読み込み">↻</button>
+          </div>
+          <div class="scroll file-tree" id="file-tree"></div>
         </div>
         <div class="pane-body hidden" id="panel-tasks" role="tabpanel" aria-label="Tasks" hidden>
           <div class="pane-toolbar task-toolbar">
@@ -256,6 +266,7 @@
             <button class="tab active" role="tab" data-tab="resources" aria-selected="true" data-i18n="right.tab.resources" data-i18n-title="right.tab.resources.title" title="Workers・MCP・Skills・使用量・ログ・Memory を表示">Resources</button>
             <button class="tab" role="tab" data-tab="graph" aria-selected="false" data-i18n="right.tab.graph" data-i18n-title="right.tab.graph.title" title="セッション間の接続・親子関係グラフを表示">Graph</button>
             <button class="tab" role="tab" data-tab="docs" aria-selected="false" data-i18n="right.tab.docs" data-i18n-title="right.tab.docs.title" title="Markdown ドキュメントを表示">Docs</button>
+            <button class="tab" role="tab" data-tab="viewer" aria-selected="false" data-i18n="right.tab.viewer" data-i18n-title="right.tab.viewer.title" title="ソースコードや画像をプレビュー">Viewer</button>
             <button class="tab" role="tab" data-tab="pty" aria-selected="false" data-i18n="right.tab.pty" data-i18n-title="right.tab.pty.title" title="統合ターミナル (PTY) を表示">PTY</button>
           </div>
           <button type="button" class="rail-toggle" data-collapse="right" data-i18n-title="right.collapse.title" title="右ペインを折りたたむ" aria-label="Collapse resources">
@@ -288,6 +299,9 @@
             </div>
             <div class="scroll docs-content" id="docs-content"></div>
           </div>
+        </div>
+        <div class="pane-body hidden" id="panel-viewer" role="tabpanel" aria-label="File viewer">
+          <div class="viewer-host" id="viewer-host"></div>
         </div>
         <div class="pane-body hidden" id="panel-pty" role="tabpanel" aria-label="PTY">
           <div class="pty" id="pty-host"></div>
