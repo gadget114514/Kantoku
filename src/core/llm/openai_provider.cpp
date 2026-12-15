@@ -247,6 +247,16 @@ class OpenAiProvider final : public ILlmProvider {
     return std::string(model);
   }
 
+  // OpenCode's subq-savant models reject standard OpenAI tool-result history
+  // with HTTP 400 validation errors on function_call_output.output. Flatten
+  // historical tool_use/tool_result blocks to plain text for those models so
+  // multi-turn tool conversations keep working.
+  static bool needs_flattened_tool_history(std::string_view model,
+                                           std::string_view base_url) {
+    return base_url.find("opencode.ai") != std::string_view::npos &&
+           model.find("subq-savant") != std::string_view::npos;
+  }
+
   static nlohmann::json build_body(const LlmRequest& request,
                                    std::string_view base_url) {
     nlohmann::json body;
@@ -254,8 +264,11 @@ class OpenAiProvider final : public ILlmProvider {
     body["stream"] = true;
     body["stream_options"] = {{"include_usage", true}};
 
+    CodecOptions codec;
+    codec.flatten_tools =
+        needs_flattened_tool_history(request.model, base_url);
     body["messages"] = to_openai_messages(request.system, request.messages,
-                                          CodecOptions{});
+                                          codec);
 
     if (!request.tools.empty()) {
       nlohmann::json tools = nlohmann::json::array();

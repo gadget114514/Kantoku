@@ -633,6 +633,54 @@ void test_opencode_api_key_and_model_prefix() {
   kantoku_test::set_env("OPENCODE_API_KEY", "");
 }
 
+void test_opencode_subq_flattens_tool_history() {
+  ScriptedHttpClient http;
+  ScriptedAttempt attempt;
+  attempt.status = 200;
+  attempt.body = "data: [DONE]\n\n";
+  http.attempts = {attempt};
+
+  ProviderConfig config = base_config(ProviderKind::OpenAi);
+  config.base_url = "https://opencode.ai/zen/go/v1";
+  auto provider = kantoku::llm::make_provider(config, http);
+  CHECK(provider != nullptr);
+  if (!provider) {
+    return;
+  }
+
+  LlmRequest request;
+  request.model = "subq-savant-1.4-free";
+  request.messages.push_back({"user", "check", "", "", {}});
+  request.messages.push_back(block_message(
+      "assistant", {tool_use_block("call_1", "lookup", {{"q", "tokyo"}})}));
+  request.messages.push_back(
+      block_message("tool", {tool_result_block("call_1", "found it")}));
+  const auto result = provider->stream(request, nullptr, nullptr);
+  CHECK(result.status == StreamStatus::Completed);
+
+  const auto body = nlohmann::json::parse(http.last_request.body);
+  const auto& messages = body.at("messages");
+  CHECK_EQ(messages.size(), std::size_t{3});
+  for (const auto& message : messages) {
+    CHECK(message.at("role").get<std::string>() != "tool");
+    CHECK(!message.contains("tool_calls"));
+  }
+  CHECK(messages[1].at("content").get<std::string>().find(
+            "[tool_call name=lookup") != std::string::npos);
+  CHECK(messages[2].at("content").get<std::string>().find(
+            "[tool_result id=call_1] found it") != std::string::npos);
+
+  // Other OpenCode models keep native structured tool history.
+  request.model = "deepseek-v4.1-flash";
+  http.attempts = {attempt};
+  const auto other = provider->stream(request, nullptr, nullptr);
+  CHECK(other.status == StreamStatus::Completed);
+  const auto structured = nlohmann::json::parse(http.last_request.body);
+  CHECK(structured.at("messages")[1].contains("tool_calls"));
+  CHECK_EQ(structured.at("messages")[2].at("role").get<std::string>(),
+           std::string("tool"));
+}
+
 void test_codec_openai_tool_roundtrip() {
   std::vector<LlmMessage> messages;
   messages.push_back({"user", "hi", "", "", {}});
@@ -901,6 +949,7 @@ int run_llm_tests() {
   test_model_list_fetch();
   test_api_keys();
   test_opencode_api_key_and_model_prefix();
+  test_opencode_subq_flattens_tool_history();
   test_codec_openai_tool_roundtrip();
   test_codec_anthropic_tool_result_and_merge();
   test_codec_orphan_tool_use_repair();
