@@ -1077,7 +1077,7 @@ async function selectSession(id, { seen = true } = {}) {
   if (changed) {
     state.activeSession = null;
     state.activeHarness = null;
-    chat.setTitle("Loading…");
+    chat.setTitle(t("common.loading", "Loading…"));
     chat.clear();
     restoreSessionUiState(id);
   }
@@ -2194,7 +2194,11 @@ async function copySessionId(id = state.activeSessionId) {
 function sessionMenu(session, anchor) {
   const pinned = Boolean(session.pinned);
   const projectChoices = [
-    { label: "Unclassified", hint: "workspace root", onSelect: () => moveSession(session.id, { projectId: "" }) },
+    {
+      label: t("session.menu.unclassified", "Unclassified"),
+      hint: t("session.menu.workspaceRoot", "workspace root"),
+      onSelect: () => moveSession(session.id, { projectId: "" }),
+    },
     ...state.projects.map((project) => ({
       label: project.title,
       hint: project.id,
@@ -2209,8 +2213,8 @@ function sessionMenu(session, anchor) {
     "";
   const parentChoices = [
     {
-      label: "No parent (project root)",
-      hint: effectiveProject || "workspace root",
+      label: t("session.menu.noParent", "No parent (project root)"),
+      hint: effectiveProject || t("session.menu.workspaceRoot", "workspace root"),
       onSelect: () => moveSession(session.id, { projectId: effectiveProject }),
     },
     ...state.sessions
@@ -2236,26 +2240,40 @@ function sessionMenu(session, anchor) {
 
   openMenu(anchor, [
     { heading: truncate(session.title, 40) },
-    { label: "Open", icon: "↗", onSelect: () => selectSession(session.id) },
+    {
+      label: t("session.menu.open", "Open"),
+      icon: "↗",
+      onSelect: () => selectSession(session.id),
+    },
     {
       label: t("session.copyId", "Copy session ID"),
       icon: "⧉",
       hint: session.id,
       onSelect: () => copySessionId(session.id),
     },
-    { label: "Rename…", icon: "✎", onSelect: () => renameSessionDialog(session) },
     {
-      label: pinned ? "Unpin session" : "Pin session",
+      label: t("session.menu.rename", "Rename…"),
+      icon: "✎",
+      onSelect: () => renameSessionDialog(session),
+    },
+    {
+      label: pinned
+        ? t("session.menu.unpin", "Unpin session")
+        : t("session.menu.pin", "Pin session"),
       icon: "★",
       onSelect: () => runAction("session.pin", { sessionId: session.id, pinned: !pinned }),
     },
     {
-      label: "New child session",
+      label: t("session.menu.newChild", "New child session"),
       icon: "＋",
-      onSelect: () => createSession({ parentSessionId: session.id, purpose: "Child session" }),
+      onSelect: () =>
+        createSession({
+          parentSessionId: session.id,
+          purpose: t("session.menu.childPurpose", "Child session"),
+        }),
     },
     {
-      label: "Fork session",
+      label: t("session.menu.fork", "Fork session"),
       icon: "⑃",
       onSelect: async () => {
         if (session.id !== state.activeSessionId) await selectSession(session.id, { seen: false });
@@ -2265,47 +2283,67 @@ function sessionMenu(session, anchor) {
     ...(session.id === state.activeSessionId && state.activeSession?.activeLeaf
       ? [
           {
-            label: "Label active leaf…",
+            label: t("session.menu.labelLeaf", "Label active leaf…"),
             icon: "🏷",
             onSelect: () => labelEntry(state.activeSession.activeLeaf),
           },
           {
-            label: "Branch at active leaf",
+            label: t("session.menu.branchLeaf", "Branch at active leaf"),
             icon: "⑂",
             onSelect: () => branchSession(state.activeSession.activeLeaf),
           },
           {
-            label: "Prune active leaf…",
+            label: t("session.menu.pruneLeaf", "Prune active leaf…"),
             icon: "✂",
             onSelect: () => pruneEntry(state.activeSession.activeLeaf),
           },
         ]
       : []),
     "separator",
-    { label: "Move to project…", icon: "▣", submenu: projectChoices },
+    {
+      label: t("session.menu.moveProject", "Move to project…"),
+      icon: "▣",
+      submenu: projectChoices,
+    },
     ...(session.parentId || session.parentSessionId
       ? [
           {
-            label: "Remove from parent",
+            label: t("session.menu.removeParent", "Remove from parent"),
             icon: "⇱",
             onSelect: () => moveSession(session.id, { projectId: effectiveProject }),
           },
         ]
       : []),
-    { label: "Change parent…", icon: "⑂", submenu: parentChoices },
+    {
+      label: t("session.menu.changeParent", "Change parent…"),
+      icon: "⑂",
+      submenu: parentChoices,
+    },
     ...(connectChoices.length
-      ? [{ label: "Connect to session…", icon: "⇢", submenu: connectChoices }]
+      ? [
+          {
+            label: t("session.menu.connect", "Connect to session…"),
+            icon: "⇢",
+            submenu: connectChoices,
+          },
+        ]
       : []),
     "separator",
     {
-      label: "Archive session",
+      label: t("session.menu.archive", "Archive session"),
       icon: "⌫",
       danger: true,
       onSelect: async () => {
         const ok = await confirmDialog({
-          title: `Archive ${session.id}?`,
-          message: "The session disappears from the tree; its log stays on disk.",
-          confirmLabel: "Archive",
+          title: t("session.menu.archive.title", "Archive {id}?").replace(
+            "{id}",
+            session.id,
+          ),
+          message: t(
+            "session.menu.archive.message",
+            "The session disappears from the tree; its log stays on disk.",
+          ),
+          confirmLabel: t("session.menu.archive.confirm", "Archive"),
           danger: true,
         });
         if (ok) runAction("session.archive", { sessionId: session.id, approved: true });
@@ -2774,7 +2812,7 @@ async function createSession({
 
 function openSessionFoldersDialog() {
   if (!state.activeSessionId) {
-    showToast("Select a session first", { kind: "info" });
+    showToast(t("composer.attach.selectSession", "Select a session first"), { kind: "info" });
     return;
   }
   const current = sessionFoldersList();
@@ -3469,7 +3507,10 @@ function renderProviderPanel() {
           ? null
           : modelRows.length > 0
             ? h("div", { class: "provider-panel-models" }, ...modelRows)
-            : h("div", { class: "field-hint", text: "No cached models (click ↻)" });
+            : h("div", {
+                class: "field-hint",
+                text: t("left.providers.noCachedModels", "No cached models (click ↻)"),
+              });
 
         const card = h(
           "div",
@@ -3700,7 +3741,7 @@ function createPermissionTreeEditor({
 
 async function openPermissionsDialog() {
   if (!state.activeSessionId) {
-    showToast("Select a session first", { kind: "info" });
+    showToast(t("composer.attach.selectSession", "Select a session first"), { kind: "info" });
     return;
   }
   const pref = currentSessionPref() || {};
@@ -4091,16 +4132,40 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       "Exposes the comfyui tool for the native ComfyUI API. Off by default.",
     ),
   );
-  const chkFolders = mkCheck("Session folders ([Session folders])", autoCfg.includeWorkspaceFolders);
-  const chkMode = mkCheck("Session harness & Design writable folder ([Session harness])", autoCfg.includeMode);
-  const chkAttach = mkCheck("Attached file paths ([Attached files])", autoCfg.includeAttachments);
-  const chkSessionInfo = mkCheck("Session title & provider/model ([Session info])", autoCfg.includeSessionInfo);
-  const chkTimestamp = mkCheck("Current local date & time ([Timestamp])", autoCfg.includeTimestamp);
-  const chkClaudeMd = mkCheck("Read CLAUDE.md in workspace if present ([CLAUDE.md])", autoCfg.includeClaudeMd);
+  const chkFolders = mkCheck(
+    t("settings.autoSend.folders", "Session folders ([Session folders])"),
+    autoCfg.includeWorkspaceFolders,
+  );
+  const chkMode = mkCheck(
+    t(
+      "settings.autoSend.mode",
+      "Session harness & Design writable folder ([Session harness])",
+    ),
+    autoCfg.includeMode,
+  );
+  const chkAttach = mkCheck(
+    t("settings.autoSend.attachments", "Attached file paths ([Attached files])"),
+    autoCfg.includeAttachments,
+  );
+  const chkSessionInfo = mkCheck(
+    t("settings.autoSend.sessionInfo", "Session title & provider/model ([Session info])"),
+    autoCfg.includeSessionInfo,
+  );
+  const chkTimestamp = mkCheck(
+    t("settings.autoSend.timestamp", "Current local date & time ([Timestamp])"),
+    autoCfg.includeTimestamp,
+  );
+  const chkClaudeMd = mkCheck(
+    t("settings.autoSend.claudeMd", "Read CLAUDE.md in workspace if present ([CLAUDE.md])"),
+    autoCfg.includeClaudeMd,
+  );
   const customTextArea = h("textarea", {
     class: "text-input",
     rows: 5,
-    placeholder: "Optional fixed instructions or context automatically prepended to every prompt…",
+    placeholder: t(
+      "settings.autoSend.custom.placeholder",
+      "Optional fixed instructions or context automatically prepended to every prompt…",
+    ),
     text: autoCfg.customText || "",
   });
 
@@ -4139,7 +4204,10 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     ),
     h("div", {
       class: "field-hint",
-      text: "Choose which metadata/text blocks are automatically prepended when sending a prompt:",
+      text: t(
+        "settings.autoSend.description",
+        "Choose which metadata/text blocks are automatically prepended when sending a prompt:",
+      ),
     }),
     chkFolders.node,
     chkMode.node,
@@ -4151,7 +4219,10 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     h(
       "div",
       { class: "field" },
-      h("label", { class: "field-label", text: "Custom auto-sent text" }),
+      h("label", {
+        class: "field-label",
+        text: t("settings.autoSend.custom", "Custom auto-sent text"),
+      }),
       customTextArea,
     ),
   );
@@ -6364,8 +6435,11 @@ function renderAttachments() {
         h("button", {
           type: "button",
           class: "attachment-chip-remove",
-          title: "Remove attachment",
-          "aria-label": `Remove ${basename(filePath)}`,
+          title: t("composer.attachment.remove", "Remove attachment"),
+          "aria-label": t("composer.attachment.removeOne", "Remove {name}").replace(
+            "{name}",
+            basename(filePath),
+          ),
           text: "×",
           onClick: () => {
             const next = [...list];
@@ -6380,11 +6454,11 @@ function renderAttachments() {
 
 async function pickAttachments() {
   if (!state.activeSessionId) {
-    showToast("Select a session first", { kind: "info" });
+    showToast(t("composer.attach.selectSession", "Select a session first"), { kind: "info" });
     return;
   }
   const res = await attempt("gui.file.pick", {
-    title: "Select files to attach",
+    title: t("composer.attach.pickTitle", "Select files to attach"),
     initialDir: sessionFolderPath() || state.workspace?.workspace || "",
     multiple: true,
   });
@@ -6519,7 +6593,7 @@ async function runSlashCommand(rawText) {
   }
   if (cmd === "/folder") {
     if (!state.activeSessionId) {
-      showToast("Select a session first", { kind: "info" });
+      showToast(t("composer.attach.selectSession", "Select a session first"), { kind: "info" });
       return true;
     }
     if (arg.toLowerCase().startsWith("add ")) {
@@ -6542,7 +6616,7 @@ async function runSlashCommand(rawText) {
   }
   if (cmd === "/mode" || cmd === "/harness") {
     if (!state.activeSessionId) {
-      showToast("Select a session first", { kind: "info" });
+      showToast(t("composer.attach.selectSession", "Select a session first"), { kind: "info" });
       return true;
     }
     const requested = arg.toLowerCase();
@@ -6573,7 +6647,7 @@ async function runSlashCommand(rawText) {
   }
   if (cmd === "/model") {
     if (!state.activeSessionId) {
-      showToast("Select a session first", { kind: "info" });
+      showToast(t("composer.attach.selectSession", "Select a session first"), { kind: "info" });
       return true;
     }
     if (!arg) {
@@ -6647,7 +6721,7 @@ async function runSlashCommand(rawText) {
   }
   if (cmd === "/provider") {
     if (!state.activeSessionId) {
-      showToast("Select a session first", { kind: "info" });
+      showToast(t("composer.attach.selectSession", "Select a session first"), { kind: "info" });
       return true;
     }
     await loadProviderEntries();
@@ -6804,12 +6878,14 @@ function toggleHistoryMenu() {
   const header = h(
     "div",
     { class: "history-head" },
-    h("span", { text: `Input history (${items.length})` }),
+    h("span", {
+      text: t("history.title", "Input history ({count})").replace("{count}", String(items.length)),
+    }),
     items.length > 0
       ? h("button", {
           type: "button",
           class: "ghost tiny-chip",
-          text: "Clear",
+          text: t("history.clear", "Clear"),
           onClick: (event) => {
             event.stopPropagation();
             saveInputHistory([]);
@@ -6838,7 +6914,7 @@ function toggleHistoryMenu() {
             h("span", { class: "history-item-text", text: entry.replace(/\s+/g, " ") }),
           ),
         )
-      : [h("div", { class: "history-empty", text: "No input history yet." })];
+      : [h("div", { class: "history-empty", text: t("history.empty", "No input history yet.") })];
   menu.replaceChildren(header, ...rows);
   menu.hidden = false;
 }
