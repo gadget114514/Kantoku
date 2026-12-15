@@ -1667,9 +1667,9 @@ function activeProjectId() {
 }
 
 function activeProjectTitle() {
-  if (!state.activeSessionId) return "All projects";
+  if (!state.activeSessionId) return t("left.projects.all", "All projects");
   const id = activeProjectId();
-  if (!id) return "Unclassified";
+  if (!id) return t("session.menu.unclassified", "Unclassified");
   return state.projects.find((project) => project.id === id)?.title || id;
 }
 
@@ -2029,7 +2029,10 @@ function projectMenu(group, anchor, action = "") {
   if (!project) {
     openMenu(anchor, [
       { heading: group.title },
-      { label: "New project…", onSelect: () => createProjectInline() },
+      {
+        label: t("project.menu.new", "New project…"),
+        onSelect: () => createProjectInline(),
+      },
     ]);
     return;
   }
@@ -2043,39 +2046,64 @@ function projectMenu(group, anchor, action = "") {
   openMenu(anchor, [
     { heading: `${project.title} · ${project.id}` },
     {
-      label: "View session graph",
+      label: t("project.menu.viewGraph", "View session graph"),
       icon: "◉",
       onSelect: () => {
         rightTabs.activate("graph");
         graphView.setProjectFilter(project.id);
       },
     },
-    { label: project.pinned ? "Unpin project" : "Pin project", icon: "★", onSelect: () =>
+    {
+      label: project.pinned
+        ? t("project.menu.unpin", "Unpin project")
+        : t("project.menu.pin", "Pin project"),
+      icon: "★",
+      onSelect: () =>
         call("project.pin", { projectId: project.id, pinned: !project.pinned })
           .then(() => refreshSessionsDebounced())
-          .catch((error) => showToast(describeError(error), { kind: "error" })) },
-    { label: "Project Settings…", icon: "⚙", onSelect: () => openProjectSettingsDialog(project) },
-    { label: "Rename…", icon: "✎", onSelect: () => renameProjectInline(group) },
+          .catch((error) => showToast(describeError(error), { kind: "error" })),
+    },
+    {
+      label: t("project.menu.settings", "Project Settings…"),
+      icon: "⚙",
+      onSelect: () => openProjectSettingsDialog(project),
+    },
+    {
+      label: t("project.menu.rename", "Rename…"),
+      icon: "✎",
+      onSelect: () => renameProjectInline(group),
+    },
     ...(otherProjects.length
-      ? [{
-          label: "Merge into…",
-          icon: "⇄",
-          submenu: otherProjects.map((other) => ({
-            label: other.title,
-            hint: other.id,
-            onSelect: () =>
-              call("project.merge", { sourceId: project.id, targetId: other.id })
-                .then(() => refreshSessionsDebounced())
-                .catch((error) => showToast(describeError(error), { kind: "error" })),
-          })),
-        }]
+      ? [
+          {
+            label: t("project.menu.merge", "Merge into…"),
+            icon: "⇄",
+            submenu: otherProjects.map((other) => ({
+              label: other.title,
+              hint: other.id,
+              onSelect: () =>
+                call("project.merge", { sourceId: project.id, targetId: other.id })
+                  .then(() => refreshSessionsDebounced())
+                  .catch((error) => showToast(describeError(error), { kind: "error" })),
+            })),
+          },
+        ]
       : []),
-    { label: "Archive project", icon: "⌫", danger: true, onSelect: () =>
+    {
+      label: t("project.menu.archive", "Archive project"),
+      icon: "⌫",
+      danger: true,
+      onSelect: () =>
         call("project.archive", { projectId: project.id })
           .then(() => refreshSessionsDebounced())
-          .catch((error) => showToast(describeError(error), { kind: "error" })) },
+          .catch((error) => showToast(describeError(error), { kind: "error" })),
+    },
     "separator",
-    { label: "New project…", icon: "＋", onSelect: () => createProjectInline() },
+    {
+      label: t("project.menu.new", "New project…"),
+      icon: "＋",
+      onSelect: () => createProjectInline(),
+    },
   ]);
 }
 
@@ -2088,10 +2116,18 @@ function renameProjectInline(group) {
       type: "text",
       class: "text-input",
       value: group.title,
-      "aria-label": "Project title",
+      "aria-label": t("project.form.title", "Project title"),
     }),
-    h("button", { type: "submit", class: "small primary", text: "Rename" }),
-    h("button", { type: "button", class: "small ghost", text: "Cancel" }),
+    h("button", {
+      type: "submit",
+      class: "small primary",
+      text: t("project.form.rename", "Rename"),
+    }),
+    h("button", {
+      type: "button",
+      class: "small ghost",
+      text: t("common.cancel", "Cancel"),
+    }),
   );
   const [input, , cancel] = [form.querySelector("input"), null, form.querySelectorAll("button")[1]];
   cancel.addEventListener("click", () => form.remove());
@@ -2120,11 +2156,19 @@ function createProjectInline() {
     h("input", {
       type: "text",
       class: "text-input",
-      placeholder: "New project title",
-      "aria-label": "New project title",
+      placeholder: t("project.form.newPlaceholder", "New project title"),
+      "aria-label": t("project.form.newPlaceholder", "New project title"),
     }),
-    h("button", { type: "submit", class: "small primary", text: "Create" }),
-    h("button", { type: "button", class: "small ghost", text: "Cancel" }),
+    h("button", {
+      type: "submit",
+      class: "small primary",
+      text: t("project.form.create", "Create"),
+    }),
+    h("button", {
+      type: "button",
+      class: "small ghost",
+      text: t("common.cancel", "Cancel"),
+    }),
   );
   const input = form.querySelector("input");
   form.querySelectorAll("button")[1].addEventListener("click", () => form.remove());
@@ -2146,13 +2190,13 @@ function createProjectInline() {
 
 function renameSessionDialog(session) {
   formModal({
-    title: "Rename session",
+    title: t("session.rename.title", "Rename session"),
     subtitle: session.id,
-    submitLabel: "Rename",
+    submitLabel: t("session.rename.submit", "Rename"),
     fields: [
       {
         name: "title",
-        label: "Title",
+        label: t("session.rename.field", "Title"),
         type: "text",
         required: true,
         value: session.title || "",
@@ -2174,7 +2218,12 @@ function renameSessionDialog(session) {
           renderHeader();
         }
       }
-      showToast(`Renamed session to "${title}"`);
+      showToast(
+        t("session.rename.toast", "Renamed session to \"{title}\"").replace(
+          "{title}",
+          title,
+        ),
+      );
     },
   });
 }
@@ -2719,7 +2768,7 @@ function autoSessionPurpose(text) {
       .split(/\r?\n/)
       .map((item) => item.trim())
       .find((item) => item.length > 0) || "";
-  if (!line) return "New session";
+  if (!line) return t("newSession.defaultTitle", "New session");
   return line.length > 60 ? `${line.slice(0, 57)}…` : line;
 }
 
@@ -2762,7 +2811,7 @@ async function autoCreateSessionForChat(text) {
 async function createSession({
   parentSessionId = "",
   projectId,
-  purpose = "New session",
+  purpose = t("newSession.defaultTitle", "New session"),
   cwd = "",
   folders = [],
   harness = "coding",
@@ -2817,21 +2866,24 @@ function openSessionFoldersDialog() {
   }
   const current = sessionFoldersList();
   formModal({
-    title: "Session Folders",
-    subtitle: "Manage one or more workspace folders for the active session.",
-    submitLabel: "Save Folders",
+    title: t("session.folders.title", "Session Folders"),
+    subtitle: t(
+      "session.folders.subtitle",
+      "Manage one or more workspace folders for the active session.",
+    ),
+    submitLabel: t("session.folders.save", "Save Folders"),
     fields: [
       {
         name: "folders",
-        label: "Folders",
+        label: t("session.folders.field", "Folders"),
         type: "folders",
-        browseLabel: "Browse…",
+        browseLabel: t("common.browse", "Browse…"),
         value: current,
         placeholder: state.workspace?.workspace || "D:\\wsgit\\Kantoku",
         required: true,
         onBrowse: async (initialDir) => {
           const picked = await attempt("gui.folder.pick", {
-            title: "Add folder to session",
+            title: t("session.folders.add.title", "Add folder to session"),
             initialDir: initialDir || state.workspace?.workspace || "",
           });
           if (picked.ok && picked.value?.path) return picked.value.path;
@@ -2855,7 +2907,12 @@ function openSessionFoldersDialog() {
           state.activeSessionId,
         sessionMetaSummary(),
       );
-      showToast(`Saved ${folders.length} folder${folders.length === 1 ? "" : "s"}`);
+      showToast(
+        t("session.folders.saved", "Saved {count} folder(s)").replace(
+          "{count}",
+          String(folders.length),
+        ),
+      );
     },
   });
 }
@@ -2915,31 +2972,37 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
   }
 
   const modal = formModal({
-    title: "New Session",
+    title: t("newSession.title", "New Session"),
     subtitle: t(
       "harness.newSession.subtitle",
       "Choose title, folders, harness, provider, and model.",
     ),
-    submitLabel: "Start Session",
+    submitLabel: t("newSession.start", "Start Session"),
     fields: [
       {
         name: "purpose",
-        label: "Title",
+        label: t("newSession.titleField", "Title"),
         value: "",
-        placeholder: "New session (blank = 'New session')",
+        placeholder: t(
+          "newSession.titlePlaceholder",
+          "New session (blank = 'New session')",
+        ),
       },
       {
         name: "folders",
-        label: "Folders",
+        label: t("session.folders.field", "Folders"),
         type: "folders",
-        browseLabel: "Browse…",
+        browseLabel: t("common.browse", "Browse…"),
         value: state.workspace?.workspace ? [state.workspace.workspace] : [],
         placeholder: "D:\\wsgit\\Kantoku",
-        hint: "Add one or more folders for this session.",
+        hint: t(
+          "newSession.folders.hint",
+          "Add one or more folders for this session.",
+        ),
         required: true,
         onBrowse: async (initialDir) => {
           const picked = await attempt("gui.folder.pick", {
-            title: "Add session folder",
+            title: t("newSession.folders.add", "Add session folder"),
             initialDir: initialDir || state.workspace?.workspace || "",
           });
           if (picked.ok && picked.value?.path) {
@@ -2961,7 +3024,7 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
         name: "writableDir",
         label: t("harness.writableDir", "Writable folder (Design)"),
         type: "folder",
-        browseLabel: "Browse…",
+        browseLabel: t("common.browse", "Browse…"),
         value: state.workspace?.workspace || "",
         placeholder: "D:\\wsgit\\Kantoku\\doc",
         hint: t(
@@ -2986,7 +3049,7 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
       },
       {
         name: "provider",
-        label: "Provider",
+        label: t("newSession.provider", "Provider"),
         type: "select",
         value: initialId,
         options: providerOptions,
@@ -3002,7 +3065,7 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
       },
       {
         name: "model",
-        label: "Model",
+        label: t("newSession.model", "Model"),
         value: initialModels[0] || defaultModel,
         suggestions: modelSuggestions,
         placeholder: "subq-savant-1.4-free",
@@ -3015,7 +3078,7 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
       await createSession({
         parentSessionId,
         projectId,
-        purpose: values.purpose.trim() || "New session",
+        purpose: values.purpose.trim() || t("newSession.defaultTitle", "New session"),
         cwd: folders[0] || "",
         folders,
         harness: harnessId,
@@ -3033,7 +3096,10 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
 
   const modelField = modelControl?.input?.closest(".field");
   const modelSelect = modelField
-    ? h("select", { class: "select", "aria-label": "Select model" })
+    ? h("select", {
+        class: "select",
+        "aria-label": t("newSession.model.select", "Select model"),
+      })
     : null;
   if (modelField && modelSelect) {
     modelField.insertBefore(modelSelect, modelControl.input);
@@ -3416,8 +3482,15 @@ function renderProviderPanel() {
             type: "button",
             class: `provider-model-row${isCurrent ? " active" : ""}`,
             title: state.activeSessionId
-              ? `Use ${entry.id} / ${modelId} in active session`
-              : `Select ${entry.id} / ${modelId}`,
+              ? t(
+                  "left.providers.useInSession",
+                  "Use {provider} / {model} in active session",
+                )
+                  .replace("{provider}", entry.id)
+                  .replace("{model}", modelId)
+              : t("left.providers.select", "Select {provider} / {model}")
+                  .replace("{provider}", entry.id)
+                  .replace("{model}", modelId),
             text: modelId,
           });
           btn.addEventListener("click", () => {
@@ -3434,7 +3507,12 @@ function renderProviderPanel() {
             renderProviderPanel();
             renderHeader();
             saveCurrentSessionUiState();
-            showToast(`Selected ${entry.id} / ${modelId}`, { kind: "info" });
+            showToast(
+              t("left.providers.selectedToast", "Selected {provider} / {model}")
+                .replace("{provider}", entry.id)
+                .replace("{model}", modelId),
+              { kind: "info" },
+            );
           });
           return btn;
         });
@@ -3442,7 +3520,10 @@ function renderProviderPanel() {
         const fetchBtn = h("button", {
           type: "button",
           class: "ghost tiny",
-          title: `Fetch models for ${entry.id}`,
+          title: t("left.providers.fetchModels", "Fetch models for {provider}").replace(
+            "{provider}",
+            entry.id,
+          ),
           text: "↻",
         });
         fetchBtn.addEventListener("click", async (event) => {
@@ -3457,7 +3538,11 @@ function renderProviderPanel() {
               renderProviderPanel();
               showToast(`${entry.id}: ${fetched.length} models`, { kind: "info" });
             } else {
-              showToast(res.value?.error || describeError(res.error) || "No models returned", {
+              showToast(
+                res.value?.error ||
+                  describeError(res.error) ||
+                  t("left.providers.noModels", "No models returned"),
+                {
                 kind: "error",
               });
             }
@@ -3535,14 +3620,23 @@ function renderProviderPanel() {
     }
     if (nodes.length === 0) {
       container.replaceChildren(
-        h("div", { class: "empty-state", text: "No matching providers or models." }),
+        h("div", {
+          class: "empty-state",
+          text: t("left.providers.noMatching", "No matching providers or models."),
+        }),
       );
     } else {
       container.replaceChildren(...nodes);
     }
   } catch (error) {
     container.replaceChildren(
-      h("div", { class: "empty-state", text: `Failed to render providers: ${describeError(error)}` }),
+      h("div", {
+        class: "empty-state",
+        text: t("left.providers.renderFailed", "Failed to render providers: {error}").replace(
+          "{error}",
+          describeError(error),
+        ),
+      }),
     );
   }
 }
@@ -3806,7 +3900,7 @@ async function openPermissionsDialog() {
 
 function openProjectSettingsDialog(project) {
   if (!project) {
-    showToast("Select a project first", { kind: "info" });
+    showToast(t("project.settings.select", "Select a project first"), { kind: "info" });
     return;
   }
   const current = loadProjectSettings(project.id);
@@ -3814,7 +3908,7 @@ function openProjectSettingsDialog(project) {
     type: "text",
     class: "text-input",
     value: project.title || "",
-    placeholder: "Project title",
+    placeholder: t("project.form.title", "Project title"),
   });
   const wsRoot = state.workspace?.workspace ? [state.workspace.workspace] : [];
   const editor = createPermissionTreeEditor({
@@ -3827,18 +3921,44 @@ function openProjectSettingsDialog(project) {
   const body = h(
     "div",
     { class: "modal-form" },
-    h("div", { class: "field" }, h("label", { class: "field-label", text: "Project Title" }), titleInput),
-    h("div", { class: "field" }, h("label", { class: "field-label", text: "Project File Permissions" }), editor.node),
+    h(
+      "div",
+      { class: "field" },
+      h("label", {
+        class: "field-label",
+        text: t("project.settings.titleField", "Project Title"),
+      }),
+      titleInput,
+    ),
+    h(
+      "div",
+      { class: "field" },
+      h("label", {
+        class: "field-label",
+        text: t("project.settings.permissions", "Project File Permissions"),
+      }),
+      editor.node,
+    ),
   );
   const modal = openModal({
-    title: `Project Settings — ${project.title || project.id}`,
-    subtitle: "Per-project title and Read/Write folder permissions.",
+    title: t("project.settings.title", "Project Settings — {name}").replace(
+      "{name}",
+      project.title || project.id,
+    ),
+    subtitle: t(
+      "project.settings.subtitle",
+      "Per-project title and Read/Write folder permissions.",
+    ),
     width: "min(700px, 92vw)",
     body,
     actions: [
-      { label: "Cancel", className: "ghost small", onSelect: () => modal.close("cancel") },
       {
-        label: "Save",
+        label: t("common.cancel", "Cancel"),
+        className: "ghost small",
+        onSelect: () => modal.close("cancel"),
+      },
+      {
+        label: t("common.save", "Save"),
         className: "primary small",
         onSelect: async () => {
           const nextTitle = titleInput.value.trim();
@@ -3853,7 +3973,12 @@ function openProjectSettingsDialog(project) {
           }
           saveProjectSettings(project.id, editor.values());
           modal.close("save");
-          showToast(`Saved settings for project: ${nextTitle || project.title || project.id}`);
+          showToast(
+            t("project.settings.saved", "Saved settings for project: {name}").replace(
+              "{name}",
+              nextTitle || project.title || project.id,
+            ),
+          );
         },
       },
     ],
@@ -4045,7 +4170,11 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
           showToast(`${provider}: ${models.length} models loaded`, { kind: "info" });
         }
       } else if (!silent) {
-        showToast(res.value?.error || describeError(res.error) || "No models returned", {
+        showToast(
+                res.value?.error ||
+                  describeError(res.error) ||
+                  t("left.providers.noModels", "No models returned"),
+                {
           kind: "error",
         });
       }
@@ -6036,19 +6165,39 @@ async function applyTaskPlan(taskId, plan) {
 
 async function runTaskAction(actionId, task) {
   const action = TASK_ACTIONS.find((item) => item.id === actionId);
+  const actionLabel = action
+    ? t(`tasks.action.${action.id}.label`, action.label)
+    : actionId;
   const plan = taskActionPlan(actionId, task);
   if (!plan) {
-    showToast(`${action?.label || actionId} does not apply to ${task.id}`, { kind: "info" });
+    showToast(
+      t("tasks.action.notApplicable", "{action} does not apply to {id}")
+        .replace("{action}", actionLabel)
+        .replace("{id}", task.id),
+      { kind: "info" },
+    );
     return;
   }
   if (actionId === "cancel" || actionId === "takeover") {
     const ok = await confirmDialog({
-      title: `${action.label} ${task.id}?`,
+      title:
+        actionId === "cancel"
+          ? t("tasks.action.cancel.confirmTitle", "Cancel {id}?").replace("{id}", task.id)
+          : t("tasks.action.takeover.confirmTitle", "Takeover {id}?").replace(
+              "{id}",
+              task.id,
+            ),
       message:
         actionId === "cancel"
-          ? `${task.title || task.id} will be cancelled.`
-          : `${task.title || task.id} will be marked done as a manual takeover.`,
-      confirmLabel: action.label,
+          ? t("tasks.action.cancel.confirmMessage", "{title} will be cancelled.").replace(
+              "{title}",
+              task.title || task.id,
+            )
+          : t(
+              "tasks.action.takeover.confirmMessage",
+              "{title} will be marked done as a manual takeover.",
+            ).replace("{title}", task.title || task.id),
+      confirmLabel: actionLabel,
       danger: actionId === "cancel",
     });
     if (!ok) return;
@@ -6060,17 +6209,32 @@ async function runTaskAction(actionId, task) {
 
 async function runBulkTaskAction(actionId, taskIds) {
   const action = TASK_ACTIONS.find((item) => item.id === actionId);
+  const actionLabel = action
+    ? t(`tasks.action.${action.id}.label`, action.label)
+    : actionId;
   const tasks = taskIds.map((id) => state.tasks.find((task) => task.id === id)).filter(Boolean);
   const { applicable, skipped } = planBulkAction(actionId, tasks);
   if (applicable.length === 0) {
-    showToast(`No selected task supports ${action?.label || actionId}`, { kind: "info" });
+    showToast(
+      t("tasks.bulk.none", "No selected task supports {action}").replace(
+        "{action}",
+        actionLabel,
+      ),
+      { kind: "info" },
+    );
     return;
   }
   if (actionId === "cancel") {
     const ok = await confirmDialog({
-      title: `Cancel ${applicable.length} task${applicable.length === 1 ? "" : "s"}?`,
-      message: "Cancelled tasks stop being scheduled.",
-      confirmLabel: "Cancel tasks",
+      title: t("tasks.bulk.cancelConfirmTitle", "Cancel {count} task(s)?").replace(
+        "{count}",
+        String(applicable.length),
+      ),
+      message: t(
+        "tasks.bulk.cancelConfirmMessage",
+        "Cancelled tasks stop being scheduled.",
+      ),
+      confirmLabel: t("tasks.bulk.cancelConfirmLabel", "Cancel tasks"),
       danger: true,
     });
     if (!ok) return;
@@ -6083,9 +6247,27 @@ async function runBulkTaskAction(actionId, taskIds) {
   await refreshTasksNow();
   tasksView.clearSelection();
   showToast(
-    `${action?.label || actionId}: ${applicable.length - failed} updated${
-      skipped.length ? ` · ${skipped.length} skipped` : ""
-    }${failed ? ` · ${failed} failed` : ""}`,
+    t("tasks.bulk.result", "{action}: {updated} updated{skipped}{failed}")
+      .replace("{action}", actionLabel)
+      .replace("{updated}", String(applicable.length - failed))
+      .replace(
+        "{skipped}",
+        skipped.length
+          ? t("tasks.bulk.skipped", " · {count} skipped").replace(
+              "{count}",
+              String(skipped.length),
+            )
+          : "",
+      )
+      .replace(
+        "{failed}",
+        failed
+          ? t("tasks.bulk.failed", " · {count} failed").replace(
+              "{count}",
+              String(failed),
+            )
+          : "",
+      ),
     { kind: failed ? "error" : "info" },
   );
 }
@@ -6104,10 +6286,15 @@ async function toggleTask(task, done) {
 function openTaskForm({ parent = null, task = null } = {}) {
   const editing = Boolean(task);
   const fields = [
-    { name: "title", label: "Title", required: true, value: task?.title || "" },
+    {
+      name: "title",
+      label: t("tasks.form.title", "Title"),
+      required: true,
+      value: task?.title || "",
+    },
     {
       name: "priority",
-      label: "Priority",
+      label: t("tasks.form.priority", "Priority"),
       type: "number",
       value: task?.priority ?? 0,
       min: 0,
@@ -6115,8 +6302,8 @@ function openTaskForm({ parent = null, task = null } = {}) {
     },
     {
       name: "labels",
-      label: "Labels",
-      placeholder: "comma separated",
+      label: t("tasks.form.labels", "Labels"),
+      placeholder: t("tasks.form.labels.placeholder", "comma separated"),
       value: (task?.labels || []).join(", "),
     },
   ];
@@ -6126,21 +6313,21 @@ function openTaskForm({ parent = null, task = null } = {}) {
       0,
       {
         name: "projectId",
-        label: "Project",
+        label: t("tasks.form.project", "Project"),
         type: "select",
         value: parent ? parent.projectId || "" : activeProjectId() || "",
         options: [
-          { value: "", label: "(no project)" },
+          { value: "", label: t("tasks.form.noProject", "(no project)") },
           ...state.projects.map((project) => ({ value: project.id, label: project.title })),
         ],
       },
       {
         name: "parentId",
-        label: "Parent task",
+        label: t("tasks.form.parent", "Parent task"),
         type: "select",
         value: parent?.id || "",
         options: [
-          { value: "", label: "(root task)" },
+          { value: "", label: t("tasks.form.noParent", "(root task)") },
           ...state.tasks.map((item) => ({
             value: item.id,
             label: `${item.id} · ${truncate(item.title || "", 40)}`,
@@ -6151,29 +6338,37 @@ function openTaskForm({ parent = null, task = null } = {}) {
     fields.push(
       {
         name: "dependsOn",
-        label: "Depends on",
-        placeholder: "comma separated task ids",
+        label: t("tasks.form.dependsOn", "Depends on"),
+        placeholder: t("tasks.form.dependsOn.placeholder", "comma separated task ids"),
       },
       {
         name: "spec",
-        label: "Spec",
+        label: t("tasks.fold.spec", "Spec"),
         type: "textarea",
         rows: 3,
-        placeholder: "Free text or a JSON object",
+        placeholder: t("tasks.form.spec.placeholder", "Free text or a JSON object"),
       },
     );
   }
   formModal({
-    title: editing ? `Edit ${task.id}` : parent ? `New child of ${parent.id}` : "New task",
+    title: editing
+      ? t("tasks.form.editTitle", "Edit {id}").replace("{id}", task.id)
+      : parent
+        ? t("tasks.form.childTitle", "New child of {id}").replace("{id}", parent.id)
+        : t("tasks.form.newTitle", "New task"),
     fields,
-    submitLabel: editing ? "Update" : "Create",
+    submitLabel: editing
+      ? t("tasks.form.update", "Update")
+      : t("tasks.form.create", "Create"),
     onSubmit: async (values) => {
       if (editing) {
         const params = { taskId: task.id, title: values.title };
         params.priority = Number(values.priority) || 0;
         params.labels = parseList(values.labels);
         await call("task.update", params);
-        showToast(`Updated ${task.id}`);
+        showToast(
+          t("tasks.form.updated", "Updated {id}").replace("{id}", task.id),
+        );
       } else {
         const params = { title: values.title, priority: Number(values.priority) || 0 };
         if (values.projectId) params.projectId = values.projectId;
@@ -6190,7 +6385,9 @@ function openTaskForm({ parent = null, task = null } = {}) {
           }
         }
         const created = await call("task.create", params);
-        showToast(`Created ${created.id}`);
+        showToast(
+          t("tasks.form.created", "Created {id}").replace("{id}", created.id),
+        );
       }
       await refreshTasksNow();
     },
@@ -6199,26 +6396,32 @@ function openTaskForm({ parent = null, task = null } = {}) {
 
 function openTaskImport() {
   formModal({
-    title: "Import Markdown cards",
-    subtitle: "Each card starts with a heading such as “## T-10 Title” and may declare “Depends on: T-1”.",
+    title: t("tasks.import.title", "Import Markdown cards"),
+    subtitle: t(
+      "tasks.import.subtitle",
+      "Each card starts with a heading such as “## T-10 Title” and may declare “Depends on: T-1”.",
+    ),
     width: "560px",
     fields: [
       {
         name: "markdown",
-        label: "Markdown",
+        label: t("tasks.import.markdown", "Markdown"),
         type: "textarea",
         rows: 14,
         required: true,
-        placeholder: "## T-10 First card\nDepends on: T-1\n\nBody…",
+        placeholder: t(
+          "tasks.import.placeholder",
+          "## T-10 First card\nDepends on: T-1\n\nBody…",
+        ),
       },
       {
         name: "overwrite",
-        label: "Overwrite tasks with the same id",
+        label: t("tasks.import.overwrite", "Overwrite tasks with the same id"),
         type: "checkbox",
         value: false,
       },
     ],
-    submitLabel: "Import",
+    submitLabel: t("tasks.import.submit", "Import"),
     onSubmit: async (values) => {
       const result = await call("task.import", {
         markdown: values.markdown,
@@ -6227,9 +6430,20 @@ function openTaskImport() {
       if (!result.ok && result.errors?.length) {
         throw new Error(result.errors.join("\n"));
       }
-      showToast(`Imported ${result.importedIds?.length || 0} task(s)`);
+      showToast(
+        t("tasks.import.done", "Imported {count} task(s)").replace(
+          "{count}",
+          String(result.importedIds?.length || 0),
+        ),
+      );
       if (result.errors?.length) {
-        showToast(`${result.errors.length} card(s) had errors`, { kind: "error" });
+        showToast(
+          t("tasks.import.errors", "{count} card(s) had errors").replace(
+            "{count}",
+            String(result.errors.length),
+          ),
+          { kind: "error" },
+        );
       }
       await refreshTasksNow();
     },
@@ -6238,26 +6452,42 @@ function openTaskImport() {
 
 function taskMenu(task, anchor) {
   const actions = TASK_ACTIONS.filter((action) => taskActionPlan(action.id, task));
+  const statusLabel = t(`tasks.status.${task.status}`, String(task.status));
   openMenu(anchor, [
-    { heading: `${task.id} · ${task.status}` },
+    { heading: `${task.id} · ${statusLabel}` },
     ...actions.map((action) => ({
-      label: action.label,
+      label: t(`tasks.action.${action.id}.label`, action.label),
+      title: t(`tasks.action.${action.id}.title`, action.title),
       icon: action.icon,
       danger: action.danger,
       onSelect: () => runTaskAction(action.id, task),
     })),
     "separator",
-    { label: "Edit…", icon: "✎", onSelect: () => openTaskForm({ task }) },
-    { label: "New child…", icon: "＋", onSelect: () => openTaskForm({ parent: task }) },
     {
-      label: "Delete",
+      label: t("tasks.menu.edit", "Edit…"),
+      icon: "✎",
+      onSelect: () => openTaskForm({ task }),
+    },
+    {
+      label: t("tasks.menu.newChild", "New child…"),
+      icon: "＋",
+      onSelect: () => openTaskForm({ parent: task }),
+    },
+    {
+      label: t("tasks.menu.delete", "Delete"),
       icon: "⌫",
       danger: true,
       onSelect: async () => {
         const ok = await confirmDialog({
-          title: `Delete ${task.id}?`,
-          message: "The task file is removed. This cannot be undone.",
-          confirmLabel: "Delete",
+          title: t("tasks.menu.delete.title", "Delete {id}?").replace(
+            "{id}",
+            task.id,
+          ),
+          message: t(
+            "tasks.menu.delete.message",
+            "The task file is removed. This cannot be undone.",
+          ),
+          confirmLabel: t("tasks.menu.delete.confirm", "Delete"),
           danger: true,
         });
         if (!ok) return;
