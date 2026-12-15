@@ -787,6 +787,21 @@ export function installDemoBridge() {
         }
         return { ok: true };
       }
+      case "session.generate_title": {
+        const title = "Demo session title";
+        for (const item of [SESSIONS, sessions]) {
+          const session = item.find((entry) => entry.sessionId === params.sessionId);
+          if (session) session.purpose = title;
+        }
+        const node = GRAPH_NODES.find((item) => item.sessionId === params.sessionId);
+        if (node) node.purpose = title;
+        return {
+          ok: true,
+          sessionId: params.sessionId,
+          title,
+          data: { sessionId: params.sessionId, title },
+        };
+      }
       case "session.rename": {
         const title = String(params.title || "").trim();
         if (!title) {

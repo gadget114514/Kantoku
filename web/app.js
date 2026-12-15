@@ -2532,6 +2532,42 @@ function renameSessionDialog(session) {
   });
 }
 
+async function nameSessionWithLlm(session) {
+  if (!session?.id) return;
+  showToast(t("session.llmName.working", "LLM is naming the session…"), {
+    kind: "info",
+  });
+  try {
+    const result = await call("session.generate_title", { sessionId: session.id });
+    const title = String(result?.title || result?.data?.title || "").trim();
+    await refreshSessionsNow();
+    if (state.activeSessionId === session.id) {
+      const detail = await attempt("session.get", { sessionId: session.id });
+      if (detail.ok) {
+        state.activeSession = detail.value;
+        chat.setTitle(
+          detail.value.info?.purpose ||
+            detail.value.session?.title ||
+            title ||
+            session.title,
+          sessionMetaSummary(),
+        );
+        renderHeader();
+      }
+    }
+    if (title) {
+      showToast(
+        t("session.llmName.toast", "Named session \"{title}\"").replace(
+          "{title}",
+          title,
+        ),
+      );
+    }
+  } catch (error) {
+    showToast(describeError(error), { kind: "error" });
+  }
+}
+
 async function copySessionId(id = state.activeSessionId) {
   const sessionId = String(id || "").trim();
   if (!sessionId) return;
@@ -2608,6 +2644,11 @@ function sessionMenu(session, anchor) {
       label: t("session.menu.rename", "Rename…"),
       icon: "✎",
       onSelect: () => renameSessionDialog(session),
+    },
+    {
+      label: t("session.menu.llmName", "Name session with LLM"),
+      icon: "✨",
+      onSelect: () => nameSessionWithLlm(session),
     },
     {
       label: pinned

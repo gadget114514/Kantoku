@@ -1173,6 +1173,19 @@ bool path_exists(const Path& path) {
   return std::filesystem::exists(path, ec);
 }
 
+bool reveal_in_file_manager(const Path& path, std::string* error) {
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec)) {
+    if (error != nullptr) {
+      *error = "path does not exist: " + path.string();
+    }
+    return false;
+  }
+  const Path target =
+      std::filesystem::is_directory(path, ec) ? path : path.parent_path();
+  return open_in_default_app(target.empty() ? path : target, error);
+}
+
 bool open_in_default_app(const Path& path, std::string* error) {
   const std::string target = path.string();
   const pid_t pid = fork();

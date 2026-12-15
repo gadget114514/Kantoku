@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "core/exec/json_utf8.h"
+#include "core/agent/context_assembler.h"
 #include "core/mcp/mcp_config.h"
 #include "core/mcp/mcp_manager.h"
 #include "core/recall/recall.h"
@@ -882,6 +883,8 @@ void RpcDispatcher::register_methods() {
   register_method("session.rename", [this](const auto& p) {
     return session_manage("rename", p);
   });
+  register_method("session.generate_title",
+                  [this](const auto& p) { return session_generate_title(p); });
   register_method("session.plan", [this](const auto& p) {
     return session_manage("plan", p);
   });
@@ -1109,6 +1112,8 @@ void RpcDispatcher::register_methods() {
                   [this](const auto& p) { return gui_fs_list(p); });
   register_method("gui.fs.read",
                   [this](const auto& p) { return gui_fs_read(p); });
+  register_method("gui.fs.reveal",
+                  [this](const auto& p) { return gui_fs_reveal(p); });
   register_method("rpc.shutdown",
                   [this](const auto& p) { return rpc_shutdown(p); });
 }
@@ -1566,6 +1571,84 @@ nlohmann::json RpcDispatcher::session_read(const nlohmann::json& params) {
           {"matched", matched.size()},
           {"total", loaded->entries().size()},
           {"activeLeaf", loaded->active_leaf()}};
+}
+
+nlohmann::json RpcDispatcher::session_generate_title(
+    const nlohmann::json& params) {
+  if (agent_ == nullptr) {
+    fail(ErrorCode::Unsupported, "agent runtime is not configured");
+  }
+  const std::string id = session_id_param(params);
+  if (id.empty()) {
+    fail(ErrorCode::InvalidParams, "sessionId is required");
+  }
+  std::string error;
+  const auto loaded = load_session(id, &error);
+  if (!loaded.has_value()) {
+    fail(ErrorCode::NotFound, error.empty() ? "session not found: " + id
+                                           : error);
+  }
+  std::vector<std::string> messages;
+  const std::vector<std::string> path_ids = loaded->path_to(loaded->active_leaf());
+  for (const std::string& entry_id : path_ids) {
+    const session::SessionEntry* entry = loaded->find(entry_id);
+    if (entry == nullptr) continue;
+    if (entry->type == session::EntryType::Message) {
+      const std::string role = entry->value.value("role", std::string());
+      if (role != "user" && role != "assistant" && role != "supervisor") {
+        continue;
+      }
+      std::string content = agent::ContextAssembler::content_to_text(
+          entry->value.contains("content") ? entry->value.at("content")
+                                           : nlohmann::json());
+      const auto first = content.find_first_not_of(" \t\r\n");
+      if (first == std::string::npos) continue;
+      content = content.substr(first);
+      if (content.rfind("[TOOL ", 0) == 0) continue;
+      if (content.rfind("[SESSION PURPOSE]", 0) == 0) continue;
+      messages.push_back(role + ": " +
+                         platform::truncate_utf8_bytes(content, 1600));
+    } else if (entry->type == session::EntryType::Compaction) {
+      const std::string summary = entry->value.value("summary", std::string());
+      if (!summary.empty()) {
+        messages.push_back("summary: " +
+                           platform::truncate_utf8_bytes(summary, 1600));
+      }
+    }
+  }
+  std::string source;
+  const std::size_t keep_recent = 8;
+  if (messages.size() <= keep_recent) {
+    for (const auto& line : messages) {
+      source += line;
+      source += "\n";
+    }
+  } else {
+    source += messages.front() + "\n";
+    for (std::size_t i = messages.size() - keep_recent; i < messages.size();
+         ++i) {
+      source += messages[i] + "\n";
+    }
+  }
+  source = platform::truncate_utf8_bytes(source, 6000);
+  if (source.empty()) {
+    fail(ErrorCode::InvalidParams,
+         "session has no conversation content to name");
+  }
+  std::string title_error;
+  const std::string title = agent_->suggest_session_title(source, &title_error);
+  if (title.empty()) {
+    fail(ErrorCode::ApplicationError,
+         title_error.empty() ? "failed to generate session title" : title_error);
+  }
+  const nlohmann::json renamed =
+      session_manage("rename", {{"sessionId", id}, {"title", title}},
+                     "llm");
+  nlohmann::json result = renamed;
+  if (result.is_object()) {
+    result["title"] = title;
+  }
+  return result;
 }
 
 nlohmann::json RpcDispatcher::session_output(const nlohmann::json& params) {
@@ -3429,6 +3512,25 @@ nlohmann::json RpcDispatcher::gui_fs_read(const nlohmann::json& params) {
   }
   const std::filesystem::path target = fs::resolve_path(workspace, raw);
   return fs::read_file(target);
+}
+
+nlohmann::json RpcDispatcher::gui_fs_reveal(const nlohmann::json& params) {
+  std::filesystem::path workspace = options_.workspace;
+  if (workspace.empty()) {
+    workspace = options_.data_dir.parent_path();
+  }
+  const std::string raw = param_string(params, "path");
+  if (raw.empty()) {
+    return {{"ok", false}, {"error", "path is required"}};
+  }
+  const std::filesystem::path target = fs::resolve_path(workspace, raw);
+  std::string error;
+  const bool ok = platform::reveal_in_file_manager(target, &error);
+  nlohmann::json result = {{"ok", ok}, {"path", platform::path_to_utf8(target)}};
+  if (!ok) {
+    result["error"] = error;
+  }
+  return result;
 }
 
 nlohmann::json RpcDispatcher::workspace_list(const nlohmann::json& params) {

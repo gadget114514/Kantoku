@@ -98,6 +98,16 @@ class IAgentService {
                          const std::string& text, std::string* error) = 0;
   virtual bool cancel(const std::string& session_id, std::string* error) = 0;
   virtual nlohmann::json status() const = 0;
+  // Asks the configured LLM for a short session title summarizing the
+  // supplied conversation text. Returns an empty string on failure.
+  virtual std::string suggest_session_title(const std::string& content,
+                                            std::string* error) {
+    (void)content;
+    if (error != nullptr) {
+      *error = "session title generation is not supported by this runtime";
+    }
+    return {};
+  }
 };
 
 struct SessionAgentServiceOptions {
@@ -141,6 +151,8 @@ class SessionAgentService final : public IAgentService {
                  std::string* error) override;
   bool cancel(const std::string& session_id, std::string* error) override;
   nlohmann::json status() const override;
+  std::string suggest_session_title(const std::string& content,
+                                    std::string* error) override;
 
   const agent::AgentConfig& config() const { return options_.config; }
   bool update_config(agent::AgentConfig new_config, std::string* error);

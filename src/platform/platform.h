@@ -67,6 +67,10 @@ void append_private_dir_deny(std::vector<Path>* dirs);
 // Returns false and fills `error` when the request could not be started.
 bool open_in_default_app(const Path& path, std::string* error = nullptr);
 
+// Opens the OS file manager focused on `path` (reveals/selects it when the
+// platform supports that). Returns false and fills `error` on failure.
+bool reveal_in_file_manager(const Path& path, std::string* error = nullptr);
+
 std::string os_name();
 
 class FileLock {

@@ -368,6 +368,29 @@ bool open_in_default_app(const Path& path, std::string* error) {
   return false;
 }
 
+bool reveal_in_file_manager(const Path& path, std::string* error) {
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec)) {
+    if (error != nullptr) {
+      *error = "path does not exist: " + path_to_utf8(path);
+    }
+    return false;
+  }
+  const std::wstring arguments = L"/select,\"" + path.native() + L"\"";
+  const HINSTANCE result = ShellExecuteW(nullptr, L"open", L"explorer.exe",
+                                         arguments.c_str(), nullptr,
+                                         SW_SHOWNORMAL);
+  const auto code = reinterpret_cast<INT_PTR>(result);
+  if (code > 32) {
+    return true;
+  }
+  if (error != nullptr) {
+    *error = "failed to open file manager for " + path_to_utf8(path) +
+             " (ShellExecute error " + std::to_string(code) + ")";
+  }
+  return false;
+}
+
 std::string os_name() { return "windows"; }
 
 FileLock::~FileLock() { release(); }

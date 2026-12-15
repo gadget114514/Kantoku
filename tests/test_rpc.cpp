@@ -1258,6 +1258,44 @@ void test_file_browser_rpc() {
   CHECK(!missing.value("ok", true));
 }
 
+void test_session_generate_title_rpc() {
+  Workspace ws = make_workspace("session_title");
+  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  RpcClient client(dispatcher);
+  MockProvider provider;
+  rpc::SessionAgentServiceOptions options;
+  options.data_dir = ws.data_dir;
+  options.workspace = ws.workspace;
+  options.provider =
+      std::shared_ptr<llm::ILlmProvider>(&provider, [](llm::ILlmProvider*) {});
+  options.config = agent::default_agent_config(ws.data_dir);
+  options.config.provider.model = "mock-model";
+  options.config.roles.router = "router-model";
+  rpc::SessionAgentService service(std::move(options));
+  dispatcher.set_agent_service(&service);
+
+  const json created =
+      result_of(client.call("session.create", {{"purpose", "untitled"}}));
+  const std::string session_id = created.value("sessionId", std::string());
+  CHECK(!session_id.empty());
+  const auto path = rpc::find_session_file(ws.data_dir, session_id);
+  auto saved = kantoku::session::Session::load(path);
+  CHECK(saved.has_value());
+  if (saved.has_value()) {
+    saved->append_message("user", "Build a login page");
+    CHECK(saved->save());
+  }
+  const json generated = result_of(client.call(
+      "session.generate_title", {{"sessionId", session_id}}));
+  CHECK(generated.value("title", std::string()) == "Hello from mock");
+  CHECK(has_event(client.events(), "session.renamed"));
+  const json fetched = result_of(
+      client.call("session.get", {{"sessionId", session_id}}));
+  CHECK(fetched.at("session").value("title", std::string()) ==
+        "Hello from mock");
+  dispatcher.set_agent_service(nullptr);
+}
+
 void test_topic_shift_rpc() {
   Workspace ws = make_workspace("topic");
   rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
@@ -2604,6 +2642,7 @@ int main() {
   test_agent_prompt_catalog_provider();
   test_agent_concurrent_sessions();
   test_file_browser_rpc();
+  test_session_generate_title_rpc();
   test_topic_shift_rpc();
 
   const int failures = kantoku_test::failures();

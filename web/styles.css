@@ -3032,7 +3032,7 @@ button.solid.danger:hover:not(:disabled) {
   gap: 4px;
   min-height: 19px;
   height: 19px;
-  padding: 0 4px 0 calc(4px + var(--depth, 0) * 12px);
+  padding: 0 4px 0 calc(4px + var(--depth, 0) * 14px);
   border-radius: 4px;
   color: var(--text-2);
   font-size: 11px;
@@ -3095,7 +3095,7 @@ button.solid.danger:hover:not(:disabled) {
 .file-hint {
   height: 18px;
   line-height: 18px;
-  padding-left: calc(4px + var(--depth, 0) * 12px);
+  padding-left: calc(4px + var(--depth, 0) * 14px);
   overflow: hidden;
   color: var(--faint);
   font-family: var(--mono);

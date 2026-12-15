@@ -2,8 +2,9 @@
 // workspace folder, with shortcuts for the home folder and every filesystem
 // root so the whole machine can be browsed.
 
-import { h } from "./dom.js";
+import { h, copyText, showToast } from "./dom.js";
 import { formatFileSize, formatTimestamp } from "./format.js";
+import { openMenu } from "./menu.js";
 import { t } from "./i18n.js";
 
 function basename(path) {
@@ -77,8 +78,8 @@ export function createFilesPanel(
       tabindex: "0",
       title: path,
       dataset: { path, kind: node.kind || "file" },
-      style: `--depth:${depth}`,
     });
+    row.style.setProperty("--depth", String(Math.min(depth, 24)));
     const caret = h("span", {
       class: `file-caret${isDir ? "" : " spacer"}`,
       text: isDir ? (isExpanded ? "▾" : "▸") : "",
@@ -130,39 +131,66 @@ export function createFilesPanel(
         activate();
       }
     });
+    row.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      openMenu(row, [
+        { heading: node.name || basename(path) || path },
+        {
+          label: t("files.menu.reveal", "Show in Explorer"),
+          icon: "📂",
+          onSelect: async () => {
+            try {
+              const result = await call("gui.fs.reveal", { path });
+              if (!result?.ok) {
+                showToast(
+                  result?.error || t("files.revealFailed", "Failed to open file manager"),
+                  { kind: "error" },
+                );
+              }
+            } catch (error) {
+              showToast(errorText(error), { kind: "error" });
+            }
+          },
+        },
+        {
+          label: t("files.menu.copyPath", "Copy path"),
+          icon: "⧉",
+          onSelect: async () => {
+            const copied = await copyText(path);
+            showToast(
+              copied
+                ? t("files.pathCopied", "Path copied")
+                : t("files.copyPathFailed", "Failed to copy path"),
+              { kind: copied ? "info" : "error" },
+            );
+          },
+        },
+      ]);
+    });
 
     if (!isDir || !isExpanded) return;
     const branch = h("div", { class: "file-children", role: "group" });
     parent.append(branch);
+    const hintRow = (className, text) => {
+      const node = h("div", {
+        class: `file-hint${className ? ` ${className}` : ""}`,
+        text,
+      });
+      node.style.setProperty("--depth", String(Math.min(depth + 1, 24)));
+      return node;
+    };
     if (loading.has(path) && !children.has(path)) {
-      branch.append(
-        h("div", {
-          class: "file-hint",
-          style: `--depth:${depth + 1}`,
-          text: t("files.loading", "Loading…"),
-        }),
-      );
+      branch.append(hintRow("", t("files.loading", "Loading…")));
     } else if (errors.has(path)) {
-      branch.append(
-        h("div", {
-          class: "file-hint error",
-          style: `--depth:${depth + 1}`,
-          text: errors.get(path),
-        }),
-      );
+      branch.append(hintRow("error", errors.get(path)));
     } else {
       const data = children.get(path) || { entries: [], truncated: false };
       for (const entry of data.entries) {
         renderBranch(branch, entry, depth + 1);
       }
       if (data.truncated) {
-        branch.append(
-          h("div", {
-            class: "file-hint",
-            style: `--depth:${depth + 1}`,
-            text: t("files.truncated", "… truncated"),
-          }),
-        );
+        branch.append(hintRow("", t("files.truncated", "… truncated")));
       }
     }
   }

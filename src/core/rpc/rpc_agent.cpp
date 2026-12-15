@@ -183,13 +183,18 @@ std::string clean_generated_title(const std::string& raw) {
 
 std::string generate_session_title(llm::ILlmProvider& provider,
                                    const std::string& model,
-                                   const std::string& prompt) {
+                                   const std::string& prompt,
+                                   const std::string& system_prompt = {}) {
   llm::LlmRequest request;
   request.model = model;
   request.system =
-      "You name chat sessions. Reply with only a short title (at most 8 "
-      "words, no quotes, no trailing punctuation) that summarizes the user's "
-      "first message. Write the title in the same language as the message.";
+      system_prompt.empty()
+          ? std::string(
+                "You name chat sessions. Reply with only a short title (at "
+                "most 8 words, no quotes, no trailing punctuation) that "
+                "summarizes the user's first message. Write the title in the "
+                "same language as the message.")
+          : system_prompt;
   request.temperature = 0.0;
   request.max_tokens = 60;
   llm::LlmMessage message;
@@ -861,6 +866,50 @@ nlohmann::json SessionAgentService::status() const {
           {"runs", runs_},
           {"partialText", primary_partial},
           {"activeRuns", std::move(active)}};
+}
+
+std::string SessionAgentService::suggest_session_title(
+    const std::string& content, std::string* error) {
+  std::string local_error;
+  std::string* target_error = error == nullptr ? &local_error : error;
+  target_error->clear();
+  if (content.empty()) {
+    *target_error = "session has no conversation content to name";
+    return {};
+  }
+  std::shared_ptr<llm::ILlmProvider> provider;
+  agent::AgentConfig config;
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    provider = options_.provider;
+    config = options_.config;
+  }
+  if (provider == nullptr) {
+    *target_error = "no LLM provider configured for session naming";
+    return {};
+  }
+  std::string model = config.roles.model_for(agent::Role::Router);
+  if (model.empty()) {
+    model = config.provider.model;
+  }
+  if (model.empty()) {
+    model = config.roles.default_model;
+  }
+  try {
+    const std::string title = generate_session_title(
+        *provider, model, content,
+        "You name chat sessions. Reply with only a short title (at most 8 "
+        "words, no quotes, no trailing punctuation) that summarizes the "
+        "conversation. Write the title in the same language as the "
+        "conversation.");
+    if (title.empty()) {
+      *target_error = "LLM returned an empty session title";
+    }
+    return title;
+  } catch (const std::exception& exception) {
+    *target_error = exception.what();
+    return {};
+  }
 }
 
 }  // namespace kantoku::rpc
