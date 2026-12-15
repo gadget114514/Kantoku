@@ -1296,6 +1296,69 @@ void test_session_generate_title_rpc() {
   dispatcher.set_agent_service(nullptr);
 }
 
+void test_session_summarize_context_rpc() {
+  Workspace ws = make_workspace("session_summarize");
+  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  RpcClient client(dispatcher);
+  MockProvider provider;
+  agent::HybridCompactionConfig compaction_config;
+  compaction_config.keep_recent_messages = 1;
+  compaction_config.max_summary_lines = 10;
+  compaction_config.max_message_lines = 2;
+  compaction_config.max_message_bytes = 80;
+  agent::HybridCompactor compactor(compaction_config, nullptr);
+
+  rpc::SessionAgentServiceOptions options;
+  options.data_dir = ws.data_dir;
+  options.workspace = ws.workspace;
+  options.provider =
+      std::shared_ptr<llm::ILlmProvider>(&provider, [](llm::ILlmProvider*) {});
+  options.config = agent::default_agent_config(ws.data_dir);
+  options.config.provider.model = "mock-model";
+  options.config.compaction.keep_recent_messages = 1;
+  options.compactor = &compactor;
+  rpc::SessionAgentService service(std::move(options));
+  dispatcher.set_agent_service(&service);
+
+  const json created =
+      result_of(client.call("session.create", {{"purpose", "summarize"}}));
+  const std::string session_id = created.value("sessionId", std::string());
+  CHECK(!session_id.empty());
+  const auto path = rpc::find_session_file(ws.data_dir, session_id);
+  auto saved = kantoku::session::Session::load(path);
+  CHECK(saved.has_value());
+  if (saved.has_value()) {
+    for (int i = 0; i < 6; ++i) {
+      saved->append_message(
+          i % 2 == 0 ? "user" : "assistant",
+          "message " + std::to_string(i) + "\n" +
+              std::string(40, static_cast<char>('a' + i)));
+    }
+    CHECK(saved->save());
+  }
+
+  const json result = result_of(client.call(
+      "session.summarize_context", {{"sessionId", session_id}}));
+  CHECK(result.value("ok", false));
+  CHECK(!result.value("summary", std::string()).empty());
+  CHECK(result.value("tokensBefore", 0) > result.value("tokensAfter", 0));
+  CHECK(has_event(client.events(), "session.compacted"));
+
+  const auto after = kantoku::session::Session::load(path);
+  CHECK(after.has_value());
+  bool wrote_tokens_after = false;
+  if (after.has_value()) {
+    for (const auto& entry : after->entries()) {
+      if (entry.value.value("type", std::string()) == "compaction" &&
+          entry.value.value("tokensAfter", 0) > 0) {
+        wrote_tokens_after = true;
+      }
+    }
+  }
+  CHECK(wrote_tokens_after);
+  dispatcher.set_agent_service(nullptr);
+}
+
 void test_topic_shift_rpc() {
   Workspace ws = make_workspace("topic");
   rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
@@ -2643,6 +2706,7 @@ int main() {
   test_agent_concurrent_sessions();
   test_file_browser_rpc();
   test_session_generate_title_rpc();
+  test_session_summarize_context_rpc();
   test_topic_shift_rpc();
 
   const int failures = kantoku_test::failures();

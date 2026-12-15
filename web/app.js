@@ -2568,6 +2568,37 @@ async function nameSessionWithLlm(session) {
   }
 }
 
+async function summarizeSessionContext(session) {
+  if (!session?.id) return;
+  showToast(
+    t("session.summarize.working", "Summarizing the session context…"),
+    { kind: "info" },
+  );
+  try {
+    const result = await call("session.summarize_context", {
+      sessionId: session.id,
+    });
+    await refreshSessionsNow();
+    if (state.activeSessionId === session.id) {
+      await reloadActiveSessionEntries(session.id);
+    }
+    const before = Number(result?.tokensBefore);
+    const after = Number(result?.tokensAfter);
+    const message =
+      Number.isFinite(before) && Number.isFinite(after) && before > 0
+        ? t(
+            "session.summarize.toast",
+            "Context summarized ({before} → {after} tokens)",
+          )
+            .replace("{before}", String(before))
+            .replace("{after}", String(after))
+        : t("session.summarize.toastSimple", "Context summarized");
+    showToast(message);
+  } catch (error) {
+    showToast(describeError(error), { kind: "error" });
+  }
+}
+
 async function copySessionId(id = state.activeSessionId) {
   const sessionId = String(id || "").trim();
   if (!sessionId) return;
@@ -2649,6 +2680,11 @@ function sessionMenu(session, anchor) {
       label: t("session.menu.llmName", "Name session with LLM"),
       icon: "✨",
       onSelect: () => nameSessionWithLlm(session),
+    },
+    {
+      label: t("session.menu.summarize", "Summarize context"),
+      icon: "⤓",
+      onSelect: () => summarizeSessionContext(session),
     },
     {
       label: pinned

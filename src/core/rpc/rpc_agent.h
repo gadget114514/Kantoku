@@ -108,6 +108,15 @@ class IAgentService {
     }
     return {};
   }
+  // Summarizes the session context on demand and persists a compaction entry.
+  virtual nlohmann::json summarize_context(const std::string& session_id,
+                                           std::string* error) {
+    (void)session_id;
+    if (error != nullptr) {
+      *error = "context summarization is not supported by this runtime";
+    }
+    return nullptr;
+  }
 };
 
 struct SessionAgentServiceOptions {
@@ -153,6 +162,8 @@ class SessionAgentService final : public IAgentService {
   nlohmann::json status() const override;
   std::string suggest_session_title(const std::string& content,
                                     std::string* error) override;
+  nlohmann::json summarize_context(const std::string& session_id,
+                                   std::string* error) override;
 
   const agent::AgentConfig& config() const { return options_.config; }
   bool update_config(agent::AgentConfig new_config, std::string* error);

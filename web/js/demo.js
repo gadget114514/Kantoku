@@ -643,7 +643,7 @@ export function installDemoBridge() {
       case "rpc.version":
         return {
           name: "kantoku-demo",
-          version: "0.0.2",
+          version: "0.0.3",
           protocolVersion: "1.0",
           jsonrpc: "2.0",
           methods: ["workspace.status", "session.list", "task.list"],
@@ -802,6 +802,15 @@ export function installDemoBridge() {
           data: { sessionId: params.sessionId, title },
         };
       }
+      case "session.summarize_context":
+        return {
+          ok: true,
+          sessionId: params.sessionId,
+          summary: "Demo context summary",
+          tokensBefore: 48200,
+          tokensAfter: 12400,
+          usedLlm: false,
+        };
       case "session.rename": {
         const title = String(params.title || "").trim();
         if (!title) {

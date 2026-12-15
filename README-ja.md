@@ -42,7 +42,7 @@ cmake --build build --config Release
 ## Windows インストーラの作成（Inno Setup 6）
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Version 0.0.2
+powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Version 0.0.3
 ```
 
 または `dist\win64\` へバイナリを配置した状態で `ISCC.exe` を直接実行します：

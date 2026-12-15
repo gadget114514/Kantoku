@@ -885,6 +885,8 @@ void RpcDispatcher::register_methods() {
   });
   register_method("session.generate_title",
                   [this](const auto& p) { return session_generate_title(p); });
+  register_method("session.summarize_context",
+                  [this](const auto& p) { return session_summarize_context(p); });
   register_method("session.plan", [this](const auto& p) {
     return session_manage("plan", p);
   });
@@ -1648,6 +1650,29 @@ nlohmann::json RpcDispatcher::session_generate_title(
   if (result.is_object()) {
     result["title"] = title;
   }
+  return result;
+}
+
+nlohmann::json RpcDispatcher::session_summarize_context(
+    const nlohmann::json& params) {
+  if (agent_ == nullptr) {
+    fail(ErrorCode::Unsupported, "agent runtime is not configured");
+  }
+  const std::string id = session_id_param(params);
+  if (id.empty()) {
+    fail(ErrorCode::InvalidParams, "sessionId is required");
+  }
+  std::string error;
+  const nlohmann::json result = agent_->summarize_context(id, &error);
+  if (result.is_null()) {
+    fail(ErrorCode::ApplicationError,
+         error.empty() ? "failed to summarize session context" : error);
+  }
+  emit_event("session.compacted",
+             {{"sessionId", id},
+              {"tokensBefore", result.value("tokensBefore", 0)},
+              {"tokensAfter", result.value("tokensAfter", 0)},
+              {"usedLlm", result.value("usedLlm", false)}});
   return result;
 }
 

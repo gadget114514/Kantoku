@@ -868,6 +868,115 @@ nlohmann::json SessionAgentService::status() const {
           {"activeRuns", std::move(active)}};
 }
 
+nlohmann::json SessionAgentService::summarize_context(
+    const std::string& session_id, std::string* error) {
+  std::string local_error;
+  std::string* target_error = error == nullptr ? &local_error : error;
+  target_error->clear();
+  if (session_id.empty()) {
+    *target_error = "sessionId is required";
+    return nullptr;
+  }
+  agent::ICompactor* compactor = nullptr;
+  agent::AgentConfig config;
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (active_runs_.count(session_id) > 0) {
+      *target_error =
+          "cannot summarize context while this session has an active run";
+      return nullptr;
+    }
+    compactor = options_.compactor;
+    config = options_.config;
+  }
+  if (compactor == nullptr) {
+    *target_error = "context compactor is not configured";
+    return nullptr;
+  }
+  const std::filesystem::path path =
+      find_session_file(options_.data_dir, session_id);
+  if (path.empty()) {
+    *target_error = "session not found: " + session_id;
+    return nullptr;
+  }
+  auto loaded = session::Session::load(path, target_error);
+  if (!loaded.has_value()) {
+    if (target_error->empty()) {
+      *target_error = "failed to load session";
+    }
+    return nullptr;
+  }
+
+  agent::CompactionRequest request;
+  request.context_window = 1;
+  request.trigger_ratio = 0.5;
+  for (const auto& item : loaded->build_context()) {
+    if (!item.message.is_object()) {
+      continue;
+    }
+    const std::string role = [&]() {
+      const auto it = item.message.find("role");
+      return it != item.message.end() && it->is_string()
+                 ? it->get<std::string>()
+                 : std::string();
+    }();
+    const std::string content = agent::ContextAssembler::content_to_text(
+        item.message.contains("content") ? item.message.at("content")
+                                         : nlohmann::json());
+    if (content.empty() ||
+        agent::ContextAssembler::is_ephemeral_content(content)) {
+      continue;
+    }
+    agent::CompactionMessage message;
+    message.entry_id = item.entryId;
+    message.role = role.empty() ? "user" : role;
+    message.content = content;
+    request.history.push_back(std::move(message));
+  }
+  if (request.history.size() <= 1) {
+    *target_error = "not enough conversation history to summarize";
+    return nullptr;
+  }
+  const std::size_t keep_recent = std::min<std::size_t>(
+      config.compaction.keep_recent_messages > 0
+          ? config.compaction.keep_recent_messages
+          : 4,
+      request.history.size() - 1);
+  request.keep_recent_messages = std::max<std::size_t>(1, keep_recent);
+
+  const agent::CompactionOutcome outcome = compactor->compact(request);
+  if (!outcome.compacted) {
+    *target_error = outcome.error.empty()
+                        ? "not enough conversation history to summarize"
+                        : outcome.error;
+    return nullptr;
+  }
+  loaded->append_compaction(outcome.summary, outcome.first_kept_entry_id,
+                            outcome.tokens_before, outcome.tokens_after);
+  if (outcome.used_llm) {
+    const nlohmann::json usage = {
+        {"input", outcome.usage.input_tokens},
+        {"output", outcome.usage.output_tokens},
+        {"cacheRead", outcome.usage.cache_read_input_tokens},
+        {"cacheWrite", outcome.usage.cache_creation_input_tokens},
+    };
+    loaded->append_usage(usage, "compaction");
+  }
+  std::string save_error;
+  if (!loaded->save(&save_error)) {
+    *target_error =
+        save_error.empty() ? "failed to save session" : save_error;
+    return nullptr;
+  }
+  return {{"ok", true},
+          {"sessionId", session_id},
+          {"summary", outcome.summary},
+          {"tokensBefore", outcome.tokens_before},
+          {"tokensAfter", outcome.tokens_after},
+          {"usedLlm", outcome.used_llm},
+          {"firstKeptEntryId", outcome.first_kept_entry_id}};
+}
+
 std::string SessionAgentService::suggest_session_title(
     const std::string& content, std::string* error) {
   std::string local_error;

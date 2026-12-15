@@ -298,6 +298,7 @@ class RpcDispatcher {
   nlohmann::json gui_fs_reveal(const nlohmann::json& params);
 
   nlohmann::json session_generate_title(const nlohmann::json& params);
+  nlohmann::json session_summarize_context(const nlohmann::json& params);
 
   // Resolves params.sessionId, falling back to the dispatcher default.
   std::string session_id_param(const nlohmann::json& params) const;
