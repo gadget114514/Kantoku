@@ -141,6 +141,30 @@ std::string normalize_utf8_output(std::string_view input) {
   return normalize_newlines(ensure_valid_utf8(strip_utf8_bom(input)));
 }
 
+std::string truncate_utf8_head(std::string_view input, std::size_t max_bytes) {
+  if (input.size() <= max_bytes) {
+    return std::string(input);
+  }
+  std::size_t end = max_bytes;
+  while (end > 0 &&
+         (static_cast<unsigned char>(input[end]) & 0xC0) == 0x80) {
+    --end;
+  }
+  return std::string(input.substr(0, end));
+}
+
+std::string truncate_utf8_tail(std::string_view input, std::size_t max_bytes) {
+  if (input.size() <= max_bytes) {
+    return std::string(input);
+  }
+  std::size_t start = input.size() - max_bytes;
+  while (start < input.size() &&
+         (static_cast<unsigned char>(input[start]) & 0xC0) == 0x80) {
+    ++start;
+  }
+  return std::string(input.substr(start));
+}
+
 std::vector<std::string> split_lines(std::string_view input) {
   std::vector<std::string> lines;
   std::size_t start = 0;

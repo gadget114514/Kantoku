@@ -731,6 +731,29 @@ void test_session_io_regression(rpc::RpcDispatcher& dispatcher,
   CHECK(error_code(missing_output) == -32001);
 }
 
+void test_session_read_all_entries() {
+  Workspace ws = make_workspace("session-read-all");
+  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  RpcClient client(dispatcher);
+
+  kantoku::session::Session session =
+      kantoku::session::Session::create_in(ws.data_dir, "Long session", "");
+  const std::string session_id = session.header().id;
+  for (int i = 0; i < 250; ++i) {
+    session.append_message("user", "entry-" + std::to_string(i));
+  }
+
+  const json bounded = result_of(client.call(
+      "session.read", {{"sessionId", session_id}, {"limit", 1000}}));
+  CHECK(bounded.value("matched", 0) >= 250);
+  CHECK_EQ(bounded.at("entries").size(), std::size_t{200});
+
+  const json all = result_of(client.call(
+      "session.read", {{"sessionId", session_id}, {"limit", 0}}));
+  CHECK(all.value("matched", 0) >= 250);
+  CHECK_EQ(all.at("entries").size(), all.at("matched").get<std::size_t>());
+}
+
 void test_tasks(rpc::RpcDispatcher& dispatcher, RpcClient& client) {
   const json first =
       result_of(client.call("task.create", {{"title", "first task"}}));
@@ -2312,6 +2335,7 @@ int main() {
   }
 
   test_full_jsonl_run();
+  test_session_read_all_entries();
   test_event_pump();
   test_catalog_rpc();
   test_catalog_onboarding_rpc();

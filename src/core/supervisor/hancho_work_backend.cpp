@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cctype>
 
+#include "core/exec/text.h"
+
 namespace kantoku::supervisor {
 namespace {
 
@@ -40,7 +42,7 @@ std::string compact_json(const nlohmann::json& value) {
   std::string text = value.dump();
   constexpr std::size_t kMaxBytes = 400;
   if (text.size() > kMaxBytes) {
-    text = text.substr(0, kMaxBytes) + "...";
+    text = exec::truncate_utf8_head(text, kMaxBytes) + "...";
   }
   return text;
 }

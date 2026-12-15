@@ -12,6 +12,7 @@
 #include "core/agent/agent_config.h"
 #include "core/agent/context_assembler.h"
 #include "core/compaction/strategy.h"
+#include "core/exec/text.h"
 #include "core/eval/evaluator.h"
 #include "core/router/task_kind.h"
 #include "core/session/session.h"
@@ -179,7 +180,7 @@ std::string tool_signature(const LoggedMessage& message) {
     break;
   }
   if (head.size() > 160) {
-    head.resize(160);
+    head = exec::truncate_utf8_head(head, 160);
   }
   return name + "|" + lower_ascii(head);
 }
@@ -210,7 +211,7 @@ class HeuristicSummarizer final : public compaction::ILlmSummarizer {
       }
       std::string line = lines[i];
       if (line.size() > 240) {
-        line.resize(240);
+        line = exec::truncate_utf8_head(line, 240);
       }
       kept.push_back(line);
       if (kept.size() >= 40) {

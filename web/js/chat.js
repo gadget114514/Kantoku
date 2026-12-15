@@ -14,7 +14,7 @@ import {
   summarizeToolInput,
   usageSummary,
 } from "./chat-model.js";
-import { formatClock, formatTokens } from "./format.js";
+import { formatClock, formatTokens, sliceCodePoints } from "./format.js";
 import { formatHarnessChange } from "./harness.js";
 import { t } from "./i18n.js";
 
@@ -607,6 +607,7 @@ export class ChatView {
       this.resetVirtualParent();
       this.timeline.append(node);
       this.lastChatNode = node;
+      this.follow();
       return node;
     }
     const hasTextBlocks =
@@ -627,6 +628,7 @@ export class ChatView {
         this.maybeGroupAssistant(node);
       }
       this.moveToolGroupsToVirtualParent(node);
+      this.follow(model.category === "prompt");
     } else {
       const isTool =
         model.kind === "message" &&
@@ -641,6 +643,7 @@ export class ChatView {
         1,
         isTool,
       );
+      this.follow();
     }
     return node;
   }
@@ -797,7 +800,7 @@ export class ChatView {
           ? h(
               "div",
               { class: "fold-nested-wrap" },
-              h("pre", { class: "json fold-preview" }, h("code", { text: lines.slice(0, 4).join("\n").slice(0, 240) })),
+              h("pre", { class: "json fold-preview" }, h("code", { text: sliceCodePoints(lines.slice(0, 4).join("\n"), 0, 240) })),
               fold({
                 className: "raw",
                 title: "📄",
@@ -1259,7 +1262,7 @@ export class ChatView {
     );
     this.pendingNode = article;
     this.timeline.append(article);
-    this.follow();
+    this.follow(true);
   }
 
   clearPending() {
@@ -1438,7 +1441,9 @@ export class ChatView {
   }
 
   appendToolCall(params) {
-    if (!this.stream) this.beginStream(params);
+    // Tool calls are not assistant text: keep the pending indicator until a
+    // real delta starts the stream instead of replacing it with an empty
+    // streaming article.
     const toolName = params.tool || t("chat.tool", "tool");
     const supervisor = t("chat.actor.supervisor", "SUPERVISOR");
     const details = fold({
@@ -1456,7 +1461,6 @@ export class ChatView {
   }
 
   appendToolResult(params) {
-    if (!this.stream) this.beginStream(params);
     const toolName = params.tool || t("chat.tool", "tool");
     const user = t("chat.actor.user", "USER");
     const text = String(params.text ?? params.detail ?? "");
@@ -1808,7 +1812,7 @@ export class ChatView {
     this.follow();
   }
 
-  follow() {
-    if (isNearBottom(this.timeline, 160)) scrollToBottom(this.timeline);
+  follow(force = false) {
+    if (force || isNearBottom(this.timeline, 160)) scrollToBottom(this.timeline);
   }
 }

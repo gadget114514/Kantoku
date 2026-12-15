@@ -1,15 +1,18 @@
 #include "core/agent/agent_loop.h"
 
 #include <algorithm>
+#include <cctype>
+#include <optional>
 #include <sstream>
 #include <utility>
 
+#include "core/exec/text.h"
 #include "platform/platform.h"
 
 namespace kantoku::agent {
 namespace {
 
-constexpr std::size_t kMaxToolResultBytes = 12000;
+constexpr std::size_t kMaxToolResultBytes = 65535;
 
 void add_usage(llm::Usage& total, const llm::Usage& usage) {
   total.input_tokens += usage.input_tokens;
@@ -39,8 +42,117 @@ std::string truncate_tail(std::string text, std::size_t max_bytes) {
   if (text.size() <= max_bytes) {
     return text;
   }
-  const std::string tail = text.substr(text.size() - max_bytes);
+  const std::string tail = exec::truncate_utf8_tail(text, max_bytes);
   return "... [truncated, earlier content omitted] ...\n" + tail;
+}
+
+std::string trim_ascii(std::string_view text) {
+  std::size_t begin = 0;
+  std::size_t end = text.size();
+  while (begin < end &&
+         std::isspace(static_cast<unsigned char>(text[begin])) != 0) {
+    ++begin;
+  }
+  while (end > begin &&
+         std::isspace(static_cast<unsigned char>(text[end - 1])) != 0) {
+    --end;
+  }
+  return std::string(text.substr(begin, end - begin));
+}
+
+std::size_t skip_space(std::string_view text, std::size_t pos) {
+  while (pos < text.size() &&
+         std::isspace(static_cast<unsigned char>(text[pos])) != 0) {
+    ++pos;
+  }
+  return pos;
+}
+
+std::optional<std::string> take_json_object(std::string_view text,
+                                            std::size_t& pos) {
+  if (pos >= text.size() || text[pos] != '{') {
+    return std::nullopt;
+  }
+  const std::size_t start = pos;
+  int depth = 0;
+  bool in_string = false;
+  bool escaped = false;
+  for (std::size_t i = pos; i < text.size(); ++i) {
+    const char c = text[i];
+    if (in_string) {
+      if (escaped) {
+        escaped = false;
+      } else if (c == '\\') {
+        escaped = true;
+      } else if (c == '"') {
+        in_string = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      in_string = true;
+    } else if (c == '{') {
+      ++depth;
+    } else if (c == '}') {
+      --depth;
+      if (depth == 0) {
+        pos = i + 1;
+        return std::string(text.substr(start, pos - start));
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+// Some providers occasionally answer with the textual tool-call marker used
+// by Kantoku's transcript instead of the structured tool_calls field. If the
+// whole message consists of one or more such markers with JSON object
+// payloads, treat them as the intended tool calls instead of ending the run
+// with a fake answer or hiding them as activity.
+std::vector<llm::ToolCall> parse_text_tool_calls(std::string_view text,
+                                                 const std::string& id_prefix) {
+  static constexpr std::string_view kPrefix = "[TOOL CALL ";
+  std::vector<llm::ToolCall> calls;
+  std::string_view view = text;
+  std::size_t pos = skip_space(view, 0);
+  if (pos >= view.size()) {
+    return calls;
+  }
+  while (pos < view.size()) {
+    if (view.substr(pos).rfind(kPrefix, 0) != 0) {
+      return {};
+    }
+    pos += kPrefix.size();
+    const std::size_t close = view.find(']', pos);
+    if (close == std::string_view::npos) {
+      return {};
+    }
+    const std::string name =
+        trim_ascii(view.substr(pos, close - pos));
+    if (name.empty()) {
+      return {};
+    }
+    pos = skip_space(view, close + 1);
+    const auto payload = take_json_object(view, pos);
+    if (!payload.has_value()) {
+      return {};
+    }
+    try {
+      const nlohmann::json parsed = nlohmann::json::parse(*payload);
+      if (!parsed.is_object()) {
+        return {};
+      }
+    } catch (const nlohmann::json::exception&) {
+      return {};
+    }
+    llm::ToolCall call;
+    call.id = id_prefix + "_" + std::to_string(calls.size() + 1);
+    call.name = name;
+    call.arguments = trim_ascii(*payload);
+    calls.push_back(std::move(call));
+    pos = skip_space(view, pos);
+  }
+  return calls;
 }
 
 }  // namespace
@@ -154,6 +266,7 @@ std::string AgentLoop::tool_result_message(
   } else {
     body = "ERROR (" + result.error_class + "): " + result.error;
   }
+  body = exec::ensure_valid_utf8(body);
   body = truncate_tail(std::move(body), kMaxToolResultBytes);
   return "[TOOL RESULT " + call.name + "]\n" + body;
 }
@@ -348,6 +461,24 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
     }
     if (usage_is_empty(usage) && !usage_is_empty(stream_result.usage)) {
       usage = stream_result.usage;
+    }
+
+    if (!failed && !canceled && calls.empty() && !text.empty()) {
+      auto parsed = parse_text_tool_calls(
+          text, "text_call_" + std::to_string(steps));
+      if (!parsed.empty()) {
+        for (auto& call : parsed) {
+          if (on_event) {
+            AgentEvent emitted;
+            emitted.type = AgentEventType::ToolCall;
+            emitted.name = call.name;
+            emitted.detail = call.arguments;
+            on_event(emitted);
+          }
+          calls.push_back(std::move(call));
+        }
+        text.clear();
+      }
     }
 
     add_usage(result.usage, usage);

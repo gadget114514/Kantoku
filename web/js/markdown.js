@@ -1,3 +1,5 @@
+import { sliceCodePoints } from "./format.js";
+
 // Sanitizing Markdown renderer.
 //
 // Everything is HTML-escaped first and only a fixed set of Markdown constructs
@@ -60,7 +62,7 @@ function extractFences(source) {
 }
 
 function renderCodeBlock(block) {
-  const language = escapeHtml((block.info.split(/\s+/)[0] || "text").slice(0, 24));
+  const language = escapeHtml(sliceCodePoints(block.info.split(/\s+/)[0] || "text", 0, 24));
   const body = escapeHtml(block.body);
   return (
     `<div class="code-block">` +
@@ -214,5 +216,7 @@ export function markdownToText(source, max = 120) {
     .replace(/[#>*_~|-]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+  if (!(max > 0)) return "";
+  const chars = Array.from(text);
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : text;
 }

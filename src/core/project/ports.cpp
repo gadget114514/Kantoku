@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <sstream>
 
+#include "core/exec/text.h"
+
 namespace kantoku::project {
 namespace {
 
@@ -473,7 +475,7 @@ std::optional<nlohmann::json> convert_port_value(
     }
     std::string text = value.get<std::string>();
     if (text.size() > 1600) {
-      text.resize(1600);
+      text = exec::truncate_utf8_head(text, 1600);
       text += "\n... [truncated to a summary]";
     }
     return text;
@@ -535,8 +537,8 @@ std::string render_port_injection(const PortDefinition& port,
   if (kind == PortKind::Json && !value.is_string()) {
     const std::string dumped = value.dump(2);
     if (dumped.size() > 4096) {
-      out << dumped.substr(0, 4000) << "\n... [truncated; " << dumped.size()
-          << " bytes total]";
+      out << exec::truncate_utf8_head(dumped, 4000)
+          << "\n... [truncated; " << dumped.size() << " bytes total]";
     } else {
       out << dumped;
     }

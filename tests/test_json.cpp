@@ -65,5 +65,22 @@ int run_json_tests() {
   CHECK(warning.find("messages[0].content") != std::string::npos);
   CHECK(warning.find("byte 6") != std::string::npos);
 
+  const std::string sample = "a日本語b";
+  for (std::size_t limit = 0; limit <= sample.size(); ++limit) {
+    const std::string head =
+        kantoku::exec::truncate_utf8_head(sample, limit);
+    const std::string tail =
+        kantoku::exec::truncate_utf8_tail(sample, limit);
+    CHECK(head.size() <= limit);
+    CHECK(tail.size() <= limit);
+    CHECK(!kantoku::exec::find_invalid_utf8(
+               nlohmann::json{{"head", head}, {"tail", tail}})
+               .has_value());
+  }
+  CHECK_EQ(kantoku::exec::truncate_utf8_head(sample, 2), std::string("a"));
+  CHECK_EQ(kantoku::exec::truncate_utf8_head(sample, 5),
+           std::string("a日"));
+  CHECK_EQ(kantoku::exec::truncate_utf8_tail(sample, 2), std::string("b"));
+
   return kantoku_test::failures();
 }

@@ -23,6 +23,8 @@ import {
   toggleTaskPlan,
 } from "../web/js/task-actions.js";
 import { eventMatches, parseCombo } from "../web/js/shortcuts.js";
+import { codePointLength, shortenPath, sliceCodePoints, truncate } from "../web/js/format.js";
+import { markdownToText } from "../web/js/markdown.js";
 import { reorderIds } from "../web/js/order.js";
 import { entryToModel } from "../web/js/chat-model.js";
 import {
@@ -964,6 +966,18 @@ test("provider.list helpers filter, group and badge entries", () => {
   // Probe-verified models sort first.
   assert.deepEqual(providerModelIds(entries[0]), ["m-1", "m-2"]);
   assert.deepEqual(providerModelIds({}), []);
+});
+
+test("text truncation keeps surrogate pairs intact", () => {
+  const emoji = "😀😀😀😀";
+  assert.equal(codePointLength(emoji), 4);
+  assert.equal(sliceCodePoints(emoji, 0, 2), "😀😀");
+  assert.equal(truncate(emoji, 3), "😀😀…");
+  assert.equal(shortenPath(`a/${emoji}`, 4), "…😀😀😀");
+  assert.equal(markdownToText(emoji, 3), "😀😀…");
+  for (const value of [truncate(emoji, 2), shortenPath(emoji, 3), markdownToText(emoji, 2)]) {
+    assert.equal(value.isWellFormed ? value.isWellFormed() : true, true);
+  }
 });
 
 test("harness_change entries become separators in the chat timeline", () => {

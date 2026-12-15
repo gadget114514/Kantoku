@@ -510,6 +510,7 @@ std::optional<std::string> handle_gui_async_message(
     nlohmann::json doc = {{"lastActiveSessions", nlohmann::json::object()},
                           {"sessions", nlohmann::json::object()},
                           {"inputHistory", nlohmann::json::array()},
+                          {"sessionInputHistory", nlohmann::json::object()},
                           {"autoContext", nlohmann::json::object()},
                           {"globalPermissions", nlohmann::json::object()},
                           {"projectSettings", nlohmann::json::object()}};
@@ -529,6 +530,10 @@ std::optional<std::string> handle_gui_async_message(
           if (parsed.contains("inputHistory") &&
               parsed["inputHistory"].is_array()) {
             doc["inputHistory"] = parsed["inputHistory"];
+          }
+          if (parsed.contains("sessionInputHistory") &&
+              parsed["sessionInputHistory"].is_object()) {
+            doc["sessionInputHistory"] = parsed["sessionInputHistory"];
           }
           if (parsed.contains("autoContext") &&
               parsed["autoContext"].is_object()) {
@@ -564,6 +569,7 @@ std::optional<std::string> handle_gui_async_message(
     nlohmann::json doc = {{"lastActiveSessions", nlohmann::json::object()},
                           {"sessions", nlohmann::json::object()},
                           {"inputHistory", nlohmann::json::array()},
+                          {"sessionInputHistory", nlohmann::json::object()},
                           {"autoContext", nlohmann::json::object()},
                           {"globalPermissions", nlohmann::json::object()},
                           {"projectSettings", nlohmann::json::object()}};
@@ -576,6 +582,10 @@ std::optional<std::string> handle_gui_async_message(
     }
     if (params.contains("inputHistory") && params["inputHistory"].is_array()) {
       doc["inputHistory"] = params["inputHistory"];
+    }
+    if (params.contains("sessionInputHistory") &&
+        params["sessionInputHistory"].is_object()) {
+      doc["sessionInputHistory"] = params["sessionInputHistory"];
     }
     if (params.contains("autoContext") && params["autoContext"].is_object()) {
       doc["autoContext"] = params["autoContext"];

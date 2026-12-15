@@ -4,6 +4,7 @@
 #include <functional>
 #include <sstream>
 
+#include "core/exec/text.h"
 #include "tui/commands.h"
 
 namespace kantoku::tui {
@@ -38,8 +39,7 @@ std::string snippet(std::string_view text, std::size_t limit = 60) {
   std::string trimmed = trim_copy(text);
   std::replace(trimmed.begin(), trimmed.end(), '\n', ' ');
   if (trimmed.size() > limit) {
-    trimmed.resize(limit);
-    trimmed += "...";
+    trimmed = exec::truncate_utf8_head(trimmed, limit) + "...";
   }
   return trimmed;
 }

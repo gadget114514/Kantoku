@@ -1512,8 +1512,14 @@ nlohmann::json RpcDispatcher::session_read(const nlohmann::json& params) {
                                            : error);
   }
   const std::vector<std::string> types = param_strings(params, "types");
-  int limit = param_int(params, "limit", 50);
-  limit = std::clamp(limit, 1, std::max(1, options_.max_session_entries));
+  const int requested_limit = param_int(params, "limit", 50);
+  // limit <= 0 means "return every matching entry" (used by the chat view).
+  const bool all_entries = requested_limit <= 0;
+  const int limit =
+      all_entries
+          ? 0
+          : std::clamp(requested_limit, 1,
+                       std::max(1, options_.max_session_entries));
   const bool from_start = param_bool(params, "fromStart", false);
 
   std::vector<nlohmann::json> matched;
@@ -1527,7 +1533,9 @@ nlohmann::json RpcDispatcher::session_read(const nlohmann::json& params) {
     matched.push_back(entry.to_json());
   }
   std::vector<nlohmann::json> selected;
-  if (from_start) {
+  if (all_entries) {
+    selected = matched;
+  } else if (from_start) {
     for (std::size_t i = 0;
          i < matched.size() && static_cast<int>(i) < limit; ++i) {
       selected.push_back(matched[i]);

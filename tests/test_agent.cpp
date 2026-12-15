@@ -15,6 +15,7 @@
 #include "core/agent/agent_loop.h"
 #include "core/agent/compactor.h"
 #include "core/agent/context_assembler.h"
+#include "core/exec/json_utf8.h"
 #include "core/llm/provider.h"
 #include "core/secrets/key_store.h"
 #include "core/secrets/provider_keys.h"
@@ -332,6 +333,43 @@ void test_context_assembler_excludes_old_ephemeral_brief() {
   CHECK_EQ(second.system, first.system);
   CHECK_EQ(second.messages[0].content, first.messages[0].content);
   CHECK_EQ(second.ephemeral_excluded, std::size_t{1});
+}
+
+void test_context_assembler_rebuilds_tool_history() {
+  const auto dir = unique_dir("assembler_tools");
+  const auto workspace = dir / "workspace";
+  std::filesystem::create_directories(workspace);
+  Session session = make_session(dir, workspace);
+  session.append_message("assistant",
+                         "[TOOL CALL bash]\n{\"command\":\"dir\"}");
+  session.append_message("user",
+                         "[TOOL RESULT bash]\nexit_code: 0\nfile.txt\n");
+
+  ContextAssembler assembler("STATIC PREFIX");
+  const auto context = assembler.assemble(session, {}, {});
+  CHECK_EQ(context.messages.size(), std::size_t{2});
+  if (context.messages.size() == 2) {
+    const auto& call = context.messages[0];
+    CHECK_EQ(call.role, std::string("assistant"));
+    CHECK_EQ(call.blocks.size(), std::size_t{1});
+    if (!call.blocks.empty()) {
+      const auto& block = call.blocks[0];
+      CHECK(block.type == kantoku::llm::ContentBlockType::ToolUse);
+      CHECK_EQ(block.name, std::string("bash"));
+      CHECK_EQ(block.input.value("command", std::string()),
+               std::string("dir"));
+      CHECK(!block.id.empty());
+    }
+    const auto& result = context.messages[1];
+    CHECK_EQ(result.role, std::string("tool"));
+    CHECK_EQ(result.blocks.size(), std::size_t{1});
+    if (!result.blocks.empty() && !call.blocks.empty()) {
+      const auto& block = result.blocks[0];
+      CHECK(block.type == kantoku::llm::ContentBlockType::ToolResult);
+      CHECK_EQ(block.tool_use_id, call.blocks[0].id);
+      CHECK(block.text.find("file.txt") != std::string::npos);
+    }
+  }
 }
 
 void test_read_and_skill_tools() {
@@ -689,6 +727,15 @@ void test_compactor_mechanical_only_skips_llm() {
       "one\ntwo\nthree\nfour\nfive\n", 3, 0);
   CHECK(truncated.find("five") != std::string::npos);
   CHECK(truncated.find("one") == std::string::npos);
+
+  const std::string utf8_text = "a日本語テストb";
+  for (std::size_t limit = 1; limit <= utf8_text.size(); ++limit) {
+    const std::string cut =
+        HybridCompactor::tail_truncate(utf8_text, 1000, limit);
+    CHECK(!kantoku::exec::find_invalid_utf8(
+               nlohmann::json{{"text", cut}})
+               .has_value());
+  }
 }
 
 void test_compactor_uses_llm_when_mechanical_insufficient() {
@@ -784,6 +831,102 @@ void test_agent_tool_loop_and_persistence() {
     CHECK_EQ(loaded->entries().size(), session.entries().size());
     CHECK(session_contains(*loaded, "final answer"));
   }
+}
+
+void test_agent_tool_result_truncation_keeps_utf8() {
+  const auto dir = unique_dir("utf8_truncation");
+  const auto workspace = dir / "workspace";
+  const auto data_dir = dir / ".kantoku";
+  std::filesystem::create_directories(workspace);
+  std::filesystem::create_directories(data_dir);
+
+  auto provider = std::make_shared<MockProvider>();
+  ToolCall call;
+  call.id = "call_utf8";
+  call.name = "dump_utf8";
+  call.arguments = "{}";
+  provider->handlers.push_back(tool_response({call}));
+  provider->handlers.push_back(text_response("final"));
+
+  ToolRegistry registry;
+  kantoku::tools::ToolDefinition definition;
+  definition.name = "dump_utf8";
+  definition.description = "returns a large UTF-8 payload";
+  definition.handler = [](const nlohmann::json&, const ToolContext&) {
+    std::string body = "a";
+    const std::string ch = "\xE3\x81\x82";  // "あ" (3 bytes)
+    for (int i = 0; i < 22000; ++i) {
+      body += ch;
+    }
+    body += "b";
+    return ToolResult::success(std::move(body));
+  };
+  registry.add(std::move(definition));
+
+  AgentConfig config = make_config();
+  Session session = make_session(data_dir, workspace);
+  AgentLoop loop(session, provider, std::move(registry), nullptr, config,
+                 make_options(workspace, data_dir));
+  const AgentRunResult result = loop.run("dump");
+  CHECK(result.status == AgentStatus::Completed);
+  CHECK_EQ(provider->calls, 2);
+  CHECK(session_contains(session, "... [truncated, earlier content omitted] ..."));
+  for (const auto& entry : session.entries()) {
+    CHECK(!kantoku::exec::find_invalid_utf8(entry.value).has_value());
+  }
+  for (const auto& message : provider->requests[1].messages) {
+    CHECK(!kantoku::exec::find_invalid_utf8(
+               nlohmann::json{{"content", message.content}})
+               .has_value());
+  }
+}
+
+void test_agent_textual_tool_call_fallback() {
+  const auto dir = unique_dir("text_tool_call");
+  const auto workspace = dir / "workspace";
+  const auto data_dir = dir / ".kantoku";
+  std::filesystem::create_directories(workspace);
+  std::filesystem::create_directories(data_dir);
+
+  auto provider = std::make_shared<MockProvider>();
+  provider->handlers.push_back(
+      [](const LlmRequest&, const EventCallback& on_event,
+         const AbortPredicate&) {
+        if (on_event) {
+          on_event(LlmEvent::make_text(
+              "[TOOL CALL echo]\n{\"value\":\"hi\"}\n"
+              "[TOOL CALL echo]\n{\"value\":\"there\"}"));
+          on_event(LlmEvent::make_done());
+        }
+        StreamResult result;
+        result.status = StreamStatus::Completed;
+        return result;
+      });
+  provider->handlers.push_back(text_response("final answer"));
+
+  ToolRegistry registry;
+  kantoku::tools::ToolDefinition definition;
+  definition.name = "echo";
+  definition.description = "echoes a value";
+  definition.handler = [](const nlohmann::json& arguments,
+                          const ToolContext&) {
+    return ToolResult::success(
+        "echo:" + arguments.value("value", std::string()));
+  };
+  registry.add(std::move(definition));
+
+  AgentConfig config = make_config();
+  Session session = make_session(data_dir, workspace);
+  AgentLoop loop(session, provider, std::move(registry), nullptr, config,
+                 make_options(workspace, data_dir));
+  const AgentRunResult result = loop.run("go");
+  CHECK(result.status == AgentStatus::Completed);
+  CHECK_EQ(result.tool_calls, 2);
+  CHECK_EQ(result.text, std::string("final answer"));
+  CHECK_EQ(provider->calls, 2);
+  CHECK(session_contains(session, "echo:hi"));
+  CHECK(session_contains(session, "echo:there"));
+  CHECK(session_contains(session, "[TOOL CALL echo]"));
 }
 
 void test_agent_steering_mid_turn() {
@@ -1064,12 +1207,15 @@ void test_opencode_provider_config() {
 int run_agent_tests() {
   test_role_models_and_config_parse();
   test_context_assembler_excludes_old_ephemeral_brief();
+  test_context_assembler_rebuilds_tool_history();
   test_read_and_skill_tools();
   test_key_store_and_private_dir();
   test_provider_key_save_and_credential_migration();
   test_compactor_mechanical_only_skips_llm();
   test_compactor_uses_llm_when_mechanical_insufficient();
   test_agent_tool_loop_and_persistence();
+  test_agent_tool_result_truncation_keeps_utf8();
+  test_agent_textual_tool_call_fallback();
   test_agent_steering_mid_turn();
   test_agent_mid_stream_interrupt();
   test_agent_follow_up_queue();

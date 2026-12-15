@@ -1177,27 +1177,50 @@ SupervisorLoopResult SupervisorLoop::run() {
       continue;
     }
 
-    std::string assistant_text = response.text;
-    if (!response.tool_calls.empty()) {
-      if (!assistant_text.empty()) {
-        assistant_text.push_back('\n');
-      }
-      assistant_text += "[tool call] ";
-      for (std::size_t i = 0; i < response.tool_calls.size(); ++i) {
-        if (i > 0) {
-          assistant_text += ", ";
-        }
-        assistant_text += response.tool_calls[i].name + "(" +
-                          response.tool_calls[i].arguments + ")";
-      }
-    }
-    if (!assistant_text.empty()) {
-      messages_.push_back({"assistant", assistant_text, {}, {}});
-    }
-
     ProtocolSchema protocol = protocol_schema();
     const ProtocolParseResult parsed =
         parse_supervisor_response(response, protocol);
+    std::string structured_call_id;
+    if (parsed.ok && response.tool_calls.size() == 1) {
+      const auto& call = response.tool_calls.front();
+      structured_call_id = call.id.empty()
+                               ? "supervisor_call_" + std::to_string(turns_)
+                               : call.id;
+      llm::LlmMessage assistant;
+      assistant.role = "assistant";
+      assistant.content = response.text;
+      if (!response.text.empty()) {
+        llm::ContentBlock text_block;
+        text_block.type = llm::ContentBlockType::Text;
+        text_block.text = response.text;
+        assistant.blocks.push_back(std::move(text_block));
+      }
+      llm::ContentBlock call_block;
+      call_block.type = llm::ContentBlockType::ToolUse;
+      call_block.id = structured_call_id;
+      call_block.name = call.name;
+      call_block.input = parsed.action.arguments;
+      assistant.blocks.push_back(std::move(call_block));
+      messages_.push_back(std::move(assistant));
+    } else {
+      std::string assistant_text = response.text;
+      if (!response.tool_calls.empty()) {
+        if (!assistant_text.empty()) {
+          assistant_text.push_back('\n');
+        }
+        assistant_text += "[tool call] ";
+        for (std::size_t i = 0; i < response.tool_calls.size(); ++i) {
+          if (i > 0) {
+            assistant_text += ", ";
+          }
+          assistant_text += response.tool_calls[i].name + "(" +
+                            response.tool_calls[i].arguments + ")";
+        }
+      }
+      if (!assistant_text.empty()) {
+        messages_.push_back({"assistant", assistant_text, {}, {}});
+      }
+    }
     if (!parsed.ok) {
       ++consecutive_violations_;
       if (consecutive_violations_ > limits_.max_reprompts) {
@@ -1256,7 +1279,20 @@ SupervisorLoopResult SupervisorLoop::run() {
     } else {
       observation = execute_tool(action.tool_name, action.arguments);
     }
-    if (!observation.empty()) {
+    if (!structured_call_id.empty()) {
+      llm::LlmMessage tool_message;
+      tool_message.role = "tool";
+      tool_message.name = action.tool_name;
+      tool_message.tool_call_id = structured_call_id;
+      tool_message.content = observation;
+      llm::ContentBlock result_block;
+      result_block.type = llm::ContentBlockType::ToolResult;
+      result_block.tool_use_id = structured_call_id;
+      result_block.text = observation;
+      result_block.is_error = observation.rfind("ERROR (", 0) == 0;
+      tool_message.blocks.push_back(std::move(result_block));
+      messages_.push_back(std::move(tool_message));
+    } else if (!observation.empty()) {
       messages_.push_back({"user", observation, {}, {}});
     }
 

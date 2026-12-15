@@ -1,5 +1,7 @@
 #include "core/agent/context_assembler.h"
 
+#include <deque>
+#include <map>
 #include <utility>
 
 #include "core/agent/agent_config.h"
@@ -16,6 +18,27 @@ std::string json_string(const nlohmann::json& object, const char* key) {
     return {};
   }
   return it->get<std::string>();
+}
+
+bool parse_tool_marker(const std::string& content, std::string_view prefix,
+                       std::string& name, std::string& body) {
+  if (std::string_view(content).rfind(prefix, 0) != 0) {
+    return false;
+  }
+  const std::size_t close = content.find(']', prefix.size());
+  if (close == std::string::npos) {
+    return false;
+  }
+  name = content.substr(prefix.size(), close - prefix.size());
+  if (name.empty()) {
+    return false;
+  }
+  std::size_t start = close + 1;
+  if (start < content.size() && content[start] == '\n') {
+    ++start;
+  }
+  body = content.substr(start);
+  return true;
 }
 
 std::int64_t estimate_tool(const llm::LlmTool& tool) {
@@ -84,6 +107,8 @@ AssembledContext ContextAssembler::assemble(
   context.tools = tools;
 
   const auto items = session.build_context(leaf);
+  std::map<std::string, std::deque<std::string>> pending_tool_calls;
+  std::size_t synthetic_tool_id = 0;
   for (const auto& item : items) {
     if (!item.message.is_object()) {
       continue;
@@ -100,6 +125,65 @@ AssembledContext ContextAssembler::assemble(
     if (content.empty()) {
       continue;
     }
+
+    // Session files persist tool exchanges as plain text markers. Rebuild the
+    // structured tool_use/tool_result blocks before sending history back to the
+    // model so it keeps using the native tool-calling protocol instead of
+    // imitating the marker syntax as final answer text.
+    std::string tool_name;
+    std::string tool_payload;
+    if (role == "assistant" &&
+        parse_tool_marker(content, "[TOOL CALL ", tool_name, tool_payload)) {
+      llm::LlmMessage message;
+      message.role = "assistant";
+      message.content = content;
+      llm::ContentBlock block;
+      block.type = llm::ContentBlockType::ToolUse;
+      block.name = tool_name;
+      std::string call_id = item.entryId.empty()
+                                ? "hist_call_" + std::to_string(++synthetic_tool_id)
+                                : "hist_" + item.entryId;
+      block.id = call_id;
+      block.input = nlohmann::json::object();
+      if (!tool_payload.empty()) {
+        try {
+          nlohmann::json parsed = nlohmann::json::parse(tool_payload);
+          if (parsed.is_object()) {
+            block.input = std::move(parsed);
+          } else {
+            block.input = {{"arguments", tool_payload}};
+          }
+        } catch (const nlohmann::json::exception&) {
+          block.input = {{"arguments", tool_payload}};
+        }
+      }
+      pending_tool_calls[tool_name].push_back(call_id);
+      message.blocks.push_back(std::move(block));
+      context.messages.push_back(std::move(message));
+      continue;
+    }
+    if (role == "user" &&
+        parse_tool_marker(content, "[TOOL RESULT ", tool_name, tool_payload)) {
+      auto pending = pending_tool_calls.find(tool_name);
+      if (pending != pending_tool_calls.end() && !pending->second.empty()) {
+        const std::string call_id = pending->second.front();
+        pending->second.pop_front();
+        llm::LlmMessage message;
+        message.role = "tool";
+        message.name = tool_name;
+        message.tool_call_id = call_id;
+        message.content = content;
+        llm::ContentBlock block;
+        block.type = llm::ContentBlockType::ToolResult;
+        block.tool_use_id = call_id;
+        block.text = tool_payload;
+        block.is_error = tool_payload.rfind("ERROR (", 0) == 0;
+        message.blocks.push_back(std::move(block));
+        context.messages.push_back(std::move(message));
+        continue;
+      }
+    }
+
     llm::LlmMessage message;
     message.role = role.empty() ? "user" : role;
     message.content = content;

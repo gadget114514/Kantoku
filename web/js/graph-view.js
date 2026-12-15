@@ -6,6 +6,7 @@
 // session.  The layout is a pure function and can be unit tested in Node.
 
 import { h } from "./dom.js";
+import { codePointLength, sliceCodePoints } from "./format.js";
 import { t } from "./i18n.js";
 
 function nodeStatusLabel(status) {
@@ -705,7 +706,9 @@ export class GraphView {
         svg(
           "text",
           { class: "graph-node-title", x: 24, y: 18 },
-          node.title.length > 22 ? `${node.title.slice(0, 21)}…` : node.title,
+          codePointLength(node.title) > 22
+            ? `${sliceCodePoints(node.title, 0, 21)}…`
+            : node.title,
         ),
         svg(
           "text",

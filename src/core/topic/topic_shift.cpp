@@ -7,6 +7,8 @@
 #include <utility>
 #include <vector>
 
+#include "core/exec/text.h"
+
 namespace kantoku::topic {
 namespace {
 
@@ -42,9 +44,7 @@ std::string truncate(std::string text, std::size_t max_chars) {
   if (max_chars == 0 || text.size() <= max_chars) {
     return text;
   }
-  text.resize(max_chars);
-  text += "...";
-  return text;
+  return exec::truncate_utf8_head(text, max_chars) + "...";
 }
 
 std::string json_string(const json& object, const char* key) {

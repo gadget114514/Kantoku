@@ -139,8 +139,7 @@ std::string first_description_line(std::string_view text) {
     }
     std::string description = line.substr(start);
     if (description.size() > 120) {
-      description.resize(120);
-      description += "...";
+      description = exec::truncate_utf8_head(description, 120) + "...";
     }
     return description;
   }
@@ -323,7 +322,7 @@ std::string clip_process_output(std::string text, std::size_t max_bytes = 16384)
   if (text.size() <= max_bytes) {
     return text;
   }
-  return text.substr(0, max_bytes) + "\n... [truncated]";
+  return exec::truncate_utf8_head(text, max_bytes) + "\n... [truncated]";
 }
 
 ToolResult write_tool(const nlohmann::json& arguments,

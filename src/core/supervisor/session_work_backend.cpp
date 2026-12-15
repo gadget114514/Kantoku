@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <chrono>
 
+#include "core/exec/text.h"
+
 namespace kantoku::supervisor {
 namespace {
 
@@ -44,9 +46,10 @@ WorkRef SessionWorkBackend::dispatch(const DispatchRequest& request,
       return {};
     }
     std::string create_error;
-    const std::string title = effective.title.empty()
-                                  ? effective.goal.substr(0, 120)
-                                  : effective.title;
+    const std::string title =
+        effective.title.empty()
+            ? exec::truncate_utf8_head(effective.goal, 120)
+            : effective.title;
     const task::Task created =
         runtime_.create_task(title, {}, &create_error);
     if (created.id.empty()) {
@@ -190,7 +193,7 @@ WorkStatus SessionWorkBackend::session_status(const std::string& session_id) con
                                         : nlohmann::json());
       work.report_status = parse_report_status(text);
       if (!text.empty()) {
-        work.summary = text.substr(0, 200);
+        work.summary = exec::truncate_utf8_head(text, 200);
       }
       break;
     }

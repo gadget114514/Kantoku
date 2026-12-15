@@ -577,7 +577,7 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
             std::lock_guard<std::mutex> guard(mutex_);
             partial_text_.clear();
           }
-          return;
+          break;
       }
       emit(agent_event_type(event.type), std::move(params));
     });

@@ -82,10 +82,7 @@ std::string trim(std::string_view text) {
 }
 
 std::string tail_of(std::string_view text, std::size_t limit) {
-  if (text.size() <= limit) {
-    return std::string(text);
-  }
-  return std::string(text.substr(text.size() - limit));
+  return exec::truncate_utf8_tail(text, limit);
 }
 
 bool valid_loader_name(std::string_view name) {

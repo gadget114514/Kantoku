@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <sstream>
 
+#include "core/exec/text.h"
+
 namespace kantoku::supervisor {
 namespace {
 
@@ -32,8 +34,7 @@ std::string percent(double ratio) {
 std::string quote_title(const std::string& title, std::size_t max_length = 40) {
   std::string value = title;
   if (value.size() > max_length) {
-    value.resize(max_length);
-    value += "...";
+    value = exec::truncate_utf8_head(value, max_length) + "...";
   }
   return "\"" + value + "\"";
 }
@@ -349,7 +350,7 @@ std::string render_supervisor_brief(const BriefInput& input, int max_tokens) {
     if (limit == 0) {
       limit = static_cast<std::size_t>(cap) * 4;
     }
-    text = text.substr(0, std::min(limit, text.size()));
+    text = exec::truncate_utf8_head(text, std::min(limit, text.size()));
     if (text.size() > 1 && text.back() != '\n') {
       text += "\n... [brief truncated]";
     }

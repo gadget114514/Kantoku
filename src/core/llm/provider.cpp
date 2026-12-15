@@ -4,6 +4,7 @@
 #include <chrono>
 #include <thread>
 
+#include "core/exec/text.h"
 #include "core/llm/provider_internal.h"
 #include "core/secrets/key_store.h"
 
@@ -198,7 +199,7 @@ std::string format_http_error(const platform::HttpRequest& request,
   const std::string_view body_source =
       !response.body.empty() ? std::string_view(response.body) : fallback_body;
   if (!body_source.empty()) {
-    std::string snippet(body_source.substr(0, 400));
+    std::string snippet = exec::truncate_utf8_head(body_source, 400);
     for (char& ch : snippet) {
       if (ch == '\r' || ch == '\n') {
         ch = ' ';

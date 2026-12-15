@@ -9,6 +9,7 @@
 #include <thread>
 #include <utility>
 
+#include "core/exec/text.h"
 #include "platform/platform.h"
 
 namespace kantoku::hancho {
@@ -51,8 +52,7 @@ std::string one_line(std::string text, std::size_t max_length = 96) {
   std::replace(text.begin(), text.end(), '\n', ' ');
   std::replace(text.begin(), text.end(), '\r', ' ');
   if (text.size() > max_length) {
-    text.resize(max_length);
-    text += "...";
+    text = exec::truncate_utf8_head(text, max_length) + "...";
   }
   return text;
 }

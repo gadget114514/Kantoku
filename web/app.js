@@ -6,11 +6,13 @@ import { h, copyText, showToast } from "./js/dom.js";
 import {
   basename,
   cacheRate,
+  codePointLength,
   contextUsed,
   formatCost,
   formatTokens,
   percent,
   relativeTime,
+  sliceCodePoints,
   truncate,
 } from "./js/format.js";
 import { buildSessionTree, flattenVisibleSessionTree } from "./js/session-tree.js";
@@ -287,6 +289,7 @@ function loadSessionUiMap() {
 }
 
 const INPUT_HISTORY_STORAGE_KEY = "kantoku.inputHistory.v1";
+const SESSION_INPUT_HISTORY_STORAGE_KEY = "kantoku.sessionInputHistory.v1";
 const AUTO_CONTEXT_STORAGE_KEY = "kantoku.autoContext.v1";
 const GLOBAL_PERMISSIONS_STORAGE_KEY = "kantoku.globalPermissions.v1";
 const PROJECT_SETTINGS_STORAGE_KEY = "kantoku.projectSettings.v1";
@@ -428,8 +431,18 @@ function loadInputHistory() {
   return diskList;
 }
 
+function cleanHistoryList(list) {
+  return [...new Set((Array.isArray(list) ? list : [])
+    .map((s) => String(s || "").trim())
+    .filter(Boolean))].slice(0, 50);
+}
+
+function mergeHistoryLists(...lists) {
+  return cleanHistoryList(lists.flatMap((list) => (Array.isArray(list) ? list : [])));
+}
+
 function saveInputHistory(list) {
-  const clean = [...new Set((list || []).map((s) => String(s)).filter(Boolean))].slice(0, 50);
+  const clean = cleanHistoryList(list);
   if (state.diskGuiState) state.diskGuiState.inputHistory = clean;
   try {
     localStorage.setItem(INPUT_HISTORY_STORAGE_KEY, JSON.stringify(clean));
@@ -439,12 +452,67 @@ function saveInputHistory(list) {
   persistGuiStateToDisk();
 }
 
-function recordInputHistory(text) {
+function loadSessionInputHistoryMap() {
+  const diskMap =
+    state.diskGuiState?.sessionInputHistory &&
+    typeof state.diskGuiState.sessionInputHistory === "object" &&
+    !Array.isArray(state.diskGuiState.sessionInputHistory)
+      ? state.diskGuiState.sessionInputHistory
+      : {};
+  try {
+    const stored = JSON.parse(localStorage.getItem(SESSION_INPUT_HISTORY_STORAGE_KEY) || "null");
+    if (stored && typeof stored === "object" && !Array.isArray(stored)) {
+      return { ...diskMap, ...stored };
+    }
+  } catch {
+    // Ignore corrupt storage.
+  }
+  return { ...diskMap };
+}
+
+function loadSessionInputHistory(sessionId = state.activeSessionId) {
+  if (!sessionId) return [];
+  const map = loadSessionInputHistoryMap();
+  return cleanHistoryList(map[sessionId]);
+}
+
+function saveSessionInputHistory(sessionId, list) {
+  if (!sessionId) return;
+  const map = loadSessionInputHistoryMap();
+  const clean = cleanHistoryList(list);
+  if (clean.length > 0) {
+    map[sessionId] = clean;
+  } else {
+    delete map[sessionId];
+  }
+  if (state.diskGuiState) state.diskGuiState.sessionInputHistory = map;
+  try {
+    localStorage.setItem(SESSION_INPUT_HISTORY_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Storage unavailable.
+  }
+  persistGuiStateToDisk();
+}
+
+function recordGlobalInputHistory(text) {
   const value = String(text || "").trim();
   if (!value) return;
   const current = loadInputHistory().filter((item) => item !== value);
   current.unshift(value);
   saveInputHistory(current);
+}
+
+function recordSessionInputHistory(sessionId, text) {
+  const value = String(text || "").trim();
+  if (!sessionId || !value) return;
+  const current = loadSessionInputHistory(sessionId).filter((item) => item !== value);
+  current.unshift(value);
+  saveSessionInputHistory(sessionId, current);
+}
+
+function recordInputHistory(text, sessionId = state.activeSessionId) {
+  recordGlobalInputHistory(text);
+  recordSessionInputHistory(sessionId, text);
 }
 
 const LIVE_MODELS_STORAGE_KEY = "kantoku.liveModels.v1";
@@ -489,6 +557,7 @@ const persistGuiStateToDisk = debounce(() => {
     lastActiveSessions: loadLastActiveSessionMap(),
     sessions: loadSessionUiMap(),
     inputHistory: loadInputHistory(),
+    sessionInputHistory: loadSessionInputHistoryMap(),
     autoContext: loadAutoContext(),
     globalPermissions: loadGlobalPermissions(),
     projectSettings: loadProjectSettingsMap(),
@@ -516,8 +585,20 @@ async function loadGuiStateFromDisk() {
       localStorage.setItem(SESSION_UI_STORAGE_KEY, JSON.stringify(mergedUi));
     }
     if (Array.isArray(disk.inputHistory) && disk.inputHistory.length > 0) {
-      const mergedHistory = [...new Set([...loadInputHistory(), ...disk.inputHistory])].slice(0, 50);
+      const mergedHistory = mergeHistoryLists(loadInputHistory(), disk.inputHistory);
       localStorage.setItem(INPUT_HISTORY_STORAGE_KEY, JSON.stringify(mergedHistory));
+    }
+    if (disk.sessionInputHistory && typeof disk.sessionInputHistory === "object" &&
+        !Array.isArray(disk.sessionInputHistory)) {
+      const localMap = loadSessionInputHistoryMap();
+      const mergedMap = {};
+      for (const [sessionId, list] of Object.entries(disk.sessionInputHistory)) {
+        mergedMap[sessionId] = cleanHistoryList(list);
+      }
+      for (const [sessionId, list] of Object.entries(localMap)) {
+        mergedMap[sessionId] = mergeHistoryLists(list, mergedMap[sessionId]);
+      }
+      localStorage.setItem(SESSION_INPUT_HISTORY_STORAGE_KEY, JSON.stringify(mergedMap));
     }
     if (disk.autoContext && typeof disk.autoContext === "object" && Object.keys(disk.autoContext).length > 0) {
       const mergedAuto = { ...DEFAULT_AUTO_CONTEXT, ...disk.autoContext };
@@ -1025,7 +1106,7 @@ async function loadActiveSession({ seen = false } = {}) {
   }
   const [detail, read] = await Promise.all([
     attempt("session.get", { sessionId: id }),
-    attempt("session.read", { sessionId: id, limit: 300 }),
+    attempt("session.read", { sessionId: id, limit: 0 }),
   ]);
   if (token !== selectionToken) return;
   if (!detail.ok) {
@@ -1092,7 +1173,7 @@ async function reloadActiveSessionEntries() {
   const [read, detail] = await Promise.all([
     attempt("session.read", {
       sessionId: state.activeSessionId,
-      limit: 300,
+      limit: 0,
     }),
     attempt("session.get", { sessionId: state.activeSessionId }),
   ]);
@@ -1690,13 +1771,11 @@ function renderResources() {
     mcp: state.mcp,
     sessions: state.sessions,
     activeSession: state.activeSession,
-    triage: state.triage,
     usage: state.usage,
     tasks: state.tasks,
     agentStatus: state.agentStatus,
     workspace: state.workspace,
     graphNodes: state.graphNodes,
-    approvals: state.approvals,
     memoryHits: state.memoryHits || [],
     skills: state.skills || [],
   });
@@ -1891,6 +1970,14 @@ function renderActivity() {
     indicator.title = running
       ? t("chat.activity.title.running", "The agent is still working on this session")
       : t("chat.activity.title.idle", "The agent is idle in this session");
+
+    const liveStatus = $("chat-live-status");
+    if (liveStatus) {
+      liveStatus.hidden = !(running && state.activeSessionId);
+      const liveLabel = $("chat-live-status-label");
+      if (liveLabel) liveLabel.textContent = label;
+      liveStatus.setAttribute("aria-label", label);
+    }
   }
 
   const progress = $("chat-progress");
@@ -2467,7 +2554,9 @@ function historyPreview(value, max = 160) {
     }
   }
   text = String(text || "").replace(/\s+/g, " ").trim();
-  return text.length > max ? `${text.slice(0, max)}…` : text;
+  return codePointLength(text) > max
+    ? `${sliceCodePoints(text, 0, max)}…`
+    : text;
 }
 
 function historyPayload(value) {
@@ -2769,7 +2858,9 @@ function autoSessionPurpose(text) {
       .map((item) => item.trim())
       .find((item) => item.length > 0) || "";
   if (!line) return t("newSession.defaultTitle", "New session");
-  return line.length > 60 ? `${line.slice(0, 57)}…` : line;
+  return codePointLength(line) > 60
+    ? `${sliceCodePoints(line, 0, 57)}…`
+    : line;
 }
 
 function canAutoCreateSession() {
@@ -3427,6 +3518,49 @@ function openProviderSettingsDialog(entry, { active = false } = {}) {
   return modal;
 }
 
+function openProviderContextMenu(entry, anchor, { active = false, onDeleted = null } = {}) {
+  if (!entry || !anchor) return;
+  const providerId = String(entry.catalogId || entry.id || "");
+  const providerLabel = String(entry.label || entry.name || entry.id || providerId);
+  openMenu(anchor, [
+    {
+      label: t("left.providers.menu.delete", "Delete"),
+      icon: "🗑",
+      danger: true,
+      onSelect: async () => {
+        if (!providerId) return;
+        try {
+          const response = await call("provider.hide", {
+            providerId,
+            hidden: true,
+          });
+          if (!response?.ok) {
+            throw new Error(
+              response?.error || t("left.providers.deleteFailed", "Failed to delete provider"),
+            );
+          }
+          await loadProviderEntries();
+          if (onDeleted) await onDeleted();
+          showToast(
+            t("left.providers.deleted", "Removed {provider} from the list").replace(
+              "{provider}",
+              providerLabel,
+            ),
+            { kind: "info" },
+          );
+        } catch (error) {
+          showToast(describeError(error), { kind: "error" });
+        }
+      },
+    },
+    {
+      label: t("left.providers.menu.details", "Details"),
+      icon: "ℹ",
+      onSelect: () => openProviderSettingsDialog(entry, { active }),
+    },
+  ]);
+}
+
 function renderProviderPanel() {
   const container = $("provider-panel-list");
   if (!container) return;
@@ -3606,7 +3740,7 @@ function renderProviderPanel() {
         card.addEventListener("contextmenu", (event) => {
           event.preventDefault();
           event.stopPropagation();
-          openProviderSettingsDialog(entry, { active: isCurrentProvider });
+          openProviderContextMenu(entry, card, { active: isCurrentProvider });
         });
         groupCards.push(card);
       }
@@ -5013,7 +5147,12 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     row.addEventListener("contextmenu", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      openProviderSettingsDialog(provider, { active: false });
+      openProviderContextMenu(provider, row, {
+        active: false,
+        onDeleted: async () => {
+          await refreshProviders();
+        },
+      });
     });
     return row;
   };
@@ -7092,24 +7231,35 @@ function hideHistoryMenu() {
   const menu = $("history-menu");
   if (!menu) return;
   menu.hidden = true;
+  delete menu.dataset.scope;
   menu.replaceChildren();
 }
 
-function toggleHistoryMenu() {
+function toggleHistoryMenu(scope = "global") {
   const menu = $("history-menu");
   const input = $("composer-input");
   if (!menu || !input) return;
-  if (!menu.hidden) {
+  if (!menu.hidden && menu.dataset.scope === scope) {
     hideHistoryMenu();
     return;
   }
   hideSlashMenu();
-  const items = loadInputHistory();
+  const sessionScope = scope === "session";
+  const sessionId = state.activeSessionId;
+  const items = sessionScope ? loadSessionInputHistory(sessionId) : loadInputHistory();
+  const titleTemplate = sessionScope
+    ? t("history.session.title", "Session history ({count})")
+    : t("history.title", "All input history ({count})");
+  const emptyText = sessionScope
+    ? (sessionId
+        ? t("history.session.empty", "No input history for this session yet.")
+        : t("history.session.noSession", "Select a session first."))
+    : t("history.empty", "No input history yet.");
   const header = h(
     "div",
     { class: "history-head" },
     h("span", {
-      text: t("history.title", "Input history ({count})").replace("{count}", String(items.length)),
+      text: titleTemplate.replace("{count}", String(items.length)),
     }),
     items.length > 0
       ? h("button", {
@@ -7118,8 +7268,12 @@ function toggleHistoryMenu() {
           text: t("history.clear", "Clear"),
           onClick: (event) => {
             event.stopPropagation();
-            saveInputHistory([]);
-            toggleHistoryMenu();
+            if (sessionScope) {
+              saveSessionInputHistory(sessionId, []);
+            } else {
+              saveInputHistory([]);
+            }
+            hideHistoryMenu();
           },
         })
       : null,
@@ -7144,7 +7298,12 @@ function toggleHistoryMenu() {
             h("span", { class: "history-item-text", text: entry.replace(/\s+/g, " ") }),
           ),
         )
-      : [h("div", { class: "history-empty", text: t("history.empty", "No input history yet.") })];
+      : [h("div", { class: "history-empty", text: emptyText })];
+  menu.dataset.scope = scope;
+  menu.setAttribute(
+    "aria-label",
+    sessionScope ? "Session input history" : "Global input history",
+  );
   menu.replaceChildren(header, ...rows);
   menu.hidden = false;
 }
@@ -7156,7 +7315,8 @@ async function submitComposer(mode = "send") {
   const text = input.value.trim();
   const attachments = currentAttachments();
   if (!text && attachments.length === 0) return;
-  if (text) recordInputHistory(text);
+  const sessionIdBeforeSend = state.activeSessionId;
+  if (text) recordInputHistory(text, sessionIdBeforeSend);
   hideHistoryMenu();
 
   if (!steer && !queue && text.startsWith("/") && attachments.length === 0) {
@@ -7175,6 +7335,9 @@ async function submitComposer(mode = "send") {
     try {
       const created = await autoCreateSessionForChat(text);
       if (!created) return;
+      if (text && !sessionIdBeforeSend && state.activeSessionId) {
+        recordSessionInputHistory(state.activeSessionId, text);
+      }
     } finally {
       autoCreatingSession = false;
       renderBadges();
@@ -7613,6 +7776,9 @@ function handleAgentEvent(params) {
     case "agent.usage":
       refreshUsageDebounced();
       break;
+    case "agent.step_committed":
+      if (chat.stream) chat.endStream({ status: "completed" });
+      break;
     case "agent.done":
       chat.endStream(params);
       refreshUsageDebounced();
@@ -7724,13 +7890,7 @@ const resourcesView = new ResourcesView({
     await call(enable ? "mcp.enable" : "mcp.disable", { server });
     await refreshMcpNow();
   },
-  onTriageResolve: async (params) => {
-    await call("triage.resolve", params);
-    await refreshTriageNow();
-    await refreshTasksNow();
-  },
   onSelectSession: (id) => selectSession(id),
-  onReviewApproval: (request) => openApprovalModal(request),
   onOpenPty: (session) => ptyPanel.openForSession(session),
 });
 
@@ -8106,18 +8266,24 @@ async function boot() {
       submitComposer("send");
     }
   });
+  $("session-history-button")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    toggleHistoryMenu("session");
+  });
   $("history-button")?.addEventListener("click", (event) => {
     event.stopPropagation();
-    toggleHistoryMenu();
+    toggleHistoryMenu("global");
   });
   document.addEventListener("click", (event) => {
     const menu = $("history-menu");
-    const button = $("history-button");
+    const sessionButton = $("session-history-button");
+    const globalButton = $("history-button");
     if (
       menu &&
       !menu.hidden &&
       !menu.contains(event.target) &&
-      event.target !== button
+      event.target !== sessionButton &&
+      event.target !== globalButton
     ) {
       hideHistoryMenu();
     }

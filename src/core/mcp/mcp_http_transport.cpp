@@ -4,6 +4,7 @@
 #include <cctype>
 #include <utility>
 
+#include "core/exec/text.h"
 #include "platform/platform.h"
 
 namespace kantoku::mcp {
@@ -194,9 +195,10 @@ void HttpMcpTransport::perform_request(const nlohmann::json& message) {
     try {
       parsed = nlohmann::json::parse(response.body);
     } catch (const nlohmann::json::exception&) {
-      incoming_.push_error("HTTP MCP server returned status " +
-                           std::to_string(response.status_code) + ": " +
-                           response.body.substr(0, 512));
+      incoming_.push_error(
+          "HTTP MCP server returned status " +
+          std::to_string(response.status_code) + ": " +
+          exec::truncate_utf8_head(response.body, 512));
       return;
     }
     if (parsed.is_object() && parsed.contains("error")) {

@@ -5,6 +5,7 @@
 #include <sstream>
 
 #include "core/agent/agent_config.h"
+#include "core/exec/text.h"
 
 namespace kantoku::agent {
 namespace {
@@ -202,7 +203,7 @@ std::string HybridCompactor::tail_truncate(std::string_view text,
   }
 
   if (max_bytes > 0 && result.size() > max_bytes) {
-    std::string tail = result.substr(result.size() - max_bytes);
+    std::string tail = exec::truncate_utf8_tail(result, max_bytes);
     const std::size_t newline = tail.find('\n');
     if (newline != std::string::npos && newline + 1 < tail.size()) {
       tail = tail.substr(newline + 1);

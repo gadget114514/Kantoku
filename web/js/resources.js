@@ -1,5 +1,5 @@
-// Right pane, Resources tab: workers, triage, MCP servers, usage breakdown,
-// logs, related files and memory notes (design 7.2).
+// Right pane, Resources tab: workers, MCP servers, usage breakdown,
+// logs, related files, skills and memory notes (design 7.2).
 
 import { h, copyText, showToast } from "./dom.js";
 import { cacheRate, formatCost, formatTokens, percent, relativeTime, shortenPath, truncate } from "./format.js";
@@ -26,11 +26,6 @@ function empty(text) {
 function roleLabel(role) {
   const key = String(role || "");
   return t(`resources.role.${key}`, key.charAt(0).toUpperCase() + key.slice(1));
-}
-
-function triageActionLabel(action) {
-  const key = String(action || "");
-  return t(`resources.triage.action.${key}`, key.replace(/_/g, " "));
 }
 
 function copyRow(label, value, { title = "" } = {}) {
@@ -73,13 +68,11 @@ function usageRoles(usage) {
 }
 
 export class ResourcesView {
-  constructor({ container, onMcpToggle = null, onTriageResolve = null, onSelectSession = null, onOpenPty = null, onReviewApproval = null } = {}) {
+  constructor({ container, onMcpToggle = null, onSelectSession = null, onOpenPty = null } = {}) {
     this.container = container;
     this.onMcpToggle = onMcpToggle;
-    this.onTriageResolve = onTriageResolve;
     this.onSelectSession = onSelectSession;
     this.onOpenPty = onOpenPty;
-    this.onReviewApproval = onReviewApproval;
   }
 
   render(state = {}) {
@@ -87,21 +80,17 @@ export class ResourcesView {
       mcp = { available: false, servers: [] },
       sessions = [],
       activeSession = null,
-      triage = [],
       usage = null,
       tasks = [],
       agentStatus = null,
       workspace = null,
       graphNodes = [],
-      approvals = [],
       memoryHits = [],
       skills = [],
     } = state;
 
     this.container.replaceChildren();
     this.container.append(this.renderWorkers(sessions, agentStatus, graphNodes));
-    this.container.append(this.renderApprovals(approvals));
-    this.container.append(this.renderTriage(triage));
     this.container.append(this.renderMcp(mcp));
     this.container.append(this.renderSkills(skills));
     this.container.append(this.renderUsage(usage));
@@ -172,108 +161,6 @@ export class ResourcesView {
     }
     if (body.length === 0) body.push(empty(t("resources.workers.empty", "No workers running.")));
     return section(t("resources.section.workers", "WORKERS"), running.length, body, { className: "workers" });
-  }
-
-  renderApprovals(approvals) {
-    const body = [];
-    if (!approvals || approvals.length === 0) {
-      body.push(empty(t("resources.approvals.empty", "No pending approvals.")));
-    } else {
-      for (const request of approvals) {
-        const review = h("button", {
-          type: "button",
-          class: "small ghost",
-          text: t("resources.approvals.review", "Review"),
-        });
-        review.addEventListener("click", () => {
-          if (this.onReviewApproval) this.onReviewApproval(request);
-        });
-        body.push(
-          h(
-            "article",
-            { class: "triage-card approval-mini" },
-            h(
-              "div",
-              { class: "triage-head" },
-              h("span", { class: "triage-id", text: request.id }),
-              request.tool ? h("span", { class: "chip warn", text: request.tool }) : null,
-              request.sessionId ? h("span", { class: "chip muted", text: request.sessionId }) : null,
-            ),
-            request.reason ? h("div", { class: "triage-detail", text: request.reason }) : null,
-            h("div", { class: "triage-actions" }, review),
-          ),
-        );
-      }
-    }
-    return section(t("resources.section.approvals", "APPROVALS"), (approvals || []).length, body, {
-      className: "approvals",
-      open: (approvals || []).length > 0,
-    });
-  }
-
-  renderTriage(cards) {
-    const body = [];
-    if (cards.length === 0) body.push(empty(t("resources.triage.empty", "No triage cards.")));
-    for (const card of cards) {
-      const rationale = h("input", {
-        type: "text",
-        class: "text-input small-input",
-        placeholder: t("resources.triage.rationale", "Rationale (optional)"),
-      });
-      const actions = h(
-        "div",
-        { class: "triage-actions" },
-        (card.recommendations || []).map((action) => {
-          const button = h("button", {
-            type: "button",
-            class: "small ghost triage-action",
-            text: triageActionLabel(action),
-          });
-          button.addEventListener("click", async () => {
-            button.disabled = true;
-            try {
-              if (this.onTriageResolve) {
-                await this.onTriageResolve({
-                  triageId: card.id,
-                  action,
-                  rationale: rationale.value.trim() || `resolved via GUI: ${action}`,
-                  actor: "user",
-                });
-              }
-            } catch (error) {
-              button.disabled = false;
-              showToast(error?.message || String(error), { kind: "error" });
-            }
-          });
-          return button;
-        }),
-      );
-      body.push(
-        h(
-          "article",
-          { class: "triage-card" },
-          h(
-            "div",
-            { class: "triage-head" },
-            h("span", { class: "triage-id", text: card.id }),
-            card.taskId ? h("span", { class: "chip", text: card.taskId }) : null,
-            card.failureClass
-              ? h("span", {
-                  class: "chip warn",
-                  text: t(
-                    `resources.failure.${card.failureClass}`,
-                    String(card.failureClass).replace(/_/g, " "),
-                  ),
-                })
-              : null,
-          ),
-          card.detail ? h("div", { class: "triage-detail", text: card.detail }) : null,
-          rationale,
-          actions,
-        ),
-      );
-    }
-    return section(t("resources.section.triage", "TRIAGE"), cards.length, body, { className: "triage" });
   }
 
   renderMcp(mcp) {

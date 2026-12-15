@@ -1208,6 +1208,35 @@ button.tiny:hover {
   overflow-wrap: anywhere;
 }
 
+/* Mirrors the header activity spinner at the bottom of the transcript so the
+   working state is visible right above the composer as well. */
+.chat-live-status {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  border-top: 1px solid var(--border);
+  background: rgb(110 168 254 / 5%);
+  color: var(--accent);
+  font-size: 11px;
+}
+
+.chat-live-status[hidden] {
+  display: none;
+}
+
+.chat-live-status-icon {
+  display: inline-block;
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border: 2px solid rgb(110 168 254 / 25%);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: kantoku-spin 0.7s linear infinite;
+}
+
 .chat-empty {
   display: flex;
   flex-direction: column;

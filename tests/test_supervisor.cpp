@@ -1482,6 +1482,30 @@ void test_loop_full_cycle() {
   };
   CHECK_EQ(env.trace, expected);
 
+  // A completed tool action is replayed as structured tool_use/tool_result
+  // history rather than a plain-text marker the model could imitate.
+  bool saw_structured_call = false;
+  bool saw_structured_result = false;
+  for (const auto& message : env.llm.prompts.at(1).messages) {
+    if (message.role == "assistant") {
+      for (const auto& block : message.blocks) {
+        if (block.type == kantoku::llm::ContentBlockType::ToolUse &&
+            block.name == "task_manage") {
+          saw_structured_call = true;
+        }
+      }
+    }
+    if (message.role == "tool") {
+      for (const auto& block : message.blocks) {
+        if (block.type == kantoku::llm::ContentBlockType::ToolResult) {
+          saw_structured_result = true;
+        }
+      }
+    }
+  }
+  CHECK(saw_structured_call);
+  CHECK(saw_structured_result);
+
   // The brief is injected every turn and no raw worker output leaks in.
   CHECK_EQ(env.llm.prompts.size(), std::size_t(6));
   for (const auto& prompt : env.llm.prompts) {

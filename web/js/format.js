@@ -39,10 +39,20 @@ export function basename(path) {
   return cut >= 0 ? text.slice(cut + 1) : text;
 }
 
+export function codePointLength(text) {
+  return Array.from(String(text ?? "")).length;
+}
+
+export function sliceCodePoints(text, start, end) {
+  return Array.from(String(text ?? "")).slice(start, end).join("");
+}
+
 export function shortenPath(path, max = 42) {
   const text = String(path || "");
-  if (text.length <= max) return text;
-  const tail = text.slice(text.length - (max - 1));
+  if (!(max > 0)) return "";
+  const chars = Array.from(text);
+  if (chars.length <= max) return text;
+  const tail = chars.slice(chars.length - (max - 1)).join("");
   return `…${tail}`;
 }
 
@@ -72,7 +82,9 @@ export function clamp(value, minimum, maximum) {
 
 export function truncate(text, max = 80) {
   const value = String(text ?? "").replace(/\s+/g, " ").trim();
-  return value.length > max ? `${value.slice(0, max - 1)}…` : value;
+  if (!(max > 0)) return "";
+  const chars = Array.from(value);
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : value;
 }
 
 export function naturalCompare(a, b) {

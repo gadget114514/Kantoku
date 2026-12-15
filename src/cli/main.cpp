@@ -16,6 +16,7 @@
 #include "core/agent/context_assembler.h"
 #include "core/exec/process.h"
 #include "core/exec/projection.h"
+#include "core/exec/text.h"
 #include "core/llm/provider.h"
 #include "core/project/graph.h"
 #include "core/project/ports.h"
@@ -172,8 +173,7 @@ std::string title_from_prompt(const std::string& prompt) {
     title.resize(newline);
   }
   if (title.size() > 60) {
-    title.resize(60);
-    title += "...";
+    title = kantoku::exec::truncate_utf8_head(title, 60) + "...";
   }
   if (title.empty()) {
     title = "kantoku session";

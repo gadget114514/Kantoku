@@ -356,7 +356,7 @@ std::string short_error(std::string text) {
     collapsed.pop_back();
   }
   if (collapsed.size() > kMaxErrorLength) {
-    collapsed = collapsed.substr(0, kMaxErrorLength) + "…";
+    collapsed = exec::truncate_utf8_head(collapsed, kMaxErrorLength) + "…";
   }
   return collapsed;
 }
@@ -864,7 +864,9 @@ std::string http_failure(const platform::HttpResponse& response,
   }
   if (!response.body.empty() && !response.ok()) {
     const std::string detail = parse_error_text(response.body, secret);
-    text += ": " + (detail.empty() ? response.body.substr(0, 300) : detail);
+    text += ": " +
+            (detail.empty() ? exec::truncate_utf8_head(response.body, 300)
+                            : detail);
   }
   return short_error(llm::sanitize_error(text, secret));
 }
