@@ -736,6 +736,13 @@ test("tool input summaries show bash commands and MCP targets", () => {
     summarizeToolInput({ cmd: "Get-ChildItem" }, "mcp__fastsh__run"),
     "run: Get-ChildItem",
   );
+  assert.equal(
+    summarizeToolInput(
+      { action: "set_plan", intent: "Fix authentication" },
+      "progress",
+    ),
+    "set_plan Fix authentication",
+  );
 });
 
 test("task actions map onto valid lifecycle transitions", () => {

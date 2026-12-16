@@ -126,6 +126,7 @@ export default {
   "chat.activity.streaming": "Transmitiendo…",
   "chat.activity.title.idle": "El agente está inactivo en esta sesión",
   "chat.activity.title.running": "El agente aún trabaja en esta sesión",
+  "chat.progress.intent": "Intención",
   "session.autoCreate.created": "Se inició una sesión nueva",
   "session.autoCreate.unavailable": "Selecciona un proveedor o crea una sesión primero",
   "session.copyId": "Copiar ID de sesión",

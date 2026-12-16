@@ -50,6 +50,9 @@
   - そのセッションの Provider / Model を使って非同期に翻訳し、元のメッセージと同じボックス内に翻訳ブロックを追加表示
   - `session.translate_text` は開始時に `translationId` を即時返却し、完了時に `session.translation_done` / `session.translation_failed` イベントで通知
 - `memory_query` ツールを `memory` ツールに改名し、`action: "query"` サブコマンドに変更（README 更新）
+- 組み込みツール `progress` を追加（`action: "set_plan"` / `"update_step"`）:
+  - LLM がユーザー向けの意図・番号付きステップ計画・現在の理由を宣言
+  - ランタイムが `agent.progress` イベントとして配信し、チャットのスーパーバイザー待機枠（Waiting for …）内に意図・計画・現在ステップを表示
 - [TOOL] / [ACTIVITY] のヘッダーを最小フォント（9px）に統一し、右側に commands / thoughts / tools / reads / writes / edits の件数を表示（ツール詳細と稼働中コマンドはツールチップに表示）。
 - 仮想親の [TOOL] / [ACTIVITY] ボックスに `.fold.tool-group` の margin が上書きされてインデント設定が効かなかった問題を修正。
 - 完了済みのバックグラウンド実行／翻訳スレッドを適時回収し、終了時には実行中の翻訳リクエストをキャンセルしてデストラクタの長時間ブロックを防止。

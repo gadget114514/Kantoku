@@ -3976,12 +3976,111 @@ button.solid.danger:hover:not(:disabled) {
 }
 
 .pending-body {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
   color: var(--muted);
   font-size: 12px;
   padding: 2px 0;
+}
+
+.pending-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pending-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+  font-size: 11px;
+}
+
+.pending-progress[hidden] {
+  display: none;
+}
+
+.chat-progress-intent {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  min-width: 0;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.chat-progress-label {
+  flex: none;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.chat-progress-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chat-progress-step {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  color: var(--text-2);
+}
+
+.chat-progress-step-icon {
+  flex: none;
+  width: 12px;
+  color: var(--faint);
+  font-family: var(--mono);
+  text-align: center;
+}
+
+.chat-progress-step.done {
+  color: var(--muted);
+}
+
+.chat-progress-step.done .chat-progress-step-icon {
+  color: var(--ok);
+}
+
+.chat-progress-step.in_progress {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.chat-progress-step.in_progress .chat-progress-step-icon {
+  color: var(--accent);
+}
+
+.chat-progress-step.blocked {
+  color: var(--warn);
+}
+
+.chat-progress-step.blocked .chat-progress-step-icon {
+  color: var(--bad);
+}
+
+.chat-progress-step-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.chat-progress-step-reason,
+.chat-progress-note {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.chat-progress-note {
+  margin-top: 1px;
 }
 
 .typing-dots {

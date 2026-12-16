@@ -193,6 +193,7 @@ export class ChatView {
     this.sessionId = "";
     this.header = null;
     this.stream = null;
+    this.progress = null;
     this.pendingToolNodes = [];
     this.virtualParent = null;
     this.virtualParentBody = null;
@@ -325,6 +326,7 @@ export class ChatView {
   clear() {
     this.clearPending();
     this.stream = null;
+    this.progress = null;
     this.resetVirtualParent();
     this.pendingToolNodes = [];
     this.lastChatNode = null;
@@ -1439,6 +1441,81 @@ export class ChatView {
 
   // --- Streaming -----------------------------------------------------------
 
+  setProgress(progress = null) {
+    this.progress =
+      progress && typeof progress === "object" ? { ...progress } : null;
+    this.renderPendingProgress();
+  }
+
+  renderPendingProgress() {
+    const container = this.pendingNode?.querySelector(".pending-progress");
+    if (!container) return;
+    const progress = this.progress;
+    const steps = Array.isArray(progress?.plan) ? progress.plan : [];
+    const hasContent = Boolean(
+      progress && (progress.intent || progress.reason || steps.length > 0),
+    );
+    container.replaceChildren();
+    container.hidden = !hasContent;
+    if (!hasContent) return;
+    if (progress.intent) {
+      container.append(
+        h(
+          "div",
+          { class: "chat-progress-intent" },
+          h("span", {
+            class: "chat-progress-label",
+            text: `${t("chat.progress.intent", "Intent")}:`,
+          }),
+          h("span", { text: progress.intent }),
+        ),
+      );
+    }
+    if (steps.length > 0) {
+      const icons = {
+        pending: "○",
+        in_progress: "●",
+        done: "✓",
+        blocked: "!",
+      };
+      const list = h("ol", { class: "chat-progress-steps" });
+      for (const step of steps) {
+        const status = String(step.status || "pending");
+        const reason = String(step.reason || "");
+        list.append(
+          h(
+            "li",
+            {
+              class: `chat-progress-step ${status}`,
+              dataset: { stepId: String(step.id || ""), status },
+            },
+            h("span", {
+              class: "chat-progress-step-icon",
+              text: icons[status] || "○",
+            }),
+            h("span", {
+              class: "chat-progress-step-title",
+              text: String(step.title || step.id || ""),
+              title: reason || String(step.title || step.id || ""),
+            }),
+            reason
+              ? h("span", {
+                  class: "chat-progress-step-reason",
+                  text: reason,
+                })
+              : null,
+          ),
+        );
+      }
+      container.append(list);
+    }
+    if (progress.reason) {
+      container.append(
+        h("div", { class: "chat-progress-note", text: progress.reason }),
+      );
+    }
+  }
+
   showPending(label = null) {
     const pendingLabel = label || t("chat.waiting", "Waiting for response");
     this.clearPending();
@@ -1455,16 +1532,22 @@ export class ChatView {
       h(
         "div",
         { class: "pending-body" },
-        h("span", { class: "typing-dots", "aria-hidden": "true" },
-          h("span"),
-          h("span"),
-          h("span"),
+        h(
+          "div",
+          { class: "pending-status" },
+          h("span", { class: "typing-dots", "aria-hidden": "true" },
+            h("span"),
+            h("span"),
+            h("span"),
+          ),
+          h("span", { class: "pending-label", text: pendingLabel }),
         ),
-        h("span", { class: "pending-label", text: pendingLabel }),
+        h("div", { class: "pending-progress", hidden: true }),
       ),
     );
     this.pendingNode = article;
     this.timeline.append(article);
+    this.renderPendingProgress();
     this.follow(true);
   }
 

@@ -388,6 +388,18 @@ export function summarizeToolInput(input, toolName = "") {
     const query = pick("query", "text", "q", "pattern", "name", "skill");
     if (query) return truncate(query, 120);
   }
+  if (name === "progress") {
+    const action = pick("action");
+    const intent = pick("intent");
+    const step = pick("stepId");
+    const status = pick("status");
+    const reason = pick("reason");
+    const detail =
+      intent || [step, status].filter(Boolean).join(" ") || reason;
+    if (action && detail) return truncate(`${action} ${detail}`, 160);
+    if (detail) return truncate(detail, 160);
+    if (action) return truncate(action, 160);
+  }
   for (const key of [
     "command",
     "path",

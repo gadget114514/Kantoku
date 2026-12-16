@@ -125,6 +125,9 @@ constexpr CanonicalTool kCanonicalTools[] = {
      "manage MCP servers with action 'list' | 'enable' | 'disable' | "
      "'register'."},
     {"memory", "search workspace logs and session history with action 'query'."},
+    {"progress",
+     "report user-facing intent and step-by-step plan/progress with action "
+     "'set_plan' or 'update_step'."},
     {"skill_load", "load a skill's full instructions by name."},
     {"session",
      "publish session output to the graph with action 'publish'."},

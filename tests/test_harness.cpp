@@ -449,7 +449,7 @@ void test_builtin_tool_sets() {
   const ToolRegistry registry =
       make_registry({"read", "write", "edit", "bash", "mcp", "memory",
                      "skill_load", "exec", "dispatch", "session_manage",
-                     "session", "comfyui"});
+                     "session", "comfyui", "progress"});
   ResolveInputs inputs;
   inputs.all_tools = &registry;
   inputs.workspace = unique_dir("builtin_tools");
@@ -462,6 +462,7 @@ void test_builtin_tool_sets() {
   CHECK(has_tool(supervisor.tools, "edit"));
   CHECK(has_tool(supervisor.tools, "read"));
   CHECK(!has_tool(supervisor.tools, "exec"));
+  CHECK(!has_tool(supervisor.tools, "progress"));
   CHECK(has_tool(supervisor.tools, "dispatch"));
   CHECK_EQ(supervisor.tools.size(), std::size_t(4));
   CHECK_EQ(supervisor.permissions.write_dirs.size(), std::size_t(1));
@@ -482,6 +483,7 @@ void test_builtin_tool_sets() {
   CHECK(has_tool(design.tools, "edit"));
   CHECK(has_tool(design.tools, "session"));
   CHECK(has_tool(design.tools, "comfyui"));
+  CHECK(has_tool(design.tools, "progress"));
   CHECK(design.permissions.exec == ExecPermission::Full);
   CHECK(design.permissions.write == WritePermission::Scoped);
   CHECK_EQ(design.permissions.write_dirs.size(), std::size_t(1));
@@ -495,6 +497,7 @@ void test_builtin_tool_sets() {
   CHECK(has_tool(coding.tools, "write"));
   CHECK(has_tool(coding.tools, "edit"));
   CHECK(has_tool(coding.tools, "session"));
+  CHECK(has_tool(coding.tools, "progress"));
   CHECK(coding.permissions.write == WritePermission::Session);
   CHECK(coding.permissions.exec == ExecPermission::Full);
   CHECK_EQ(coding.summary_focus, std::string("code_changes"));

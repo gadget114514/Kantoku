@@ -129,7 +129,7 @@
 ## 6. エージェント組み込みツールと MCP 接続
 
 1. **組み込みツール（`src/core/tools/builtin_tools.cpp` / `src/core/tools/session_tools.cpp` / `src/core/mcp/mcp_tools.cpp`）**
-   - `read` / `write` / `edit` / `bash` / `session` / `comfyui` / `mcp` の 7 ツール（＋ Recall 連携用 `memory`）を基本構成とする：
+   - `read` / `write` / `edit` / `bash` / `session` / `comfyui` / `mcp` の 7 ツール（＋ Recall 連携用 `memory`、進捗共有用 `progress`）を基本構成とする：
      - `read` / `write` / `edit` / `bash` のアクセス制御は「ツリービュー設定」「手動エディット設定」「ApprovalGate 承認」の 3 系統からなり、次の優先順位（安全側優先）で評価する：
        1. **明示拒否（最優先）**：ツリービュー（`🔒 Permissions` / `/permissions`）または JSON で `deniedDirs` に指定されたフォルダは常に拒否する（`permission_denied`）
        2. **ツリービューでの設定データ**：`gui-state.json` の `allowedReadDirs` / `allowedWriteDirs` が指定されている場合はそれを適用する

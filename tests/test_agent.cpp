@@ -813,7 +813,7 @@ void test_agent_tool_loop_and_persistence() {
   CHECK_EQ(provider->requests[1].system, std::string("STATIC PREFIX"));
   CHECK_EQ(provider->requests[0].messages.front().content,
            std::string("please read"));
-  CHECK_EQ(provider->requests[0].tools.size(), std::size_t{4});
+  CHECK_EQ(provider->requests[0].tools.size(), std::size_t{5});
 
   const auto roles = usage_roles(session);
   CHECK_EQ(roles.size(), std::size_t{2});
@@ -831,6 +831,125 @@ void test_agent_tool_loop_and_persistence() {
     CHECK_EQ(loaded->entries().size(), session.entries().size());
     CHECK(session_contains(*loaded, "final answer"));
   }
+}
+
+void test_progress_tool_and_event() {
+  const auto dir = unique_dir("progress");
+  const auto workspace = dir / "workspace";
+  const auto data_dir = dir / ".kantoku";
+  std::filesystem::create_directories(workspace);
+  std::filesystem::create_directories(data_dir);
+
+  BuiltinToolOptions tool_options;
+  tool_options.skills_dir = data_dir / "skills";
+  ToolRegistry registry;
+  kantoku::tools::register_builtin_tools(registry, tool_options);
+  CHECK(registry.find("progress") != nullptr);
+
+  ToolContext context;
+  context.workspace = workspace;
+  context.data_dir = data_dir;
+  context.session_id = "sess_progress";
+
+  const ToolResult plan = registry.invoke(
+      "progress",
+      {{"action", "set_plan"},
+       {"intent", "Fix authentication"},
+       {"plan",
+        nlohmann::json::array(
+            {{{"title", "Reproduce failure"}, {"status", "pending"}},
+             {{"title", "Patch condition"},
+              {"status", "in_progress"},
+              {"reason", "editing validation"}}})}},
+      context);
+  CHECK(plan.ok);
+  const nlohmann::json plan_json = nlohmann::json::parse(plan.content);
+  CHECK(plan_json.value("ok", false));
+  CHECK_EQ(plan_json.value("action", std::string()),
+           std::string("set_plan"));
+  CHECK_EQ(plan_json.value("intent", std::string()),
+           std::string("Fix authentication"));
+  CHECK_EQ(plan_json.at("plan").size(), std::size_t{2});
+  CHECK_EQ(plan_json.at("plan").at(0).value("id", std::string()),
+           std::string("1"));
+  CHECK_EQ(plan_json.at("plan").at(1).value("id", std::string()),
+           std::string("2"));
+  CHECK_EQ(plan_json.at("plan").at(1).value("reason", std::string()),
+           std::string("editing validation"));
+
+  const ToolResult update = registry.invoke(
+      "progress", {{"action", "update_step"},
+                   {"stepId", "1"},
+                   {"status", "done"},
+                   {"reason", "test reproduced"}},
+      context);
+  CHECK(update.ok);
+  const nlohmann::json update_json = nlohmann::json::parse(update.content);
+  CHECK_EQ(update_json.value("action", std::string()),
+           std::string("update_step"));
+  CHECK_EQ(update_json.value("stepId", std::string()), std::string("1"));
+  CHECK_EQ(update_json.value("status", std::string()), std::string("done"));
+
+  CHECK(!registry.invoke("progress", nlohmann::json::object(), context).ok);
+  CHECK(!registry.invoke(
+             "progress",
+             {{"action", "update_step"},
+              {"stepId", "1"},
+              {"status", "unknown"}},
+             context)
+             .ok);
+  CHECK(!registry
+             .invoke("progress",
+                     {{"action", "set_plan"},
+                      {"plan", nlohmann::json::array(
+                                   {{{"id", "dup"},
+                                     {"title", "A"},
+                                     {"status", "pending"}},
+                                    {{"id", "dup"},
+                                     {"title", "B"},
+                                     {"status", "pending"}}})}},
+                     context)
+             .ok);
+
+  auto provider = std::make_shared<MockProvider>();
+  ToolCall call;
+  call.id = "call_progress";
+  call.name = "progress";
+  call.arguments =
+      nlohmann::json{{"action", "set_plan"},
+                     {"intent", "Fix authentication"},
+                     {"plan",
+                      nlohmann::json::array(
+                          {{{"title", "Reproduce"}, {"status", "in_progress"}}})}}
+          .dump();
+  provider->handlers.push_back(tool_response({call}));
+  provider->handlers.push_back(text_response("final answer"));
+
+  AgentConfig config = make_config();
+  Session session = make_session(data_dir, workspace);
+  AgentLoop loop(session, provider, std::move(registry), nullptr, config,
+                 make_options(workspace, data_dir));
+  std::vector<AgentEvent> events;
+  const AgentRunResult result = loop.run(
+      "please work", [&](const AgentEvent& event) { events.push_back(event); });
+  CHECK(result.status == AgentStatus::Completed);
+  CHECK(session_contains(session, "[TOOL CALL progress]"));
+  CHECK(session_contains(session, "[TOOL RESULT progress]"));
+
+  bool saw_progress = false;
+  for (const auto& event : events) {
+    if (event.type != AgentEventType::Progress) continue;
+    saw_progress = true;
+    const nlohmann::json progress =
+        nlohmann::json::parse(event.detail, nullptr, false);
+    CHECK(progress.is_object());
+    CHECK_EQ(progress.value("action", std::string()),
+             std::string("set_plan"));
+    CHECK_EQ(progress.value("intent", std::string()),
+             std::string("Fix authentication"));
+    CHECK_EQ(progress.at("plan").size(), std::size_t{1});
+  }
+  CHECK(saw_progress);
 }
 
 void test_agent_tool_result_truncation_keeps_utf8() {
@@ -1295,6 +1414,7 @@ int run_agent_tests() {
   test_compactor_mechanical_only_skips_llm();
   test_compactor_uses_llm_when_mechanical_insufficient();
   test_agent_tool_loop_and_persistence();
+  test_progress_tool_and_event();
   test_agent_tool_result_truncation_keeps_utf8();
   test_agent_textual_tool_call_fallback();
   test_agent_persists_run_error();

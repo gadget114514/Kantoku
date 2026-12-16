@@ -259,6 +259,7 @@ const backgroundingSessions = new Set();
 const backgroundedRunIds = new Set();
 const pendingTranslations = new Map();
 const earlyTranslationResults = new Map();
+const sessionProgressBySession = new Map();
 const interruptPendingSessions = new Set();
 const interruptRequestedSessions = new Set();
 let queueing = false;
@@ -1229,6 +1230,7 @@ async function loadActiveSession({ seen = false } = {}) {
       escalations: state.escalations.filter((item) => !item.answered),
       approvals: state.approvals,
     });
+    chat.setProgress(sessionProgressBySession.get(id) || null);
     if (Number(read.value.matched) > entries.length && entries.length > 0) {
       chat.prependTruncationNotice(
         entries.length,
@@ -1247,6 +1249,7 @@ async function loadActiveSession({ seen = false } = {}) {
       String(detail.value.session?.createdAt || "");
     state.activeContextTokens = null;
     chat.loadSession({ sessionId: id, header: detail.value.session, entries: [] });
+    chat.setProgress(sessionProgressBySession.get(id) || null);
     chat.showError(describeError(read.error), read.error?.data || null);
     renderHeader();
   }
@@ -1308,6 +1311,7 @@ async function reloadActiveSessionEntries(
     escalations: state.escalations.filter((item) => !item.answered),
     approvals: state.approvals,
   });
+  chat.setProgress(sessionProgressBySession.get(id) || null);
   if (Number(read.value.matched) > entries.length && entries.length > 0) {
     chat.prependTruncationNotice(
       entries.length,
@@ -1843,6 +1847,86 @@ function renderHeader() {
   renderHarnessPill();
   renderSessionProviderModelControls();
   renderActivity();
+}
+
+function normalizeProgressStep(step, index) {
+  if (!step || typeof step !== "object") return null;
+  const title = String(step.title || "").trim();
+  if (!title) return null;
+  const rawStatus = String(step.status || "pending");
+  const status = ["pending", "in_progress", "done", "blocked"].includes(
+    rawStatus,
+  )
+    ? rawStatus
+    : "pending";
+  return {
+    id: String(step.id || index + 1),
+    title,
+    status,
+    reason: String(step.reason || "").trim(),
+  };
+}
+
+function updateSessionProgress(sessionId, payload = {}) {
+  if (!sessionId || !payload || typeof payload !== "object") return;
+  const previous = sessionProgressBySession.get(sessionId) || {
+    intent: "",
+    plan: [],
+    reason: "",
+  };
+  const next = {
+    intent: String(previous.intent || ""),
+    plan: Array.isArray(previous.plan)
+      ? previous.plan.map((step) => ({ ...step }))
+      : [],
+    reason: String(previous.reason || ""),
+  };
+  const action = String(payload.action || "");
+  if (action === "set_plan") {
+    if (typeof payload.intent === "string" && payload.intent.trim()) {
+      next.intent = payload.intent.trim();
+    }
+    if (Array.isArray(payload.plan)) {
+      next.plan = payload.plan
+        .map((step, index) => normalizeProgressStep(step, index))
+        .filter(Boolean);
+    }
+    next.reason =
+      typeof payload.reason === "string"
+        ? payload.reason.trim()
+        : previous.reason || "";
+  } else if (action === "update_step") {
+    const stepId = String(payload.stepId || "");
+    const rawStatus = String(payload.status || "");
+    const status = ["pending", "in_progress", "done", "blocked"].includes(
+      rawStatus,
+    )
+      ? rawStatus
+      : "";
+    const reason = String(payload.reason || "").trim();
+    if (stepId) {
+      let matched = false;
+      next.plan = next.plan.map((step) => {
+        if (step.id !== stepId) return step;
+        matched = true;
+        return {
+          ...step,
+          status: status || step.status,
+          reason: reason || step.reason || "",
+        };
+      });
+      if (!matched) {
+        next.plan.push({
+          id: stepId,
+          title: stepId,
+          status: status || "pending",
+          reason,
+        });
+      }
+    }
+    if (reason) next.reason = reason;
+  }
+  sessionProgressBySession.set(sessionId, next);
 }
 
 function renderSessionProviderModelControls() {
@@ -8734,6 +8818,8 @@ async function submitComposer(mode = "send") {
     id: "",
     text: displayText,
   });
+  sessionProgressBySession.delete(sessionId);
+  chat.setProgress(null);
   const pendingModel = sessionModelLabel();
   chat.showPending(
     pendingModel && pendingModel !== "default"
@@ -9086,6 +9172,16 @@ function handleAgentEvent(params) {
   }
   if (type === "agent.done" || type.startsWith("agent.")) {
     updateAgentRunFromEvent(type, sessionId, params);
+  }
+  if (type === "agent.progress") {
+    const targetSessionId = sessionId || state.activeSessionId;
+    updateSessionProgress(targetSessionId, params.progress || params);
+    if (targetSessionId && targetSessionId === state.activeSessionId) {
+      chat.setProgress(sessionProgressBySession.get(targetSessionId) || null);
+    } else {
+      renderBadges();
+    }
+    return;
   }
   if (sessionId && state.activeSessionId && sessionId !== state.activeSessionId) {
     if (type !== "agent.text_delta") renderBadges();

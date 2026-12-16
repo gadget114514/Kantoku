@@ -63,7 +63,7 @@ constexpr const char* kDesignJson = R"json({
   },
   "tools": {
     "allow": ["read", "memory", "skill_load", "mcp", "bash", "write",
-              "edit", "session", "comfyui"],
+              "edit", "session", "comfyui", "progress"],
     "deny": []
   },
   "permissions": {

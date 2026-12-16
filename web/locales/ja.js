@@ -126,6 +126,7 @@ export default {
   "chat.activity.streaming": "ストリーミング中…",
   "chat.activity.title.idle": "このセッションのエージェントは待機中です",
   "chat.activity.title.running": "このセッションのエージェントはまだ処理中です",
+  "chat.progress.intent": "意図",
   "session.autoCreate.created": "新しいセッションを開始しました",
   "session.autoCreate.unavailable": "プロバイダを選択するか、セッションを作成してください",
   "session.copyId": "セッションIDをコピー",

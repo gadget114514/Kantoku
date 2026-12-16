@@ -36,6 +36,8 @@ const char* agent_event_type(agent::AgentEventType type) {
       return "agent.tool_call";
     case AgentEventType::ToolResult:
       return "agent.tool_result";
+    case AgentEventType::Progress:
+      return "agent.progress";
     case AgentEventType::Notice:
       return "agent.notice";
     case AgentEventType::Compaction:
@@ -689,6 +691,22 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
                 params["detail"] = event.detail;
                 params["text"] = event.text;
                 break;
+              case agent::AgentEventType::Progress: {
+                nlohmann::json progress =
+                    nlohmann::json::parse(event.detail, nullptr, false);
+                if (progress.is_discarded() || !progress.is_object()) {
+                  progress = nlohmann::json::object(
+                      {{"raw", event.detail}});
+                }
+                params["progress"] = progress;
+                for (const char* key : {"action", "intent", "plan", "stepId",
+                                        "status", "reason"}) {
+                  if (progress.contains(key)) {
+                    params[key] = progress.at(key);
+                  }
+                }
+                break;
+              }
               case agent::AgentEventType::Notice:
                 params["name"] = event.name;
                 params["detail"] = event.detail;

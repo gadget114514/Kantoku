@@ -43,6 +43,7 @@ enum class AgentEventType {
   TextDelta,
   ToolCall,
   ToolResult,
+  Progress,
   Notice,
   Compaction,
   Usage,

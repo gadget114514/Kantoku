@@ -637,6 +637,13 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
               tool_result.ok ? tool_result.content : tool_result.error;
           on_event(emitted);
         }
+        if (call.name == "progress" && tool_result.ok && on_event) {
+          AgentEvent emitted;
+          emitted.type = AgentEventType::Progress;
+          emitted.name = "progress";
+          emitted.detail = tool_result.content;
+          on_event(emitted);
+        }
         session_.append_message("user",
                                 tool_result_message(call, tool_result));
       }
