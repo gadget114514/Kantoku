@@ -66,11 +66,13 @@ const THEME_STORAGE_KEY = "kantoku.theme.v1";
 const POLL_INTERVAL_MS = 30000;
 const CHAT_FONT_SIZE_KEY = "kantoku.chat.fontSize.v1";
 const CHAT_LINE_HEIGHT_KEY = "kantoku.chat.lineHeight.v1";
+const CHAT_USER_INDENT_KEY = "kantoku.chat.userIndent.v1";
 const CHAT_SUPERVISOR_INDENT_KEY = "kantoku.chat.supervisorIndent.v1";
 const CHAT_TOOL_INDENT_KEY = "kantoku.chat.toolIndent.v1";
 const CHAT_HIDE_REPEATED_HEADERS_KEY = "kantoku.chat.hideRepeatedHeaders.v1";
 const DEFAULT_CHAT_FONT_SIZE = 13;
 const DEFAULT_CHAT_LINE_HEIGHT = 1.3;
+const DEFAULT_CHAT_USER_INDENT = 0;
 const DEFAULT_CHAT_SUPERVISOR_INDENT = 10;
 const DEFAULT_CHAT_TOOL_INDENT = 10;
 const DEFAULT_CHAT_HIDE_REPEATED_HEADERS = true;
@@ -87,9 +89,18 @@ function clampNumber(value, min, max, fallback) {
 function loadChatDisplaySettings() {
   let fontSize = DEFAULT_CHAT_FONT_SIZE;
   let lineHeight = DEFAULT_CHAT_LINE_HEIGHT;
+  let userIndent = DEFAULT_CHAT_USER_INDENT;
   let supervisorIndent = DEFAULT_CHAT_SUPERVISOR_INDENT;
   let toolIndent = DEFAULT_CHAT_TOOL_INDENT;
   let hideRepeatedHeaders = DEFAULT_CHAT_HIDE_REPEATED_HEADERS;
+  const loadIndent = (key, fallback) => {
+    const raw = localStorage.getItem(key);
+    if (raw === null || raw.trim() === "") return fallback;
+    const value = Number(raw);
+    return Number.isFinite(value)
+      ? clampNumber(value, 0, 100, fallback)
+      : fallback;
+  };
   try {
     const storedSize = Number(localStorage.getItem(CHAT_FONT_SIZE_KEY));
     if (Number.isFinite(storedSize) && storedSize > 0) {
@@ -99,21 +110,12 @@ function loadChatDisplaySettings() {
     if (Number.isFinite(storedLine) && storedLine > 0) {
       lineHeight = clampNumber(storedLine, 1, 2.5, DEFAULT_CHAT_LINE_HEIGHT);
     }
-    const storedSupervisorIndent = Number(
-      localStorage.getItem(CHAT_SUPERVISOR_INDENT_KEY),
+    userIndent = loadIndent(CHAT_USER_INDENT_KEY, DEFAULT_CHAT_USER_INDENT);
+    supervisorIndent = loadIndent(
+      CHAT_SUPERVISOR_INDENT_KEY,
+      DEFAULT_CHAT_SUPERVISOR_INDENT,
     );
-    if (Number.isFinite(storedSupervisorIndent)) {
-      supervisorIndent = clampNumber(
-        storedSupervisorIndent,
-        0,
-        100,
-        DEFAULT_CHAT_SUPERVISOR_INDENT,
-      );
-    }
-    const storedToolIndent = Number(localStorage.getItem(CHAT_TOOL_INDENT_KEY));
-    if (Number.isFinite(storedToolIndent)) {
-      toolIndent = clampNumber(storedToolIndent, 0, 100, DEFAULT_CHAT_TOOL_INDENT);
-    }
+    toolIndent = loadIndent(CHAT_TOOL_INDENT_KEY, DEFAULT_CHAT_TOOL_INDENT);
     const storedHideRepeated = localStorage.getItem(CHAT_HIDE_REPEATED_HEADERS_KEY);
     if (storedHideRepeated === "false" || storedHideRepeated === "0") {
       hideRepeatedHeaders = false;
@@ -126,6 +128,7 @@ function loadChatDisplaySettings() {
   return {
     fontSize,
     lineHeight,
+    userIndent,
     supervisorIndent,
     toolIndent,
     hideRepeatedHeaders,
@@ -136,6 +139,7 @@ function applyChatDisplaySettings(settings) {
   const root = document.documentElement;
   root.style.setProperty("--chat-font-size", `${settings.fontSize}px`);
   root.style.setProperty("--chat-line-height", String(settings.lineHeight));
+  root.style.setProperty("--chat-user-indent", `${settings.userIndent}px`);
   root.style.setProperty(
     "--chat-supervisor-indent",
     `${settings.supervisorIndent}px`,
@@ -147,6 +151,7 @@ function saveChatDisplaySettings(settings) {
   try {
     localStorage.setItem(CHAT_FONT_SIZE_KEY, String(settings.fontSize));
     localStorage.setItem(CHAT_LINE_HEIGHT_KEY, String(settings.lineHeight));
+    localStorage.setItem(CHAT_USER_INDENT_KEY, String(settings.userIndent));
     localStorage.setItem(
       CHAT_SUPERVISOR_INDENT_KEY,
       String(settings.supervisorIndent),
@@ -6876,6 +6881,14 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     step: "0.05",
     value: String(chatDisplay.lineHeight),
   });
+  const chatUserIndentInput = h("input", {
+    type: "number",
+    class: "text-input",
+    min: "0",
+    max: "100",
+    step: "1",
+    value: String(chatDisplay.userIndent),
+  });
   const chatSupervisorIndentInput = h("input", {
     type: "number",
     class: "text-input",
@@ -6912,6 +6925,12 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       2.5,
       DEFAULT_CHAT_LINE_HEIGHT,
     );
+    const userIndent = clampNumber(
+      chatUserIndentInput.value,
+      0,
+      100,
+      DEFAULT_CHAT_USER_INDENT,
+    );
     const supervisorIndent = clampNumber(
       chatSupervisorIndentInput.value,
       0,
@@ -6927,6 +6946,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     const settings = {
       fontSize,
       lineHeight,
+      userIndent,
       supervisorIndent,
       toolIndent,
       hideRepeatedHeaders: Boolean(chkHideRepeatedHeaders.input.checked),
@@ -6937,6 +6957,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
   };
   chatFontSizeInput.addEventListener("input", applyChatDisplayFromInputs);
   chatLineHeightInput.addEventListener("input", applyChatDisplayFromInputs);
+  chatUserIndentInput.addEventListener("input", applyChatDisplayFromInputs);
   chatSupervisorIndentInput.addEventListener("input", applyChatDisplayFromInputs);
   chatToolIndentInput.addEventListener("input", applyChatDisplayFromInputs);
   chkHideRepeatedHeaders.input.addEventListener(
@@ -6946,6 +6967,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
   const resetChatDisplay = () => {
     chatFontSizeInput.value = String(DEFAULT_CHAT_FONT_SIZE);
     chatLineHeightInput.value = String(DEFAULT_CHAT_LINE_HEIGHT);
+    chatUserIndentInput.value = String(DEFAULT_CHAT_USER_INDENT);
     chatSupervisorIndentInput.value = String(DEFAULT_CHAT_SUPERVISOR_INDENT);
     chatToolIndentInput.value = String(DEFAULT_CHAT_TOOL_INDENT);
     chkHideRepeatedHeaders.input.checked = DEFAULT_CHAT_HIDE_REPEATED_HEADERS;
@@ -7004,6 +7026,15 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
         text: t("settings.chat.lineHeight", "Chat line spacing"),
       }),
       chatLineHeightInput,
+    ),
+    h(
+      "div",
+      { class: "field" },
+      h("label", {
+        class: "field-label",
+        text: t("settings.chat.userIndent", "USER indentation (px)"),
+      }),
+      chatUserIndentInput,
     ),
     h(
       "div",

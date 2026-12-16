@@ -295,6 +295,7 @@ export default {
   "settings.language": "Idioma (Language)",
   "settings.chat.fontSize": "Tamaño de letra del chat (px)",
   "settings.chat.lineHeight": "Interlineado del chat",
+  "settings.chat.userIndent": "Sangría de USER (px)",
   "settings.chat.supervisorIndent": "Sangría de SUPERVISOR (px)",
   "settings.chat.toolIndent": "Sangría de [TOOL] / [ACTIVITY] (px)",
   "settings.chat.hideRepeatedHeaders": "Ocultar encabezados repetidos de SUPERVISOR / [Chat] / proveedor-modelo hasta que cambien",

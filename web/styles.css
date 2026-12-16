@@ -24,6 +24,7 @@
   --chat-font-size: 13px;
   --chat-line-height: 1.3;
   --chat-min-font-size: 9px;
+  --chat-user-indent: 0px;
   --chat-supervisor-indent: 10px;
   --chat-tool-indent: 10px;
   --left-width: 280px;
@@ -1274,6 +1275,7 @@ button.tiny:hover {
 .message.role-user {
   border-left-color: var(--accent);
   background: rgb(110 168 254 / 6%);
+  margin-left: var(--chat-user-indent, 0px);
 }
 
 .message.role-assistant {

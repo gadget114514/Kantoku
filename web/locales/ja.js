@@ -304,6 +304,7 @@ export default {
   "settings.language": "表示言語 (Language)",
   "settings.chat.fontSize": "チャットの文字サイズ (px)",
   "settings.chat.lineHeight": "チャットの行間",
+  "settings.chat.userIndent": "USER のインデント量 (px)",
   "settings.chat.supervisorIndent": "SUPERVISOR のインデント量 (px)",
   "settings.chat.toolIndent": "[TOOL] / [ACTIVITY] のインデント量 (px)",
   "settings.chat.hideRepeatedHeaders": "繰り返しの SUPERVISOR・[Chat]・プロバイダ／モデル名を、変更があるまで非表示にする",

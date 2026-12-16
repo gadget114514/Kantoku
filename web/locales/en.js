@@ -304,6 +304,7 @@ export default {
   "settings.language": "UI Language",
   "settings.chat.fontSize": "Chat font size (px)",
   "settings.chat.lineHeight": "Chat line spacing",
+  "settings.chat.userIndent": "USER indentation (px)",
   "settings.chat.supervisorIndent": "SUPERVISOR indentation (px)",
   "settings.chat.toolIndent": "[TOOL] / [ACTIVITY] indentation (px)",
   "settings.chat.hideRepeatedHeaders": "Hide repeated SUPERVISOR / [Chat] / provider-model headers until they change",
