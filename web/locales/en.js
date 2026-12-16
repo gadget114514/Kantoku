@@ -376,7 +376,6 @@ export default {
   "chat.action.translate.title": "Translate this LLM chat message and append it to the same box",
   "chat.action.translate": "Translate",
   "chat.translating": "Translating…",
-  "chat.translation.label": "Translation",
   "chat.translation.done": "Translation appended to the message box",
   "chat.translation.empty": "The LLM returned an empty translation",
   "chat.translation.failed": "Translation failed",

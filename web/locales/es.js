@@ -373,7 +373,6 @@ export default {
   "chat.action.translate.title": "Traducir este mensaje del LLM y añadirlo al mismo recuadro",
   "chat.action.translate": "Traducir",
   "chat.translating": "Traduciendo…",
-  "chat.translation.label": "Traducción",
   "chat.translation.done": "Traducción añadida al recuadro del mensaje",
   "chat.translation.empty": "El LLM devolvió una traducción vacía",
   "chat.translation.failed": "La traducción falló",

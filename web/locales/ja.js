@@ -376,7 +376,6 @@ export default {
   "chat.action.translate.title": "この LLM のチャットを翻訳して同じボックスに追加表示",
   "chat.action.translate": "翻訳",
   "chat.translating": "翻訳中…",
-  "chat.translation.label": "翻訳",
   "chat.translation.done": "翻訳を同じボックスに追加しました",
   "chat.translation.empty": "LLM から空の翻訳が返されました",
   "chat.translation.failed": "翻訳に失敗しました",

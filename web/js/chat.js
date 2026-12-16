@@ -300,14 +300,6 @@ export class ChatView {
         body.append(block);
       }
       block.replaceChildren(
-        h(
-          "div",
-          { class: "message-translation-head" },
-          h("span", {
-            class: "chip",
-            text: t("chat.translation.label", "Translation"),
-          }),
-        ),
         h("div", {
           class: "md reply-body",
           html: renderMarkdown(translation),

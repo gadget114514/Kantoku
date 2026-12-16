@@ -1296,13 +1296,6 @@ button.tiny:hover {
   border-top: 1px dashed var(--border-strong);
 }
 
-.message-translation-head {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  margin-bottom: 2px;
-}
-
 .message.role-tool {
   border-left-color: var(--warn);
 }
