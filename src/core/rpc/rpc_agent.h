@@ -1,11 +1,16 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -107,6 +112,16 @@ class IAgentService {
   virtual bool follow_up(const std::string& session_id,
                          const std::string& text, std::string* error) = 0;
   virtual bool cancel(const std::string& session_id, std::string* error) = 0;
+  // Detaches the active foreground run into the background so the session is
+  // immediately usable while the run finishes and reports back.
+  virtual nlohmann::json background(const std::string& session_id,
+                                    std::string* error) {
+    (void)session_id;
+    if (error != nullptr) {
+      *error = "backgrounding agent runs is not supported by this runtime";
+    }
+    return nullptr;
+  }
   virtual nlohmann::json status() const = 0;
   // Asks the configured LLM for a short session title summarizing the
   // supplied conversation text. Returns an empty string on failure.
@@ -158,10 +173,13 @@ struct SessionAgentServiceOptions {
 class SessionAgentService final : public IAgentService {
  public:
   explicit SessionAgentService(SessionAgentServiceOptions options);
+  ~SessionAgentService() override;
 
   nlohmann::json prompt(const AgentPromptRequest& request,
                         const RpcEventSink& on_event,
                         std::string* error) override;
+  nlohmann::json background(const std::string& session_id,
+                            std::string* error) override;
   bool check_topic_shift(const AgentPromptRequest& request,
                          topic::TopicProposal* proposal,
                          std::string* error) override;
@@ -184,18 +202,48 @@ class SessionAgentService final : public IAgentService {
  private:
   std::shared_ptr<agent::AgentLoop> active_loop(
       const std::string& session_id, std::string* error) const;
+  void deliver_background_result(const std::string& parent_session_id,
+                                 const std::string& background_id,
+                                 const nlohmann::json& payload);
+  void append_background_notification(const std::string& parent_session_id,
+                                      const nlohmann::json& item);
 
   SessionAgentServiceOptions options_;
+  struct RunControl {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool background_requested = false;
+    bool finished = false;
+    std::string background_id;
+    std::string background_path;
+    std::atomic<bool> backgrounded{false};
+    nlohmann::json response;
+    std::string prompt_error;
+  };
   struct ActiveRun {
     std::shared_ptr<agent::AgentLoop> loop;
+    std::string session_id;
     std::string run_id;
     // Uncommitted assistant text of the current LLM step. Lets a reloaded page
     // resume the in-flight stream without duplicating persisted messages.
     std::string partial_text;
+    std::shared_ptr<RunControl> control;
+    bool completed = false;
   };
 
   mutable std::mutex mutex_;
   std::map<std::string, ActiveRun> active_runs_;
+  std::map<std::string, ActiveRun> background_runs_;
+  std::map<std::string, std::vector<nlohmann::json>>
+      pending_background_notifications_;
+  std::mutex background_threads_mutex_;
+  std::vector<std::thread> background_threads_;
+  std::mutex background_file_mutex_;
+  int background_seq_ = 0;
+  // Sessions with an in-flight summarize_context() call. Kept separate from
+  // active_runs_ so status() does not report an agent run, while prompt()
+  // still refuses to overwrite the same session file concurrently.
+  std::set<std::string> summarizing_sessions_;
   // Session of the most recently started run, used for the legacy top-level
   // status fields while `activeRuns` carries every concurrent run.
   std::string latest_active_session_;

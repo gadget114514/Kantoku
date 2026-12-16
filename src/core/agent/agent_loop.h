@@ -88,6 +88,9 @@ class AgentLoop {
   void follow_up(std::string text);
   // Stops the run immediately instead of queueing another LLM turn.
   void cancel();
+  // Moves the run's session persistence to a detached background file before
+  // the next write, so the parent session can be used by another run.
+  void request_background_detach(std::filesystem::path path);
   bool has_pending() const;
   std::size_t steering_pending() const;
   std::size_t followup_pending() const;
@@ -101,6 +104,7 @@ class AgentLoop {
  private:
   void apply_steering(AgentRunResult& result,
                       const AgentEventCallback& on_event);
+  void apply_background_detach_if_requested();
   bool pop_followup(std::string& text);
   bool maybe_compact(const std::string& brief,
                      const AgentEventCallback& on_event);
@@ -122,6 +126,9 @@ class AgentLoop {
   bool leading_brief_used_ = false;
   std::atomic<bool> abort_requested_{false};
   std::atomic<bool> cancel_requested_{false};
+  mutable std::mutex background_mutex_;
+  std::atomic<bool> background_detach_requested_{false};
+  std::filesystem::path background_detach_path_;
 };
 
 }  // namespace kantoku::agent

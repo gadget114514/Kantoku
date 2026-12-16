@@ -344,23 +344,6 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
     return spawnPty({ sessionId });
   };
 
-  const syncCwd = async (sessionId, cwd) => {
-    if (!rpc?.available || !sessionId || !cwd) return;
-    const targets = ptys.filter(
-      (item) => item.sessionId === sessionId && item.running,
-    );
-    if (targets.length === 0) return;
-    const escaped = String(cwd).replace(/"/g, '\\"');
-    const command = `pushd "${escaped}"\r`;
-    for (const info of targets) {
-      try {
-        await rpc.request("pty.write", { ptyId: info.ptyId, data: command });
-      } catch {
-        // The shell may have exited between list and write.
-      }
-    }
-  };
-
   const killActive = async () => {
     if (!activeId || !rpc?.available) return;
     const id = activeId;
@@ -568,6 +551,5 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
     refresh,
     attachTo,
     spawn: spawnPty,
-    syncCwd,
   };
 }

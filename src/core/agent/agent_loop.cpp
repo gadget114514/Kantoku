@@ -192,6 +192,39 @@ void AgentLoop::cancel() {
   abort_requested_.store(true);
 }
 
+void AgentLoop::request_background_detach(std::filesystem::path path) {
+  if (path.empty()) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> guard(background_mutex_);
+    background_detach_path_ = std::move(path);
+  }
+  background_detach_requested_.store(true);
+}
+
+void AgentLoop::apply_background_detach_if_requested() {
+  if (!background_detach_requested_.load()) {
+    return;
+  }
+  std::filesystem::path path;
+  {
+    std::lock_guard<std::mutex> guard(background_mutex_);
+    if (!background_detach_requested_.load()) {
+      return;
+    }
+    background_detach_requested_.store(false);
+    path = background_detach_path_;
+  }
+  if (path.empty()) {
+    return;
+  }
+  std::string error;
+  // Session::save(path) switches the session to the background file and
+  // writes the complete snapshot there; all subsequent appends use it.
+  session_.save(path, &error);
+}
+
 bool AgentLoop::has_pending() const {
   std::lock_guard<std::mutex> guard(queue_mutex_);
   return !steering_.empty() || !followups_.empty();
@@ -368,6 +401,7 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
     return result;
   }
 
+  apply_background_detach_if_requested();
   if (prompt.empty()) {
     if (session_.entries().empty() && !has_pending()) {
       result.status = AgentStatus::Empty;
@@ -388,6 +422,7 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
       result.status = AgentStatus::Canceled;
       break;
     }
+    apply_background_detach_if_requested();
     apply_steering(result, on_event);
 
     if (max_turns > 0 && steps >= max_turns) {
@@ -398,6 +433,7 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
 
     const std::string brief =
         options_.brief_provider ? options_.brief_provider() : std::string();
+    apply_background_detach_if_requested();
     maybe_compact(brief, on_event);
 
     std::string leading_brief;
@@ -497,6 +533,7 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
       }
     }
 
+    apply_background_detach_if_requested();
     add_usage(result.usage, usage);
     record_usage(Role::Supervisor, usage);
     result.turns = steps;
@@ -544,6 +581,7 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
     }
 
     if (!calls.empty()) {
+      apply_background_detach_if_requested();
       for (const auto& call : calls) {
         nlohmann::json arguments = nlohmann::json::object();
         bool arguments_ok = true;
@@ -576,6 +614,8 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
           tool_context.approve_outside_path = options_.approve_outside_path;
           tool_result = tools_.invoke(call.name, arguments, tool_context);
         }
+
+        apply_background_detach_if_requested();
 
         // Tools such as `session` publish may append entries to the session
         // file through SessionManager.  Reload before continuing so the next
@@ -631,6 +671,7 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
   }
 
   if (result.status == AgentStatus::Error && !result.error.empty()) {
+    apply_background_detach_if_requested();
     session_.append_agent_error(result.error);
   }
   return result;

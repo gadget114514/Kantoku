@@ -709,6 +709,27 @@ SessionManageResult SessionManager::create(
     return result;
   }
 
+  // Validate port definitions before creating any session file or worktree so
+  // an invalid request cannot leave an orphan worktree/branch behind.
+  std::vector<project::PortDefinition> in_ports;
+  std::vector<project::PortDefinition> out_ports;
+  std::string port_error;
+  if (request.ports.is_object()) {
+    if (request.ports.contains("in")) {
+      in_ports = parse_port_list(request.ports.at("in"), &port_error);
+    }
+    if (request.ports.contains("out")) {
+      out_ports = parse_port_list(request.ports.at("out"), &port_error);
+    }
+  }
+  if (!port_error.empty()) {
+    result.ok = false;
+    result.error_class = "invalid_ports";
+    result.error = port_error;
+    result.next_actions = {"fix the port definitions"};
+    return result;
+  }
+
   std::string requested_cwd = request.cwd;
   if (requested_cwd.empty() && !request.folders.empty()) {
     requested_cwd = request.folders.front();
@@ -767,25 +788,6 @@ SessionManageResult SessionManager::create(
   info.depth = new_depth;
   info.path = created.path().string();
 
-  std::vector<project::PortDefinition> in_ports;
-  std::vector<project::PortDefinition> out_ports;
-  std::string port_error;
-  if (request.ports.is_object()) {
-    if (request.ports.contains("in")) {
-      in_ports = parse_port_list(request.ports.at("in"), &port_error);
-    }
-    if (request.ports.contains("out")) {
-      out_ports = parse_port_list(request.ports.at("out"), &port_error);
-    }
-  }
-  if (!port_error.empty()) {
-    result.ok = false;
-    result.error_class = "invalid_ports";
-    result.error = port_error;
-    result.next_actions = {"fix the port definitions"};
-    return result;
-  }
-
   const std::string context = build_initial_context(info, parent);
   if (!request.message.empty()) {
     created.append_message("user", "[INSTRUCTION] " + request.message);
@@ -803,6 +805,15 @@ SessionManageResult SessionManager::create(
 
   std::string error;
   if (!created.save(&error)) {
+    if (created.header().worktree.has_value() && process_runner_ != nullptr) {
+      bool ignored_branch_deleted = false;
+      bool ignored_auto_committed = false;
+      git::detach_worktree(*created.header().worktree, *process_runner_,
+                           "discard", "", &ignored_branch_deleted,
+                           &ignored_auto_committed, nullptr);
+    }
+    std::error_code remove_error;
+    std::filesystem::remove(created.path(), remove_error);
     result.ok = false;
     result.error_class = "session_write_failed";
     result.error = error;

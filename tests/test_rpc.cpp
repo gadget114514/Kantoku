@@ -2543,6 +2543,11 @@ class ConcurrentGateProvider final : public llm::ILlmProvider {
     return max_active_;
   }
 
+  int active_count() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return active_;
+  }
+
  private:
   std::mutex mutex_;
   std::condition_variable cv_;
@@ -2981,6 +2986,270 @@ void test_worktree_rpc() {
   CHECK(plain.at("data").contains("worktreeSkipped"));
 }
 
+void test_worktree_review_fixes_rpc() {
+  Workspace ws = make_workspace("worktree_review_fixes");
+  CHECK(run_test_git_ok(ws.workspace, {"init"}));
+  CHECK(run_test_git_ok(ws.workspace,
+                        {"config", "user.email", "test@example.com"}));
+  CHECK(run_test_git_ok(ws.workspace, {"config", "user.name", "Test"}));
+  {
+    std::ofstream ignore(ws.workspace / ".gitignore", std::ios::binary);
+    ignore << ".kantoku/\n.worktrees/\n";
+    std::ofstream readme(ws.workspace / "README.md", std::ios::binary);
+    readme << "detached base\n";
+  }
+  CHECK(run_test_git_ok(ws.workspace, {"add", "."}));
+  CHECK(run_test_git_ok(ws.workspace, {"commit", "-m", "initial"}));
+  const std::string base_sha =
+      test_git_output(ws.workspace, {"rev-parse", "HEAD"});
+  CHECK(!base_sha.empty());
+  CHECK(run_test_git_ok(ws.workspace, {"checkout", "--detach", "HEAD"}));
+
+  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  RpcClient client(dispatcher);
+
+  const json detect = result_of(client.call(
+      "worktree.detect",
+      {{"path", kantoku::platform::path_to_utf8(ws.workspace)}}));
+  CHECK(detect.value("isRepository", false));
+  CHECK_EQ(detect.value("baseBranch", std::string()), base_sha);
+
+  // Invalid port definitions are rejected before any worktree is created.
+  const auto worktree_count = [&]() {
+    const std::string listed =
+        test_git_output(ws.workspace, {"worktree", "list", "--porcelain"});
+    std::size_t count = 0;
+    std::size_t pos = 0;
+    while ((pos = listed.find("worktree ", pos)) != std::string::npos) {
+      ++count;
+      pos += 9;
+    }
+    return count;
+  };
+  const std::size_t before_invalid = worktree_count();
+  const json invalid_ports = client.call(
+      "session.create",
+      {{"purpose", "invalid ports"},
+       {"cwd", kantoku::platform::path_to_utf8(ws.workspace)},
+       {"useWorktree", true},
+       {"ports", {{"in", "not-an-array"}}}});
+  CHECK(error_code(invalid_ports) != 0);
+  CHECK_EQ(worktree_count(), before_invalid);
+
+  // Transfer from a detached-HEAD base must include committed worktree
+  // changes, not just uncommitted ones.
+  const json created = result_of(client.call(
+      "session.create",
+      {{"purpose", "detached transfer"},
+       {"cwd", kantoku::platform::path_to_utf8(ws.workspace)},
+       {"useWorktree", true}}));
+  const std::string session_id = created.value("sessionId", std::string());
+  const json worktree = created.at("data").at("worktree");
+  CHECK_EQ(worktree.value("base_branch", std::string()), base_sha);
+  const fs::path wt_path = kantoku::platform::path_from_utf8(
+      worktree.value("worktree_path", std::string()));
+  {
+    std::ofstream out(wt_path / "committed.txt", std::ios::binary);
+    out << "committed in worktree\n";
+  }
+  CHECK(run_test_git_ok(wt_path, {"add", "committed.txt"}));
+  CHECK(run_test_git_ok(wt_path, {"commit", "-m", "worktree commit"}));
+  const json transferred = result_of(client.call(
+      "worktree.detach",
+      {{"sessionId", session_id}, {"strategy", "transfer"}}));
+  CHECK_EQ(transferred.value("branchDeleted", false), true);
+  CHECK(fs::exists(ws.workspace / "committed.txt"));
+  CHECK(!fs::exists(wt_path));
+  fs::remove(ws.workspace / "committed.txt");
+
+  // Merge strategy also accepts a parent repository detached at the stored
+  // base commit.
+  const json merge_created = result_of(client.call(
+      "session.create",
+      {{"purpose", "detached merge"},
+       {"cwd", kantoku::platform::path_to_utf8(ws.workspace)},
+       {"useWorktree", true}}));
+  const std::string merge_id =
+      merge_created.value("sessionId", std::string());
+  const fs::path merge_wt = kantoku::platform::path_from_utf8(
+      merge_created.at("data").at("worktree").value("worktree_path", std::string()));
+  {
+    std::ofstream out(merge_wt / "merged-detached.txt", std::ios::binary);
+    out << "merged detached\n";
+  }
+  const json merged = result_of(client.call(
+      "worktree.detach",
+      {{"sessionId", merge_id}, {"strategy", "merge"}}));
+  CHECK_EQ(merged.value("autoCommitted", false), true);
+  CHECK_EQ(merged.value("branchDeleted", false), true);
+  CHECK(fs::exists(ws.workspace / "merged-detached.txt"));
+
+  // Client-supplied orphan paths outside <repo>/.worktrees are rejected.
+  const fs::path victim = ws.workspace / "victim";
+  fs::create_directories(victim);
+  const json rejected = client.call(
+      "worktree.prune",
+      {{"orphans",
+        json::array({{{"repo_root",
+                       kantoku::platform::path_to_utf8(ws.workspace)},
+                      {"worktree_path",
+                       kantoku::platform::path_to_utf8(victim)},
+                      {"branch_name", "wt/evil"}}})}});
+  CHECK(error_code(rejected) != 0);
+  CHECK(fs::is_directory(victim));
+}
+
+
+void test_agent_background_run() {
+  Workspace ws = make_workspace("agent_background");
+  const auto session =
+      kantoku::session::Session::create_in(ws.data_dir, "Background session");
+  const std::string session_id = session.header().id;
+  CHECK(!session_id.empty());
+
+  auto provider = std::make_shared<ConcurrentGateProvider>();
+  rpc::SessionAgentServiceOptions options;
+  options.data_dir = ws.data_dir;
+  options.workspace = ws.workspace;
+  options.provider = provider;
+  options.config = agent::default_agent_config(ws.data_dir);
+  options.config.provider.model = "mock-model";
+  options.system_prefix = "";
+  rpc::SessionAgentService service(std::move(options));
+
+  std::mutex events_mutex;
+  std::vector<std::pair<std::string, json>> events;
+  const auto sink = [&](const std::string& type, json params) {
+    std::lock_guard<std::mutex> lock(events_mutex);
+    events.emplace_back(type, std::move(params));
+  };
+  const auto has_event = [&](const std::string& type) {
+    std::lock_guard<std::mutex> lock(events_mutex);
+    for (const auto& item : events) {
+      if (item.first == type) return true;
+    }
+    return false;
+  };
+  const auto background_event = [&]() -> json {
+    std::lock_guard<std::mutex> lock(events_mutex);
+    for (const auto& item : events) {
+      if (item.first == "agent.background_done") return item.second;
+    }
+    return json();
+  };
+  const auto wait_until = [](auto predicate) {
+    for (int i = 0; i < 500; ++i) {
+      if (predicate()) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return predicate();
+  };
+
+  rpc::AgentPromptRequest first;
+  first.session_id = session_id;
+  first.prompt = "long foreground task";
+  json first_response;
+  std::string first_error;
+  std::thread first_thread([&] {
+    first_response = service.prompt(first, sink, &first_error);
+  });
+  CHECK(wait_until([&] { return provider->active_count() >= 1; }));
+
+  std::string background_error;
+  const json background = service.background(session_id, &background_error);
+  CHECK(background.is_object());
+  CHECK(background_error.empty());
+  CHECK_EQ(background.value("status", std::string()),
+           std::string("backgrounded"));
+  const std::string background_id =
+      background.value("backgroundId", std::string());
+  CHECK(!background_id.empty());
+
+  first_thread.join();
+  CHECK(first_error.empty());
+  CHECK(first_response.is_object());
+  CHECK_EQ(first_response.value("status", std::string()),
+           std::string("backgrounded"));
+  CHECK_EQ(first_response.value("backgroundId", std::string()), background_id);
+
+  const json after_background = service.status();
+  CHECK(after_background.at("activeRuns").empty());
+  CHECK(after_background.value("backgroundRuns", json::array()).size() ==
+        std::size_t(1));
+
+  // The session is immediately usable: a second prompt can run while the
+  // backgrounded provider call is still blocked.
+  rpc::AgentPromptRequest second;
+  second.session_id = session_id;
+  second.prompt = "new foreground task";
+  json second_response;
+  std::string second_error;
+  std::thread second_thread([&] {
+    second_response = service.prompt(second, sink, &second_error);
+  });
+  CHECK(wait_until([&] { return provider->active_count() >= 2; }));
+  const json concurrent_status = service.status();
+  CHECK_EQ(concurrent_status.at("activeRuns").size(), std::size_t(1));
+  CHECK_EQ(concurrent_status.at("activeRuns").at(0).value(
+               "sessionId", std::string()),
+           session_id);
+  CHECK_EQ(provider->max_active(), 2);
+
+  provider->release();
+  second_thread.join();
+  CHECK(second_error.empty());
+  CHECK(second_response.is_object());
+  CHECK_EQ(second_response.value("status", std::string()),
+           std::string("completed"));
+
+  CHECK(wait_until([&] {
+    return has_event("agent.background_done") &&
+           service.status().at("backgroundRuns").empty();
+  }));
+  const json done = background_event();
+  CHECK_EQ(done.value("backgroundId", std::string()), background_id);
+  CHECK_EQ(done.value("sessionId", std::string()), session_id);
+  CHECK_EQ(done.value("status", std::string()), std::string("completed"));
+  CHECK(done.value("text", std::string()).rfind("reply:", 0) == 0);
+
+  // The result is persisted as a session_input entry on the parent session.
+  const auto saved = kantoku::session::Session::load(
+      rpc::find_session_file(ws.data_dir, session_id));
+  CHECK(saved.has_value());
+  bool saw_background_input = false;
+  if (saved.has_value()) {
+    for (const auto& entry : saved->entries()) {
+      if (entry.type != kantoku::session::EntryType::SessionInput) continue;
+      if (entry.value.value("port", std::string()) != "background") continue;
+      if (entry.value.value("fromSession", std::string()) !=
+          "background:" + background_id) {
+        continue;
+      }
+      const std::string content =
+          entry.value.value("content", std::string());
+      if (content.find("[BACKGROUND TASK COMPLETED]") != std::string::npos &&
+          content.find("reply:") != std::string::npos) {
+        saw_background_input = true;
+      }
+    }
+  }
+  CHECK(saw_background_input);
+
+  // Backgrounding again when nothing is running is rejected cleanly.
+  std::string idle_error;
+  CHECK(service.background(session_id, &idle_error).is_null());
+  CHECK(!idle_error.empty());
+
+  // The dispatcher exposes the RPC method.
+  rpc::RpcDispatcherOptions dispatcher_options_value;
+  dispatcher_options_value.workspace = ws.workspace;
+  dispatcher_options_value.data_dir = ws.data_dir;
+  rpc::RpcDispatcher dispatcher(std::move(dispatcher_options_value));
+  const auto methods = dispatcher.method_names();
+  CHECK(std::find(methods.begin(), methods.end(), "agent.background") !=
+        methods.end());
+}
+
 }  // namespace
 
 int main() {
@@ -3017,10 +3286,12 @@ int main() {
   test_provider_list_collision();
   test_agent_prompt_catalog_provider();
   test_agent_concurrent_sessions();
+  test_agent_background_run();
   test_file_browser_rpc();
   test_session_generate_title_rpc();
   test_session_summarize_context_rpc();
   test_worktree_rpc();
+  test_worktree_review_fixes_rpc();
   test_topic_shift_rpc();
 
   const int failures = kantoku_test::failures();

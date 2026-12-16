@@ -23,6 +23,9 @@
   --mono: "Cascadia Mono", Consolas, "SFMono-Regular", monospace;
   --chat-font-size: 13px;
   --chat-line-height: 1.3;
+  --chat-min-font-size: 9px;
+  --chat-supervisor-indent: 10px;
+  --chat-tool-indent: 10px;
   --left-width: 280px;
   --right-width: 330px;
 }
@@ -1276,6 +1279,13 @@ button.tiny:hover {
 .message.role-assistant {
   border-left-color: var(--ok);
   background: rgb(61 220 151 / 5%);
+  margin-left: var(--chat-supervisor-indent, 10px);
+}
+
+.message-head.repeat-hidden .role,
+.message-head.repeat-hidden .kind-label,
+.message-head.repeat-hidden .message-model-chip {
+  display: none;
 }
 
 .message.role-tool {
@@ -1677,6 +1687,17 @@ button.tiny:hover {
 }
 
 /* The activity group's hint is a live counter breakdown, not a preview. */
+.fold.virtual-parent {
+  margin-left: var(--chat-tool-indent, 10px);
+  font-size: var(--chat-min-font-size, 9px);
+}
+
+.fold.virtual-parent > summary,
+.fold.virtual-parent > summary .fold-title,
+.fold.virtual-parent > summary .fold-hint {
+  font-size: var(--chat-min-font-size, 9px);
+}
+
 .fold.virtual-parent[open] > summary .fold-hint {
   display: block;
 }

@@ -66,8 +66,14 @@ const THEME_STORAGE_KEY = "kantoku.theme.v1";
 const POLL_INTERVAL_MS = 30000;
 const CHAT_FONT_SIZE_KEY = "kantoku.chat.fontSize.v1";
 const CHAT_LINE_HEIGHT_KEY = "kantoku.chat.lineHeight.v1";
+const CHAT_SUPERVISOR_INDENT_KEY = "kantoku.chat.supervisorIndent.v1";
+const CHAT_TOOL_INDENT_KEY = "kantoku.chat.toolIndent.v1";
+const CHAT_HIDE_REPEATED_HEADERS_KEY = "kantoku.chat.hideRepeatedHeaders.v1";
 const DEFAULT_CHAT_FONT_SIZE = 13;
 const DEFAULT_CHAT_LINE_HEIGHT = 1.3;
+const DEFAULT_CHAT_SUPERVISOR_INDENT = 10;
+const DEFAULT_CHAT_TOOL_INDENT = 10;
+const DEFAULT_CHAT_HIDE_REPEATED_HEADERS = true;
 const MAX_TURNS_KEY = "kantoku.agent.maxTurns.v1";
 
 const $ = (id) => document.getElementById(id);
@@ -81,6 +87,9 @@ function clampNumber(value, min, max, fallback) {
 function loadChatDisplaySettings() {
   let fontSize = DEFAULT_CHAT_FONT_SIZE;
   let lineHeight = DEFAULT_CHAT_LINE_HEIGHT;
+  let supervisorIndent = DEFAULT_CHAT_SUPERVISOR_INDENT;
+  let toolIndent = DEFAULT_CHAT_TOOL_INDENT;
+  let hideRepeatedHeaders = DEFAULT_CHAT_HIDE_REPEATED_HEADERS;
   try {
     const storedSize = Number(localStorage.getItem(CHAT_FONT_SIZE_KEY));
     if (Number.isFinite(storedSize) && storedSize > 0) {
@@ -90,22 +99,63 @@ function loadChatDisplaySettings() {
     if (Number.isFinite(storedLine) && storedLine > 0) {
       lineHeight = clampNumber(storedLine, 1, 2.5, DEFAULT_CHAT_LINE_HEIGHT);
     }
+    const storedSupervisorIndent = Number(
+      localStorage.getItem(CHAT_SUPERVISOR_INDENT_KEY),
+    );
+    if (Number.isFinite(storedSupervisorIndent)) {
+      supervisorIndent = clampNumber(
+        storedSupervisorIndent,
+        0,
+        100,
+        DEFAULT_CHAT_SUPERVISOR_INDENT,
+      );
+    }
+    const storedToolIndent = Number(localStorage.getItem(CHAT_TOOL_INDENT_KEY));
+    if (Number.isFinite(storedToolIndent)) {
+      toolIndent = clampNumber(storedToolIndent, 0, 100, DEFAULT_CHAT_TOOL_INDENT);
+    }
+    const storedHideRepeated = localStorage.getItem(CHAT_HIDE_REPEATED_HEADERS_KEY);
+    if (storedHideRepeated === "false" || storedHideRepeated === "0") {
+      hideRepeatedHeaders = false;
+    } else if (storedHideRepeated === "true" || storedHideRepeated === "1") {
+      hideRepeatedHeaders = true;
+    }
   } catch {
     // Storage unavailable; keep defaults.
   }
-  return { fontSize, lineHeight };
+  return {
+    fontSize,
+    lineHeight,
+    supervisorIndent,
+    toolIndent,
+    hideRepeatedHeaders,
+  };
 }
 
 function applyChatDisplaySettings(settings) {
   const root = document.documentElement;
   root.style.setProperty("--chat-font-size", `${settings.fontSize}px`);
   root.style.setProperty("--chat-line-height", String(settings.lineHeight));
+  root.style.setProperty(
+    "--chat-supervisor-indent",
+    `${settings.supervisorIndent}px`,
+  );
+  root.style.setProperty("--chat-tool-indent", `${settings.toolIndent}px`);
 }
 
 function saveChatDisplaySettings(settings) {
   try {
     localStorage.setItem(CHAT_FONT_SIZE_KEY, String(settings.fontSize));
     localStorage.setItem(CHAT_LINE_HEIGHT_KEY, String(settings.lineHeight));
+    localStorage.setItem(
+      CHAT_SUPERVISOR_INDENT_KEY,
+      String(settings.supervisorIndent),
+    );
+    localStorage.setItem(CHAT_TOOL_INDENT_KEY, String(settings.toolIndent));
+    localStorage.setItem(
+      CHAT_HIDE_REPEATED_HEADERS_KEY,
+      settings.hideRepeatedHeaders ? "true" : "false",
+    );
   } catch {
     // Storage unavailable; the setting still applies for this session.
   }
@@ -172,6 +222,9 @@ let filePreviewToken = 0;
 // Agent runs are tracked per session so independent sessions can be prompted
 // and streamed at the same time.
 const sendingSessions = new Set();
+const foregroundRunTokens = new Map();
+const backgroundingSessions = new Set();
+const backgroundedRunIds = new Set();
 const interruptPendingSessions = new Set();
 const interruptRequestedSessions = new Set();
 let queueing = false;
@@ -2166,6 +2219,21 @@ function applyAgentStatus(status) {
   state.agentStatus = normalizeAgentStatus(status);
 }
 
+function clearForegroundAgentRun(sessionId) {
+  if (!sessionId) return;
+  const base = normalizeAgentStatus(state.agentStatus || {});
+  const runs = base.activeRuns.filter((run) => run.sessionId !== sessionId);
+  const primary = runs[runs.length - 1] || null;
+  state.agentStatus = {
+    ...base,
+    activeRuns: runs,
+    running: runs.length > 0,
+    sessionId: primary?.sessionId || "",
+    runId: primary?.runId || "",
+    partialText: primary?.partialText || "",
+  };
+}
+
 function updateAgentRunFromEvent(type, sessionId, params = {}) {
   if (!sessionId || !type.startsWith("agent.")) return;
   const base = normalizeAgentStatus(state.agentStatus || {});
@@ -2267,6 +2335,18 @@ function renderActivity() {
     progress.hidden = !running;
   }
 
+  const backgroundButton = $("background-button");
+  if (backgroundButton) {
+    const activeId = state.activeSessionId;
+    backgroundButton.hidden = !running;
+    backgroundButton.disabled =
+      !running || !activeId || backgroundingSessions.has(activeId);
+    backgroundButton.title = t(
+      "composer.background.title",
+      "Move the running work to the background and make this session usable immediately (agent.background)",
+    );
+  }
+
   const interrupt = $("interrupt-button");
   if (interrupt) {
     const activeId = state.activeSessionId;
@@ -2292,6 +2372,53 @@ function renderActivity() {
   if (runningKey !== lastRunningSessionKey) {
     lastRunningSessionKey = runningKey;
     renderSessions();
+  }
+}
+
+async function backgroundActiveRun() {
+  const sessionId = state.activeSessionId;
+  if (!sessionId) return;
+  if (!isSessionRunInProgress(sessionId)) {
+    showToast(
+      t(
+        "composer.background.idle",
+        "Nothing is running in this session that can be backgrounded",
+      ),
+      { kind: "info" },
+    );
+    return;
+  }
+  if (backgroundingSessions.has(sessionId)) return;
+  backgroundingSessions.add(sessionId);
+  renderActivity();
+  try {
+    const result = await call("agent.background", { sessionId });
+    const backgroundId = String(result?.backgroundId || "");
+    const runId = String(result?.runId || "");
+    if (runId) backgroundedRunIds.add(runId);
+    foregroundRunTokens.delete(sessionId);
+    sendingSessions.delete(sessionId);
+    interruptRequestedSessions.delete(sessionId);
+    clearForegroundAgentRun(sessionId);
+    chat.detachBackgroundRun();
+    if (state.activeSessionId === sessionId) {
+      await reloadActiveSessionEntries(sessionId);
+      chat.appendNoticeEvent({
+        name: "background",
+        text: t(
+          "composer.background.notice",
+          "Continuing in the background ({id}). The result will be returned to this session when it finishes.",
+        ).replace("{id}", backgroundId),
+      });
+    }
+    showToast(
+      t("composer.background.toast", "Continuing in the background"),
+    );
+  } catch (error) {
+    showToast(describeError(error), { kind: "error" });
+  } finally {
+    backgroundingSessions.delete(sessionId);
+    renderBadges();
   }
 }
 
@@ -2709,7 +2836,6 @@ async function attachSessionWorktree(session) {
     const cwd = result?.cwd || worktree?.worktree_path || "";
     if (cwd) {
       setSessionCwdPref(session.id, cwd);
-      ptyPanel.syncCwd?.(session.id, cwd);
     }
     await refreshSessionsNow();
     if (state.activeSessionId === session.id) {
@@ -2801,7 +2927,6 @@ async function detachSessionWorktree(session) {
       const cwd = result?.cwd || info.repo_root || "";
       if (cwd) {
         setSessionCwdPref(session.id, cwd);
-        ptyPanel.syncCwd?.(session.id, cwd);
       }
       await refreshSessionsNow();
       if (state.activeSessionId === session.id) {
@@ -2831,7 +2956,6 @@ async function closeSessionWorktree(session) {
     const cwd = result?.cwd || info.repo_root || "";
     if (cwd) {
       setSessionCwdPref(session.id, cwd);
-      ptyPanel.syncCwd?.(session.id, cwd);
     }
     await refreshSessionsNow();
     if (state.activeSessionId === session.id) {
@@ -6752,6 +6876,29 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     step: "0.05",
     value: String(chatDisplay.lineHeight),
   });
+  const chatSupervisorIndentInput = h("input", {
+    type: "number",
+    class: "text-input",
+    min: "0",
+    max: "100",
+    step: "1",
+    value: String(chatDisplay.supervisorIndent),
+  });
+  const chatToolIndentInput = h("input", {
+    type: "number",
+    class: "text-input",
+    min: "0",
+    max: "100",
+    step: "1",
+    value: String(chatDisplay.toolIndent),
+  });
+  const chkHideRepeatedHeaders = mkCheck(
+    t(
+      "settings.chat.hideRepeatedHeaders",
+      "Hide repeated SUPERVISOR / [Chat] / provider-model headers until they change",
+    ),
+    chatDisplay.hideRepeatedHeaders,
+  );
   const applyChatDisplayFromInputs = () => {
     const fontSize = clampNumber(
       chatFontSizeInput.value,
@@ -6765,15 +6912,43 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       2.5,
       DEFAULT_CHAT_LINE_HEIGHT,
     );
-    const settings = { fontSize, lineHeight };
+    const supervisorIndent = clampNumber(
+      chatSupervisorIndentInput.value,
+      0,
+      100,
+      DEFAULT_CHAT_SUPERVISOR_INDENT,
+    );
+    const toolIndent = clampNumber(
+      chatToolIndentInput.value,
+      0,
+      100,
+      DEFAULT_CHAT_TOOL_INDENT,
+    );
+    const settings = {
+      fontSize,
+      lineHeight,
+      supervisorIndent,
+      toolIndent,
+      hideRepeatedHeaders: Boolean(chkHideRepeatedHeaders.input.checked),
+    };
     applyChatDisplaySettings(settings);
     saveChatDisplaySettings(settings);
+    chat?.setHideRepeatedHeaders?.(settings.hideRepeatedHeaders);
   };
   chatFontSizeInput.addEventListener("input", applyChatDisplayFromInputs);
   chatLineHeightInput.addEventListener("input", applyChatDisplayFromInputs);
+  chatSupervisorIndentInput.addEventListener("input", applyChatDisplayFromInputs);
+  chatToolIndentInput.addEventListener("input", applyChatDisplayFromInputs);
+  chkHideRepeatedHeaders.input.addEventListener(
+    "change",
+    applyChatDisplayFromInputs,
+  );
   const resetChatDisplay = () => {
     chatFontSizeInput.value = String(DEFAULT_CHAT_FONT_SIZE);
     chatLineHeightInput.value = String(DEFAULT_CHAT_LINE_HEIGHT);
+    chatSupervisorIndentInput.value = String(DEFAULT_CHAT_SUPERVISOR_INDENT);
+    chatToolIndentInput.value = String(DEFAULT_CHAT_TOOL_INDENT);
+    chkHideRepeatedHeaders.input.checked = DEFAULT_CHAT_HIDE_REPEATED_HEADERS;
     applyChatDisplayFromInputs();
   };
   const resetChatDisplayBtn = h("button", {
@@ -6830,6 +7005,31 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       }),
       chatLineHeightInput,
     ),
+    h(
+      "div",
+      { class: "field" },
+      h("label", {
+        class: "field-label",
+        text: t(
+          "settings.chat.supervisorIndent",
+          "SUPERVISOR indentation (px)",
+        ),
+      }),
+      chatSupervisorIndentInput,
+    ),
+    h(
+      "div",
+      { class: "field" },
+      h("label", {
+        class: "field-label",
+        text: t(
+          "settings.chat.toolIndent",
+          "[TOOL] / [ACTIVITY] indentation (px)",
+        ),
+      }),
+      chatToolIndentInput,
+    ),
+    chkHideRepeatedHeaders.node,
   );
 
   const appVersion = String(state.serverInfo?.version || "").trim();
@@ -8367,12 +8567,15 @@ async function submitComposer(mode = "send") {
       ? `Waiting for ${sessionProviderLabel()}/${pendingModel}…`
       : "Waiting for response…",
   );
+  const runToken = Symbol("foreground-agent-run");
+  foregroundRunTokens.set(sessionId, runToken);
   sendingSessions.add(sessionId);
   interruptRequestedSessions.delete(sessionId);
   renderBadges();
   let pendingError = null;
   let deliveredNotice = false;
   let topicShiftProposal = null;
+  let promptStatus = "";
   try {
     const promptParams = { prompt: promptBody, sessionId };
     const maxTurns = loadMaxTurns();
@@ -8438,6 +8641,7 @@ async function submitComposer(mode = "send") {
       promptParams.apiKeySpec = pref.apiKeySpec;
     }
     const promptResult = await call("agent.prompt", promptParams, { timeoutMs: 30 * 60 * 1000 });
+    promptStatus = String(promptResult?.status || "");
     if (promptResult?.status === "topic_shift_proposed" && promptResult?.proposal) {
       topicShiftProposal = promptResult.proposal;
     } else if (promptResult?.status === "error" || promptResult?.error) {
@@ -8461,6 +8665,12 @@ async function submitComposer(mode = "send") {
       pendingError = { message: describeError(error), detail: error.data || null };
     }
   } finally {
+    const stillCurrentRun = foregroundRunTokens.get(sessionId) === runToken;
+    if (!stillCurrentRun || promptStatus === "backgrounded") {
+      renderBadges();
+      return;
+    }
+    foregroundRunTokens.delete(sessionId);
     const stillActive = state.activeSessionId === sessionId;
     sendingSessions.delete(sessionId);
     interruptRequestedSessions.delete(sessionId);
@@ -8669,6 +8879,29 @@ function handleHarnessChanged(params = {}) {
 function handleAgentEvent(params) {
   const type = String(params.type || "");
   const sessionId = String(params.sessionId || "");
+  const runId = String(params.runId || "");
+  if (type === "agent.background_done") {
+    if (runId) backgroundedRunIds.delete(runId);
+    const backgroundId = String(params.backgroundId || "");
+    const status = String(params.status || "");
+    if (sessionId && sessionId === state.activeSessionId) {
+      void reloadActiveSessionEntries(sessionId);
+    } else {
+      refreshSessionsDebounced();
+    }
+    showToast(
+      t("chat.background.done", "Background task completed ({id})").replace(
+        "{id}",
+        backgroundId,
+      ),
+      { kind: status === "error" ? "error" : "info" },
+    );
+    if (status === "error" && params.error) {
+      showToast(String(params.error), { kind: "error" });
+    }
+    return;
+  }
+  if (runId && backgroundedRunIds.has(runId)) return;
   if (type === "agent.done" && sessionId) {
     interruptRequestedSessions.delete(sessionId);
   }
@@ -8808,6 +9041,7 @@ const chat = new ChatView({
   harnessLabel: (id) => harnessDisplayLabel(id),
   providerLabel: () => sessionProviderLabel(),
   modelLabel: () => sessionModelLabel(),
+  hideRepeatedHeaders: loadChatDisplaySettings().hideRepeatedHeaders,
 });
 
 const sessionsView = new SessionsView({
@@ -9256,6 +9490,7 @@ async function boot() {
   $("send-button").addEventListener("click", () => submitComposer("send"));
   $("steer-button").addEventListener("click", () => submitComposer("steer"));
   $("queue-button")?.addEventListener("click", () => submitComposer("queue"));
+  $("background-button")?.addEventListener("click", () => backgroundActiveRun());
   $("interrupt-button")?.addEventListener("click", () => interruptActiveRun());
 
   subscribeEvents();

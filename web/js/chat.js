@@ -173,6 +173,7 @@ export class ChatView {
     harnessLabel = null,
     providerLabel = null,
     modelLabel = null,
+    hideRepeatedHeaders = false,
   } = {}) {
     this.timeline = timeline;
     this.onBranch = onBranch;
@@ -185,6 +186,7 @@ export class ChatView {
     this.harnessLabel = harnessLabel;
     this.providerLabel = providerLabel;
     this.modelLabel = modelLabel;
+    this.hideRepeatedHeaders = Boolean(hideRepeatedHeaders);
     this.sessionId = "";
     this.header = null;
     this.stream = null;
@@ -195,6 +197,7 @@ export class ChatView {
     this.virtualParentToolDetails = [];
     this.virtualParentCount = 0;
     this.virtualParentAllTools = true;
+    this.activeToolDetail = "";
     this.activityCounts = { commands: 0, thoughts: 0, reads: 0, edits: 0, writes: 0, tools: 0 };
     this.lastChatNode = null;
     this.escalationIds = new Set();
@@ -276,10 +279,57 @@ export class ChatView {
     this.resetVirtualParent();
     this.pendingToolNodes = [];
     this.lastChatNode = null;
+    this.activeToolDetail = "";
     this.timeline.replaceChildren();
     this.escalationIds.clear();
     this.approvalIds.clear();
     this.topicProposalIds.clear();
+  }
+
+  setHideRepeatedHeaders(enabled) {
+    this.hideRepeatedHeaders = Boolean(enabled);
+    this.applyRepeatedHeaderVisibility();
+  }
+
+  detachBackgroundRun() {
+    if (this.stream) {
+      if (this.stream.frame) window.cancelAnimationFrame(this.stream.frame);
+      this.stream.article?.remove();
+      this.stream = null;
+    }
+    this.clearPending();
+  }
+
+  // Hides repeated SUPERVISOR / [Chat] / provider+model header fields until
+  // the tuple changes. User messages and harness separators reset the run.
+  applyRepeatedHeaderVisibility() {
+    let previousKey = "";
+    const nodes = this.timeline.querySelectorAll(
+      ".message-head, .harness-separator",
+    );
+    for (const node of nodes) {
+      if (node.classList.contains("harness-separator")) {
+        previousKey = "";
+        continue;
+      }
+      const article = node.closest("article.message");
+      if (!article) continue;
+      if (article.classList.contains("role-assistant")) {
+        if (article.classList.contains("pending-response")) continue;
+        const key = node.dataset.repeatKey || "";
+        if (!key) continue;
+        const duplicate = this.hideRepeatedHeaders && previousKey === key;
+        node.classList.toggle("repeat-hidden", duplicate);
+        previousKey = key;
+      } else {
+        previousKey = "";
+      }
+    }
+  }
+
+  setAssistantHeaderRepeatKey(header, { role, kind, model }) {
+    if (!header) return;
+    header.dataset.repeatKey = `${role || ""}\u0001${kind || ""}\u0001${model || ""}`;
   }
 
   loadSession({ sessionId, header, entries = [], escalations = [], approvals = [] }) {
@@ -340,6 +390,7 @@ export class ChatView {
     this.decorateEntries(entries);
     for (const escalation of escalations) this.addEscalation(escalation);
     for (const approval of approvals) this.addApproval(approval);
+    this.applyRepeatedHeaderVisibility();
     scrollToBottom(this.timeline);
   }
 
@@ -470,6 +521,7 @@ export class ChatView {
     this.virtualParentToolDetails = [];
     this.virtualParentCount = 0;
     this.virtualParentAllTools = true;
+    this.activeToolDetail = "";
     this.activityCounts = { commands: 0, thoughts: 0, reads: 0, edits: 0, writes: 0, tools: 0 };
   }
 
@@ -588,16 +640,24 @@ export class ChatView {
     }
     const hint = parent.querySelector(".fold-hint");
     if (hint) {
+      // Keep the activity counts visible right of [TOOL]/[ACTIVITY]. Tool
+      // details and the currently running command stay available as tooltip.
       const summary = this.activitySummaryText();
       const details = [...new Set(this.virtualParentToolDetails)];
       const hintText =
-        details.length > 0
-          ? details.slice(-4).join(" · ")
-          : summary ||
-            [...new Set(this.virtualParentLabels)].slice(0, 4).join(", ") ||
-            `${this.virtualParentCount} event${this.virtualParentCount === 1 ? "" : "s"}`;
+        summary ||
+        [...new Set(this.virtualParentLabels)].slice(0, 4).join(", ") ||
+        `${this.virtualParentCount} event${this.virtualParentCount === 1 ? "" : "s"}`;
+      const tooltipParts = [];
+      if (this.activeToolDetail) {
+        tooltipParts.push(`▶ ${this.activeToolDetail}`);
+      }
+      if (details.length > 0) {
+        tooltipParts.push(details.slice(-4).join(" · "));
+      }
+      if (summary) tooltipParts.push(summary);
       hint.textContent = hintText;
-      hint.title = summary ? `${hintText} · ${summary}` : hintText;
+      hint.title = tooltipParts.join(" · ") || hintText;
     }
   }
 
@@ -632,6 +692,7 @@ export class ChatView {
       this.resetVirtualParent();
       this.timeline.append(node);
       this.lastChatNode = node;
+      this.applyRepeatedHeaderVisibility();
       this.follow();
       return node;
     }
@@ -652,6 +713,7 @@ export class ChatView {
       if (model.role === "assistant") {
         this.maybeGroupAssistant(node);
       }
+      this.applyRepeatedHeaderVisibility();
       this.moveToolGroupsToVirtualParent(node);
       this.follow(model.category === "prompt");
     } else {
@@ -945,33 +1007,32 @@ export class ChatView {
       : null;
     const headerContext = h("span", { class: "message-context" });
     const seenHeaderContext = new Set();
-    article.append(
+    const messageHeader = h(
+      "header",
+      { class: "message-head" },
+      h("span", { class: "role", text: model.roleLabel }),
+      collapseBtn,
+      kindLabel,
+      headerContext,
+      modelChip
+        ? h("span", { class: "chip message-model-chip", text: modelChip })
+        : null,
+      model.ts
+        ? h("time", {
+            class: "time message-time",
+            text: formatClock(model.ts),
+          })
+        : null,
+      model.usage
+        ? h("span", {
+            class: "chip",
+            title: t("chat.tokenUsage", "Token usage"),
+            text: usageSummary(model.usage),
+          })
+        : null,
       h(
-        "header",
-        { class: "message-head" },
-        h("span", { class: "role", text: model.roleLabel }),
-        collapseBtn,
-        kindLabel,
-        headerContext,
-        modelChip
-          ? h("span", { class: "chip message-model-chip", text: modelChip })
-          : null,
-        model.ts
-          ? h("time", {
-              class: "time message-time",
-              text: formatClock(model.ts),
-            })
-          : null,
-        model.usage
-          ? h("span", {
-              class: "chip",
-              title: t("chat.tokenUsage", "Token usage"),
-              text: usageSummary(model.usage),
-            })
-          : null,
-        h(
-          "span",
-          { class: "message-actions" },
+        "span",
+        { class: "message-actions" },
           model.id
             ? h("button", {
                 type: "button",
@@ -1016,8 +1077,15 @@ export class ChatView {
             text: t("chat.copy", "Copy"),
           }),
         ),
-      ),
     );
+    if (model.role === "assistant" && !isPrompt) {
+      this.setAssistantHeaderRepeatKey(messageHeader, {
+        role: "assistant",
+        kind: "chat",
+        model: modelChip,
+      });
+    }
+    article.append(messageHeader);
     const body = h("div", { class: "message-body" });
     const toolNodes = [];
     const toolNames = [];
@@ -1368,26 +1436,29 @@ export class ChatView {
     const provider = this.providerLabel ? String(this.providerLabel() || "") : "";
     const model = this.modelLabel ? String(this.modelLabel() || "") : "";
     const streamModel = provider && model ? `${provider}/${model}` : model || provider;
-    article.append(
-      h(
-        "header",
-        { class: "message-head" },
-        h("span", { class: "role", text: t("chat.supervisor", "Supervisor") }),
-        collapseBtn,
-        kindLabel,
-        streamModel
-          ? h("span", { class: "chip message-model-chip", text: streamModel })
-          : null,
-        h("time", {
-          class: "time message-time",
-          text: formatClock(new Date().toISOString()),
-        }),
-        h("span", { class: "chip streaming-chip", text: t("chat.streaming", "streaming…") }),
-      ),
-      body,
-      extras,
+    const streamHeader = h(
+      "header",
+      { class: "message-head" },
+      h("span", { class: "role", text: t("chat.supervisor", "Supervisor") }),
+      collapseBtn,
+      kindLabel,
+      streamModel
+        ? h("span", { class: "chip message-model-chip", text: streamModel })
+        : null,
+      h("time", {
+        class: "time message-time",
+        text: formatClock(new Date().toISOString()),
+      }),
+      h("span", { class: "chip streaming-chip", text: t("chat.streaming", "streaming…") }),
     );
+    this.setAssistantHeaderRepeatKey(streamHeader, {
+      role: "assistant",
+      kind: "chat",
+      model: streamModel,
+    });
+    article.append(streamHeader, body, extras);
     this.timeline.append(article);
+    this.applyRepeatedHeaderVisibility();
     this.resetVirtualParent();
     this.lastChatNode = article;
     this.stream = {
@@ -1485,6 +1556,7 @@ export class ChatView {
     }
     this.stream = null;
     this.maybeGroupAssistant(stream.article, true);
+    this.applyRepeatedHeaderVisibility();
     this.follow();
   }
 
@@ -1520,6 +1592,7 @@ export class ChatView {
     const toolName = params.tool || t("chat.tool", "tool");
     const supervisor = t("chat.actor.supervisor", "SUPERVISOR");
     const summary = summarizeToolInput(params.arguments, toolName);
+    this.activeToolDetail = summary ? `${toolName}: ${summary}` : String(toolName);
     const details = fold({
       className: "tool",
       title: `[${supervisor}] 🔧 ${toolName}`,
@@ -1542,6 +1615,7 @@ export class ChatView {
     const toolName = params.tool || t("chat.tool", "tool");
     const user = t("chat.actor.user", "USER");
     const text = String(params.text ?? params.detail ?? "");
+    this.activeToolDetail = "";
     const details = fold({
       className: "tool-result",
       title: `[${user}] 📦 ${toolName}`,

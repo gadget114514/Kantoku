@@ -231,6 +231,7 @@ class RpcDispatcher {
   nlohmann::json agent_prompt(const nlohmann::json& params);
   nlohmann::json topic_shift_resolve(const nlohmann::json& params);
   nlohmann::json run_agent_prompt(const AgentPromptRequest& request);
+  nlohmann::json agent_background(const nlohmann::json& params);
   nlohmann::json agent_control(const std::string& action,
                                const nlohmann::json& params);
   nlohmann::json agent_status(const nlohmann::json& params);
@@ -307,6 +308,10 @@ class RpcDispatcher {
   nlohmann::json worktree_close(const nlohmann::json& params);
   nlohmann::json worktree_orphans(const nlohmann::json& params);
   nlohmann::json worktree_prune(const nlohmann::json& params);
+  // Shared detach/close implementation; state_mutex_ must be held by caller.
+  nlohmann::json leave_worktree_locked(const std::string& id, bool closing,
+                                       const std::string& action,
+                                       const std::string& message);
 
   // Resolves params.sessionId, falling back to the dispatcher default.
   std::string session_id_param(const nlohmann::json& params) const;

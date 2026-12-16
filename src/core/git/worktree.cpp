@@ -210,6 +210,18 @@ RepositoryInfo detect_repository(const std::filesystem::path& path,
   if (branch.ok()) {
     info.base_branch = trim(branch.std_out);
   }
+  // Detached HEAD reports "HEAD" as the symbolic name. Record the actual
+  // commit SHA so later operations (notably transfer/merge diffs) still have
+  // the branch point even after commits are created in the worktree.
+  if (info.base_branch.empty() || info.base_branch == "HEAD") {
+    const auto head = run_git(runner, info.repo_root, {"rev-parse", "HEAD"});
+    if (head.ok()) {
+      const std::string sha = trim(head.std_out);
+      if (!sha.empty()) {
+        info.base_branch = sha;
+      }
+    }
+  }
   if (info.base_branch.empty()) {
     info.base_branch = "HEAD";
   }
@@ -523,7 +535,17 @@ bool detach_worktree(const session::SessionWorktree& worktree,
       const auto branch =
           run_git(runner, repo, {"rev-parse", "--abbrev-ref", "HEAD"});
       const std::string current = branch.ok() ? trim(branch.std_out) : "";
-      if (!current.empty() && current != worktree.base_branch) {
+      if (current == "HEAD") {
+        // The repository was created from a detached base commit.
+        const auto head = run_git(runner, repo, {"rev-parse", "HEAD"});
+        const std::string head_sha = head.ok() ? trim(head.std_out) : "";
+        if (!head_sha.empty() && head_sha != worktree.base_branch) {
+          *target_error = "parent repository is detached at '" + head_sha +
+                          "', expected base commit '" +
+                          worktree.base_branch + "'";
+          return false;
+        }
+      } else if (!current.empty() && current != worktree.base_branch) {
         *target_error = "parent repository is on branch '" + current +
                         "', expected '" + worktree.base_branch + "'";
         return false;
@@ -842,10 +864,29 @@ bool prune_worktrees(const std::vector<OrphanWorktree>& orphans,
   bool ok = true;
   std::set<std::string> repos_pruned;
   for (const auto& orphan : orphans) {
+    if (orphan.repo_root.empty() || orphan.worktree_path.empty()) {
+      if (target_error->empty()) {
+        *target_error = "orphan worktree entry is missing repo_root or worktree_path";
+      }
+      ok = false;
+      continue;
+    }
     const std::filesystem::path repo =
         platform::path_from_utf8(orphan.repo_root);
     const std::filesystem::path path =
         platform::path_from_utf8(orphan.worktree_path);
+    const std::filesystem::path base = repo / ".worktrees";
+    if (!path_is_under(path, base) ||
+        normalized_key(platform::path_to_utf8(path)) ==
+            normalized_key(platform::path_to_utf8(base))) {
+      if (target_error->empty()) {
+        *target_error =
+            "refusing to prune worktree outside " +
+            platform::path_to_utf8(base) + ": " + orphan.worktree_path;
+      }
+      ok = false;
+      continue;
+    }
     if (directory_exists(path)) {
       const auto removed = run_git(
           runner, repo,
