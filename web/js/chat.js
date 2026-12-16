@@ -583,7 +583,9 @@ export class ChatView {
       className: "tool-group virtual-parent",
       title: "[TOOL]",
       tooltip: "Activity",
-      hint: "",
+      // fold() omits an empty hint span; keep a placeholder so
+      // updateVirtualParentSummary() can populate the live counters.
+      hint: "…",
       body,
       open: false,
     });
