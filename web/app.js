@@ -4129,16 +4129,6 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
     }
   }
 
-  let workspaceIsGitRepo = false;
-  try {
-    const detected = await attempt("worktree.detect", {
-      path: state.workspace?.workspace || "",
-    });
-    workspaceIsGitRepo = Boolean(detected.ok && detected.value?.isRepository);
-  } catch {
-    workspaceIsGitRepo = false;
-  }
-
   const modal = formModal({
     title: t("newSession.title", "New Session"),
     subtitle: t(
@@ -4185,7 +4175,7 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
         name: "useWorktree",
         label: t("newSession.useWorktree", "Use a Git worktree"),
         type: "checkbox",
-        value: workspaceIsGitRepo,
+        value: false,
         hint: t(
           "newSession.useWorktree.hint",
           "Create a dedicated worktree and branch for this session and use it as the working directory (Git repositories only).",

@@ -39,7 +39,7 @@
 
 ## Git Worktree Integration
 
-When creating a session from a folder inside a Git repository, enable **Use a Git worktree** in the New Session dialog (checked by default when the workspace is a Git repository; non-Git folders fall back to a normal session).
+When creating a session from a folder inside a Git repository, enable **Use a Git worktree** in the New Session dialog (off by default; non-Git folders fall back to a normal session).
 
 - **Automatic branch & worktree**: Each session gets `<repo_root>/.worktrees/<session_id>` on a unique `wt/<session_id>` branch (a timestamp suffix is added on collision), starting from the repository's current branch/HEAD.
 - **Clean parent checkout**: `.worktrees/` is appended to `.git/info/exclude` so the main checkout is not dirtied by worktrees.

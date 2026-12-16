@@ -254,8 +254,22 @@ export class ResourcesView {
           h("span", { class: "mono", text: `${cacheRate(totals)}%` }),
           h("span", { class: "muted", text: t("resources.usage.cost", "Cost") }),
           h("span", { class: "mono", text: formatCost(totals.cost) }),
-          h("span", { class: "muted", text: t("resources.usage.sessions", "Sessions") }),
-          h("span", { class: "mono", text: String(usage.sessions ?? 0) }),
+          h("span", {
+            class: "muted",
+            text: t("resources.usage.sessions", "Sessions"),
+            title: t(
+              "resources.usage.sessions.title",
+              "Number of session files (.jsonl) included in these usage totals (including archived sessions)",
+            ),
+          }),
+          h("span", {
+            class: "mono",
+            text: String(usage.sessions ?? 0),
+            title: t(
+              "resources.usage.sessions.title",
+              "Number of session files (.jsonl) included in these usage totals (including archived sessions)",
+            ),
+          }),
         ),
       );
       const roles = usageRoles(usage);

@@ -10,7 +10,7 @@
 ## 主な変更
 
 ### セッション × Git Worktree
-- 新規セッションパネルに「Git worktree を使う」チェックボックスを追加（Git リポジトリでは既定 ON、非 Git フォルダは通常セッションへフォールバック）。
+- 新規セッションパネルに「Git worktree を使う」チェックボックスを追加（既定 OFF、非 Git フォルダは通常セッションへフォールバック）。
 - セッション作成時に `<repo_root>/.worktrees/<session_id>` と `wt/<session_id>` ブランチを自動作成（衝突時はサフィックス付与、detached HEAD ではベースコミット SHA を記録）。
 - `.worktrees/` を `.git/info/exclude` に追記し、親チェックアウトを汚さない。
 - セッションヘッダー JSON の `worktree` に `session_id` / `mode` / `repo_root` / `active_cwd` / `worktree_path` / `branch_name` / `base_branch` / `status` / `created_at` を永続化。
@@ -47,6 +47,7 @@
   - 繰り返し表示される SUPERVISOR・[Chat]・プロバイダ／モデル名を、変更があるまで非表示にするオプション（既定 ON）
   - チャット翻訳の翻訳先言語（日本語 / English / Español / 中文 / 한국어 / Français / Deutsch、既定 日本語）
 - LLM のチャットメッセージのヘッダーに **翻訳** ボタンを追加:
+  - 履歴から読み込んだメッセージだけでなく、ライブ実行で `completed` バッジが付いたストリーミング完了メッセージにも翻訳ボタンを表示
   - そのセッションの Provider / Model を使って非同期に翻訳し、元のメッセージと同じボックス内に翻訳ブロックを追加表示
   - `session.translate_text` は開始時に `translationId` を即時返却し、完了時に `session.translation_done` / `session.translation_failed` イベントで通知
 - `memory_query` ツールを `memory` ツールに改名し、`action: "query"` サブコマンドに変更（README 更新）
@@ -57,6 +58,8 @@
 - [TOOL] / [ACTIVITY] のヘッダーを最小フォント（9px）に統一し、右側に commands / thoughts / tools / reads / writes / edits の件数を表示（ツール詳細と稼働中コマンドはツールチップに表示）。
 - 仮想親の [TOOL] / [ACTIVITY] ボックスに `.fold.tool-group` の margin が上書きされてインデント設定が効かなかった問題を修正。
 - [TOOL] / [ACTIVITY] ヘッダー右側の件数サマリー（commands / thoughts / reads / edits / writes / tools）が表示されない問題を修正（空の hint 要素が生成されていなかった）。
+- 右ペイン「使用量」のセッション数のラベルを「セッション数」に変更し、使用量集計対象のセッションファイル件数（アーカイブ済みを含む）であることをツールチップに明記。
+- 新規セッション画面の「Git worktree を使う」チェックボックスの既定値を ON から OFF に変更。
 - セッションの LLM 命名が失敗する問題を修正: 推論モデル（`iceman-contributor-free` 等）が `reasoning_content` に出力枠を使い切り表題本文が空になっていたため、タイトル生成の `max_tokens` を 60 から 2048 に増加し、ストリームエラー内容も返すよう修正。
 - 完了済みのバックグラウンド実行／翻訳スレッドを適時回収し、終了時には実行中の翻訳リクエストをキャンセルしてデストラクタの長時間ブロックを防止。
 - コンテキスト要約中に完了したバックグラウンド処理の結果を、要約完了時に保留解除してセッション履歴へ反映するよう修正。

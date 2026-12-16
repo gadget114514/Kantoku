@@ -293,8 +293,9 @@ export class ChatView {
           t("chat.translation.empty", "The LLM returned an empty translation"),
         );
       }
-      const body = article.querySelector(":scope > .message-body");
-      if (!body) return;
+      // History messages keep a .message-body wrapper; live streamed replies
+      // append the markdown stream body directly to the article.
+      const body = article.querySelector(":scope > .message-body") || article;
       let block = body.querySelector(":scope > .message-translation");
       if (!block) {
         block = h("div", { class: "message-translation" });
@@ -1711,6 +1712,38 @@ export class ChatView {
       const status = String(params.status || "completed");
       chip.textContent = t(`chat.streamStatus.${status}`, status);
       chip.className = `chip status-${status}`;
+    }
+    const streamedText = String(stream.buffer || "").trim();
+    if (streamedText) {
+      this.translatableTextByArticle.set(stream.article, streamedText);
+    }
+    const streamHeader = stream.article.querySelector(":scope > .message-head");
+    if (streamHeader && !streamHeader.querySelector(".message-actions")) {
+      streamHeader.append(
+        h(
+          "span",
+          { class: "message-actions" },
+          streamedText
+            ? h("button", {
+                type: "button",
+                class: "tiny",
+                "data-translate": "",
+                title: t(
+                  "chat.action.translate.title",
+                  "Translate this message with the LLM and append it to the same box",
+                ),
+                text: t("chat.action.translate", "Translate"),
+              })
+            : null,
+          h("button", {
+            type: "button",
+            class: "tiny",
+            "data-copy-message": "",
+            title: t("chat.action.copy.title", "Copy this message"),
+            text: t("chat.copy", "Copy"),
+          }),
+        ),
+      );
     }
     if (params.error) {
       stream.extras.append(
