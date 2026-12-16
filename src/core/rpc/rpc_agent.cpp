@@ -186,7 +186,11 @@ std::string clean_generated_title(const std::string& raw) {
 std::string generate_session_title(llm::ILlmProvider& provider,
                                    const std::string& model,
                                    const std::string& prompt,
-                                   const std::string& system_prompt = {}) {
+                                   const std::string& system_prompt = {},
+                                   std::string* error = nullptr) {
+  std::string local_error;
+  std::string* target_error = error == nullptr ? &local_error : error;
+  target_error->clear();
   llm::LlmRequest request;
   request.model = model;
   request.system =
@@ -198,22 +202,45 @@ std::string generate_session_title(llm::ILlmProvider& provider,
                 "same language as the message.")
           : system_prompt;
   request.temperature = 0.0;
-  request.max_tokens = 60;
+  // Reasoning models (for example iceman-contributor-free) may spend several
+  // hundred tokens in reasoning_content before emitting the actual title.
+  // 60 tokens exhausted the budget before any text arrived, producing an
+  // empty title; leave enough room for both reasoning and the short answer.
+  request.max_tokens = 2048;
   llm::LlmMessage message;
   message.role = "user";
   // Keep the request small: the opening of the prompt is enough to name it.
   message.content = platform::truncate_utf8_bytes(prompt, 4000);
   request.messages.push_back(std::move(message));
   std::string text;
-  provider.stream(
+  std::string stream_error;
+  const llm::StreamResult stream_result = provider.stream(
       request,
-      [&text](const llm::LlmEvent& event) {
+      [&text, &stream_error](const llm::LlmEvent& event) {
         if (event.type == llm::LlmEventType::TextDelta) {
           text += event.text;
+        } else if (event.type == llm::LlmEventType::Error &&
+                   stream_error.empty()) {
+          stream_error = event.error;
         }
       },
       []() { return false; });
-  return clean_generated_title(text);
+  if (stream_error.empty() &&
+      stream_result.status == llm::StreamStatus::Failed) {
+    stream_error = stream_result.error.empty() ? "provider stream failed"
+                                               : stream_result.error;
+  }
+  const std::string title = clean_generated_title(text);
+  if (title.empty()) {
+    if (!stream_error.empty()) {
+      *target_error = stream_error;
+    } else if (stream_result.status == llm::StreamStatus::Canceled) {
+      *target_error = "session title generation was cancelled";
+    } else {
+      *target_error = "LLM returned an empty session title";
+    }
+  }
+  return title;
 }
 
 }  // namespace
@@ -1501,10 +1528,8 @@ std::string SessionAgentService::suggest_session_title(
         "You name chat sessions. Reply with only a short title (at most 8 "
         "words, no quotes, no trailing punctuation) that summarizes the "
         "user's opening message. Write the title in the same language as the "
-        "message.");
-    if (title.empty()) {
-      *target_error = "LLM returned an empty session title";
-    }
+        "message.",
+        target_error);
     return title;
   } catch (const std::exception& exception) {
     *target_error = exception.what();

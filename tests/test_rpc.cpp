@@ -1289,6 +1289,7 @@ void test_session_generate_title_rpc() {
   const json generated = result_of(client.call(
       "session.generate_title", {{"sessionId", session_id}}));
   CHECK(generated.value("title", std::string()) == "Hello from mock");
+  CHECK(provider.last_request.max_tokens >= 1024);
   CHECK(has_event(client.events(), "session.renamed"));
   const json fetched = result_of(
       client.call("session.get", {{"sessionId", session_id}}));

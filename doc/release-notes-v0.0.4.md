@@ -57,6 +57,7 @@
 - [TOOL] / [ACTIVITY] のヘッダーを最小フォント（9px）に統一し、右側に commands / thoughts / tools / reads / writes / edits の件数を表示（ツール詳細と稼働中コマンドはツールチップに表示）。
 - 仮想親の [TOOL] / [ACTIVITY] ボックスに `.fold.tool-group` の margin が上書きされてインデント設定が効かなかった問題を修正。
 - [TOOL] / [ACTIVITY] ヘッダー右側の件数サマリー（commands / thoughts / reads / edits / writes / tools）が表示されない問題を修正（空の hint 要素が生成されていなかった）。
+- セッションの LLM 命名が失敗する問題を修正: 推論モデル（`iceman-contributor-free` 等）が `reasoning_content` に出力枠を使い切り表題本文が空になっていたため、タイトル生成の `max_tokens` を 60 から 2048 に増加し、ストリームエラー内容も返すよう修正。
 - 完了済みのバックグラウンド実行／翻訳スレッドを適時回収し、終了時には実行中の翻訳リクエストをキャンセルしてデストラクタの長時間ブロックを防止。
 - コンテキスト要約中に完了したバックグラウンド処理の結果を、要約完了時に保留解除してセッション履歴へ反映するよう修正。
 - 実行中の処理を裏側へ切り離す **バックグラウンド** ボタンを追加（`agent.background`）:
