@@ -8,7 +8,12 @@
 
 ## 主な機能
 
-- **ネイティブ GUI（Win32 + WebView2）**：Web アセットをバイナリに埋め込んだ単体実行ファイル（`kantoku.exe`）で、**Providers / Sessions / Tasks**・**Chat**・**Resources / Graph / PTY** の 3 ペイン構成と、ウィンドウ位置・サイズの自動保存／復元を提供します。
+- **ネイティブ GUI（Win32 + WebView2）**：Web アセットをバイナリに埋め込んだ単体実行ファイル（`kantoku.exe`）で、**Providers / Sessions / Files**・**Chat**・**Resources / Graph / Docs / Viewer / PTY** の 3 ペイン構成と、ウィンドウ位置・サイズの自動保存／復元を提供します。
+- **セッショングループ**：セッションはプロジェクトではなく「グループ」としてまとめます（`＋ 新規グループ`）。ドラッグ＆ドロップまたはセッションメニューでグループ間を移動でき、グループメニューからピン留め・名前変更・統合・アーカイブ・グループ単位のファイル権限設定を利用できます。
+- **セッションの命名とコンテキスト要約**：セッションメニューから、そのセッション自身の Provider / Model と最初のメッセージを使って LLM に名前を付けさせたり、会話コンテキストを任意のタイミングで要約させたりできます。要約後はコンテキスト使用量表示も即時更新されます。
+- **ファイルツリー・Viewer・Docs**：遅延読み込みのファイルツリーで階層インデント表示、エクスプローラで表示／パスをコピーに対応し、テキスト・画像は右ペインの Viewer でプレビューできます。Docs タブでは Markdown ファイルを名前・更新日時・サイズ・フルパスのコンパクトな行で一覧表示します。
+- **セッションごとの独立実行と中断**：エージェント実行をセッション単位で管理し、複数セッションを並行実行できます。修正・中断は選択中セッションを対象にし、中断は次の LLM ターンを予約せず即座に停止します。
+- **多言語化とバージョン情報**：設定画面・右ペインのタブ・主要ナビゲーションを日本語／英語／スペイン語で表示します。テーマ切替は設定 → 表示に配置され、バージョンタブでアプリバージョンとサードパーティの著作権表示を確認できます。
 - **マルチプロバイダ対応 & 統合カタログ**：
   - `opencode`・`opencode-go`・`openai`・`anthropic` の組み込み定義（`predefined-ai-apis` / `config/builtin-providers.json`）に加え、外部の無料 AI プロバイダカタログ取り込みやモデル疎通確認に対応。
   - API キーはユーザーのプライベートフォルダ（`%USERPROFILE%\.kantoku\private\api_keys.json`）に保存して `key:<provider>` で参照します（`env:` / `cred:` 参照も利用可能）。このフォルダへのアクセスは全エージェントツールから常に拒否されます。
@@ -31,6 +36,21 @@
   - ファイル添付（`📎 Attach`）、入力ヒストリー（`🕘 History`）、`.kantoku/gui-state.json` による再起動時のセッション・画面状態復元
 - **CLI / TUI / MCP 連携**：
   - `kantoku-cli` で TUI、ワンショット実行（`-p`）、`supervise`、`--mode rpc`、`mcp <serve|list|enable|register>`、`skill <list|load>` を利用可能。
+
+## Git Worktree 連携
+
+Git リポジトリ内のフォルダからセッションを作成するとき、新規セッション画面の **「Git worktree を使う」** を有効にします（ワークスペースが Git リポジトリの場合は既定で ON。Git リポジトリでないフォルダでは通常セッションへフォールバックします）。
+
+- **ブランチと worktree の自動作成**：セッションごとに `<repo_root>/.worktrees/<session_id>` と一意な `wt/<session_id>` ブランチを作成します（衝突時はタイムスタンプ接尾辞を付与）。開始地点はリポジトリの現在のブランチ／HEAD です。
+- **親チェックアウトを汚さない**：`.worktrees/` を `.git/info/exclude` に追記し、メインの作業ツリーに未追跡ディレクトリが出ないようにします。
+- **セッションデータへの永続化**：セッションヘッダー JSON の `worktree` に `session_id`・`mode`（`worktree` / `standard`）・`repo_root`・`active_cwd`・`worktree_path`・`branch_name`・`base_branch`・`status`・`created_at` を保存します。
+- **作業ディレクトリの透過性**：エージェントのツール実行と PTY シェルは、セッションの `cwd`（worktree モードでは worktree パス、standard モードでは親リポジトリ）を使用します。
+- **状態表示**：チャットヘッダーに紐づくブランチ名と Dirty / Clean 状態を表示します。セッションメニューから worktree パス・ブランチ名のコピー、エクスプローラで表示、途中からの worktree 切り替え、通常リポジトリへの復帰、worktree の終了・クリーンアップを実行できます。
+- **セッション途中の切り替え**：standard → worktree では、親リポジトリの未コミット変更を stash して新しい worktree へ引き継ぎます。worktree → standard では、ベースブランチへのマージ、変更を親作業ツリーへ引き継ぐ、ブランチを残す、破棄から選択できます。セッション終了時は未コミット変更の扱い（コミット / stash / 破棄）を確認します。
+- **Windows を考慮した削除順序**：worktree ディレクトリを削除する前に、セッションの `cwd` と実行中の PTY を親リポジトリへ戻します。
+- **孤立 worktree の回収**：起動時に `.worktrees/` 配下でどのアクティブセッションにも紐づかない worktree を検出し、削除確認を表示します。
+- **RPC メソッド**：`worktree.detect`・`worktree.status`・`worktree.attach`・`worktree.detach`・`worktree.close`・`worktree.orphans`・`worktree.prune`。
+- Unity の `Library/` や `node_modules/` などをジャンクション共有／コピーする初期化フックは、現時点では意図的に未実装です。
 
 ## ソースからのビルド（Windows）
 

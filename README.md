@@ -8,7 +8,12 @@
 
 ## Features
 
-- **Native Desktop GUI & Embedded WebView2**: Single-binary desktop app (`kantoku.exe`) with a three-pane layout (**Providers / Sessions / Tasks**, **Chat**, **Resources / Graph / PTY**), no local HTTP server required, and automatic window size/position save & restore.
+- **Native Desktop GUI & Embedded WebView2**: Single-binary desktop app (`kantoku.exe`) with a three-pane layout (**Providers / Sessions / Files**, **Chat**, **Resources / Graph / Docs / Viewer / PTY**), no local HTTP server required, and automatic window size/position save & restore.
+- **Session Groups**: Sessions are organized under groups (`+ New Group`) instead of projects. Sessions can be moved between groups by drag-and-drop or the session menu; group menus support pin, rename, merge, archive, and per-group file permissions.
+- **Session Naming & Context Summary**: The session context menu can name a session with its own LLM (using that session's selected provider/model and summarizing its opening message) or summarize the conversation context on demand, immediately updating the context usage display.
+- **Files, Viewer & Docs**: A lazy filesystem tree shows folder depth, supports Show in Explorer / Copy path, and previews text/images in the right-pane Viewer; the Docs tab lists Markdown files in compact rows with name, modified time, size, and full path.
+- **Independent Session Runs & Interrupt**: Agent runs are tracked per session, so multiple sessions can work concurrently. Steering/cancel target the selected session, and Interrupt stops the active run immediately without scheduling another LLM turn.
+- **Localization & About**: Settings (`設定`), right-pane tabs, and major navigation labels are localized (English / Japanese / Spanish); theme selection lives in Settings → Display, and the Version tab shows the app version and third-party copyright notices.
 - **Multi-Provider LLM Support & Unified Catalog**:
   - Built-in support for `opencode`, `opencode-go`, `openai`, and `anthropic` (loaded via `predefined-ai-apis` / `config/builtin-providers.json`), plus external free-AI provider catalog import and model probing.
   - API keys are stored in the user's private folder (`%USERPROFILE%\.kantoku\private\api_keys.json`) and referenced as `key:<provider>` (`env:` / `cred:` references still work); every agent tool is always denied access to that folder.
@@ -31,6 +36,21 @@
   - File attachments (`📎 Attach`), input history (`🕘 History`), and full session/UI state restoration via `.kantoku/gui-state.json`.
 - **CLI, TUI & MCP Integration**:
   - `kantoku-cli` supports interactive TUI, single-prompt (`-p`), `supervise`, `--mode rpc`, `mcp <serve|list|enable|register>`, and `skill <list|load>`.
+
+## Git Worktree Integration
+
+When creating a session from a folder inside a Git repository, enable **Use a Git worktree** in the New Session dialog (checked by default when the workspace is a Git repository; non-Git folders fall back to a normal session).
+
+- **Automatic branch & worktree**: Each session gets `<repo_root>/.worktrees/<session_id>` on a unique `wt/<session_id>` branch (a timestamp suffix is added on collision), starting from the repository's current branch/HEAD.
+- **Clean parent checkout**: `.worktrees/` is appended to `.git/info/exclude` so the main checkout is not dirtied by worktrees.
+- **Persistent session data**: The binding is stored in the session header under `worktree` with `session_id`, `mode` (`worktree` / `standard`), `repo_root`, `active_cwd`, `worktree_path`, `branch_name`, `base_branch`, `status`, and `created_at`.
+- **Transparent working directory**: Agent tools and PTY shells run with the session's `cwd` (the worktree path in worktree mode, or the parent repository in standard mode).
+- **Live status**: The chat header displays the bound branch name and dirty/clean state; the session context menu can copy the worktree path/branch, reveal the folder in Explorer, switch an existing session into a worktree, return to standard mode, or close and clean up the worktree.
+- **Mid-session switching**: Switching standard → worktree stashes dirty parent changes and pops them into the new worktree. Returning worktree → standard supports merge into the base branch, carrying changes into the parent working tree, keeping the branch, or discarding; session-end cleanup asks how to handle uncommitted changes (commit / stash / discard).
+- **Windows-safe cleanup**: The session `cwd` and live PTYs are moved back to the parent repository before removing the worktree directory.
+- **Orphan recovery**: On startup, worktrees under `.worktrees/` that no active session owns are detected and can be pruned.
+- **RPC methods**: `worktree.detect`, `worktree.status`, `worktree.attach`, `worktree.detach`, `worktree.close`, `worktree.orphans`, `worktree.prune`.
+- Initialization hooks for linking/copying heavy folders (such as Unity `Library/` or `node_modules/`) are intentionally not included for now.
 
 ## Building from Source (Windows)
 
