@@ -1455,6 +1455,7 @@ export class ChatView {
     const hasContent = Boolean(
       progress && (progress.intent || progress.reason || steps.length > 0),
     );
+    const keepVisible = isNearBottom(this.timeline, 240);
     container.replaceChildren();
     container.hidden = !hasContent;
     if (!hasContent) return;
@@ -1513,6 +1514,11 @@ export class ChatView {
       container.append(
         h("div", { class: "chat-progress-note", text: progress.reason }),
       );
+    }
+    // The progress block expands the pending (Waiting for ...) box downward;
+    // keep it in view unless the operator deliberately scrolled away.
+    if (keepVisible) {
+      scrollToBottom(this.timeline);
     }
   }
 
