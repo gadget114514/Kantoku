@@ -705,15 +705,36 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
                   if (active != active_runs_.end() &&
                       active->second.control == control) {
                     active->second.partial_text += event.text;
+                    active->second.phase = "streaming";
                   }
                 }
                 params["text"] = event.text;
                 break;
               case agent::AgentEventType::ToolCall:
+                {
+                  std::lock_guard<std::mutex> guard(mutex_);
+                  const auto active = active_runs_.find(session_id);
+                  if (active != active_runs_.end() &&
+                      active->second.control == control) {
+                    active->second.phase = "tool";
+                    active->second.last_tool = event.name;
+                    active->second.last_arguments = event.detail;
+                  }
+                }
                 params["tool"] = event.name;
                 params["arguments"] = event.detail;
                 break;
               case agent::AgentEventType::ToolResult:
+                {
+                  std::lock_guard<std::mutex> guard(mutex_);
+                  const auto active = active_runs_.find(session_id);
+                  if (active != active_runs_.end() &&
+                      active->second.control == control) {
+                    active->second.phase = "thinking";
+                    active->second.last_tool = event.name;
+                    active->second.last_arguments.clear();
+                  }
+                }
                 params["tool"] = event.name;
                 params["detail"] = event.detail;
                 params["text"] = event.text;
@@ -724,6 +745,14 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
                 if (progress.is_discarded() || !progress.is_object()) {
                   progress = nlohmann::json::object(
                       {{"raw", event.detail}});
+                }
+                {
+                  std::lock_guard<std::mutex> guard(mutex_);
+                  const auto active = active_runs_.find(session_id);
+                  if (active != active_runs_.end() &&
+                      active->second.control == control) {
+                    active->second.progress = progress;
+                  }
                 }
                 params["progress"] = progress;
                 for (const char* key : {"action", "intent", "plan", "stepId",
@@ -755,6 +784,7 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
                   if (active != active_runs_.end() &&
                       active->second.control == control) {
                     active->second.partial_text.clear();
+                    active->second.phase = "thinking";
                   }
                 }
                 break;
@@ -1280,7 +1310,11 @@ nlohmann::json SessionAgentService::status() const {
   for (const auto& [session_id, run] : active_runs_) {
     active.push_back({{"sessionId", session_id},
                       {"runId", run.run_id},
-                      {"partialText", run.partial_text}});
+                      {"partialText", run.partial_text},
+                      {"phase", run.phase},
+                      {"lastTool", run.last_tool},
+                      {"lastArguments", run.last_arguments},
+                      {"progress", run.progress}});
     if (session_id == latest_active_session_) {
       primary_session = session_id;
       primary_run = run.run_id;

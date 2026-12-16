@@ -260,6 +260,8 @@ const backgroundedRunIds = new Set();
 const pendingTranslations = new Map();
 const earlyTranslationResults = new Map();
 const sessionProgressBySession = new Map();
+let resourcesRenderTimer = 0;
+let resourcesRenderLastAt = 0;
 const interruptPendingSessions = new Set();
 const interruptRequestedSessions = new Set();
 let queueing = false;
@@ -2138,7 +2140,20 @@ function renderResources() {
     graphNodes: state.graphNodes,
     memoryHits: state.memoryHits || [],
     skills: state.skills || [],
+    sessionProgress: sessionProgressBySession,
   });
+}
+
+// Refreshes the Workers list without rebuilding it on every streamed token.
+function scheduleResourcesRender() {
+  if (resourcesRenderTimer) return;
+  const elapsed = Date.now() - resourcesRenderLastAt;
+  const delay = Math.max(0, 120 - elapsed);
+  resourcesRenderTimer = window.setTimeout(() => {
+    resourcesRenderTimer = 0;
+    resourcesRenderLastAt = Date.now();
+    renderResources();
+  }, delay);
 }
 
 function renderGraph() {
@@ -2312,6 +2327,13 @@ function normalizeAgentStatus(status) {
       sessionId,
       runId: String(run?.runId || ""),
       partialText: String(run?.partialText || ""),
+      phase: String(run?.phase || ""),
+      lastTool: String(run?.lastTool || ""),
+      lastArguments: String(run?.lastArguments ?? ""),
+      progress:
+        run?.progress && typeof run.progress === "object"
+          ? run.progress
+          : null,
     });
   };
   if (Array.isArray(value.activeRuns)) {
@@ -2335,6 +2357,7 @@ function normalizeAgentStatus(status) {
 
 function applyAgentStatus(status) {
   state.agentStatus = normalizeAgentStatus(status);
+  scheduleResourcesRender();
 }
 
 function clearForegroundAgentRun(sessionId) {
@@ -2361,15 +2384,40 @@ function updateAgentRunFromEvent(type, sessionId, params = {}) {
   } else {
     let run = runs.find((item) => item.sessionId === sessionId);
     if (!run) {
-      run = { sessionId, runId: String(params.runId || ""), partialText: "" };
+      run = {
+        sessionId,
+        runId: String(params.runId || ""),
+        partialText: "",
+        phase: "starting",
+        lastTool: "",
+        lastArguments: "",
+        progress: null,
+      };
       runs.push(run);
     } else if (params.runId) {
       run.runId = String(params.runId);
     }
     if (type === "agent.text_delta") {
       run.partialText += String(params.text ?? "");
+      run.phase = "streaming";
     } else if (type === "agent.step_committed") {
       run.partialText = "";
+      run.phase = "thinking";
+    } else if (type === "agent.tool_call") {
+      run.phase = "tool";
+      run.lastTool = String(params.tool || "");
+      run.lastArguments = String(params.arguments ?? "");
+    } else if (type === "agent.tool_result") {
+      run.phase = "thinking";
+      run.lastTool = String(params.tool || run.lastTool || "");
+      run.lastArguments = "";
+    } else if (type === "agent.progress") {
+      const progress = params.progress || params;
+      if (progress && typeof progress === "object") {
+        run.progress = progress;
+      }
+    } else if (type === "agent.compaction") {
+      run.phase = "compacting";
     }
   }
   const primary = runs[runs.length - 1] || null;
@@ -9144,6 +9192,7 @@ function handleAgentEvent(params) {
     } else {
       refreshSessionsDebounced();
     }
+    scheduleResourcesRender();
     showToast(
       t("chat.background.done", "Background task completed ({id})").replace(
         "{id}",
@@ -9162,6 +9211,7 @@ function handleAgentEvent(params) {
   }
   if (type === "agent.done" || type.startsWith("agent.")) {
     updateAgentRunFromEvent(type, sessionId, params);
+    scheduleResourcesRender();
   }
   if (type === "agent.progress") {
     const targetSessionId = sessionId || state.activeSessionId;

@@ -4,6 +4,7 @@
 import { h, copyText, showToast } from "./dom.js";
 import { cacheRate, formatCost, formatTokens, percent, relativeTime, shortenPath, truncate } from "./format.js";
 import { t } from "./i18n.js";
+import { summarizeToolInput } from "./chat-model.js";
 
 function section(title, count, children, { open = true, className = "" } = {}) {
   return h(
@@ -54,6 +55,67 @@ function copyRow(label, value, { title = "" } = {}) {
   );
 }
 
+function workerProgressText(progress) {
+  if (!progress || typeof progress !== "object") return "";
+  const intent = String(progress.intent || "").trim();
+  const steps = Array.isArray(progress.plan) ? progress.plan : [];
+  const current = steps.find(
+    (step) => step && String(step.status || "") === "in_progress",
+  );
+  const stepTitle = String(current?.title || "").trim();
+  const stepReason = String(current?.reason || "").trim();
+  const parts = [];
+  if (intent) {
+    parts.push(`${t("resources.worker.intent", "Intent")}: ${intent}`);
+  }
+  if (stepTitle) {
+    parts.push(stepReason ? `${stepTitle} (${stepReason})` : stepTitle);
+  }
+  if (parts.length === 0 && progress.reason) {
+    parts.push(String(progress.reason).trim());
+  }
+  return parts.join(" · ");
+}
+
+function workerPhaseText(run) {
+  const phase = String(run?.phase || "");
+  if (phase === "compacting") {
+    return t("resources.worker.activity.compacting", "Compacting context…");
+  }
+  if (phase === "tool") {
+    const tool = String(run?.lastTool || "").trim();
+    if (tool) {
+      const summary = summarizeToolInput(run?.lastArguments ?? "", tool);
+      const label = t("resources.worker.activity.tool", "Running {tool}").replace(
+        "{tool}",
+        tool,
+      );
+      return summary ? `${label}: ${summary}` : label;
+    }
+    return t("resources.worker.activity.running", "Working…");
+  }
+  if (phase === "streaming" || String(run?.partialText || "").trim()) {
+    const label = t(
+      "resources.worker.activity.streaming",
+      "Generating response…",
+    );
+    const partial = String(run?.partialText || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    return partial ? `${label} ${truncate(partial, 60)}` : label;
+  }
+  if (phase === "thinking") {
+    return t(
+      "resources.worker.activity.thinking",
+      "Waiting for LLM response…",
+    );
+  }
+  if (phase === "starting") {
+    return t("resources.worker.activity.starting", "Starting…");
+  }
+  return t("resources.worker.activity.running", "Working…");
+}
+
 function usageRoles(usage) {
   const roles = usage && usage.byRole && typeof usage.byRole === "object" ? usage.byRole : {};
   return Object.entries(roles)
@@ -87,10 +149,13 @@ export class ResourcesView {
       graphNodes = [],
       memoryHits = [],
       skills = [],
+      sessionProgress = null,
     } = state;
 
     this.container.replaceChildren();
-    this.container.append(this.renderWorkers(sessions, agentStatus, graphNodes));
+    this.container.append(
+      this.renderWorkers(sessions, agentStatus, graphNodes, sessionProgress),
+    );
     this.container.append(this.renderMcp(mcp));
     this.container.append(this.renderSkills(skills));
     this.container.append(this.renderUsage(usage));
@@ -99,10 +164,11 @@ export class ResourcesView {
     this.container.append(this.renderMemory(tasks, memoryHits));
   }
 
-  renderWorkers(sessions, agentStatus, graphNodes) {
+  renderWorkers(sessions, agentStatus, graphNodes, sessionProgress) {
     const running = sessions.filter((item) => String(item.status) === "active");
     const runs = Number(agentStatus?.runs) || 0;
     const body = [];
+    let workerCount = 0;
     const activeRuns = Array.isArray(agentStatus?.activeRuns)
       ? agentStatus.activeRuns
       : agentStatus?.running
@@ -113,7 +179,45 @@ export class ResourcesView {
             },
           ]
         : [];
+    const sessionById = new Map(
+      sessions.map((item) => [String(item.sessionId || ""), item]),
+    );
+    const nodeById = new Map(
+      graphNodes.map((item) => [String(item.sessionId || ""), item]),
+    );
+    const activeRunSessionIds = new Set(
+      activeRuns.map((run) => String(run?.sessionId || "")).filter(Boolean),
+    );
     for (const run of activeRuns) {
+      const sessionId = String(run?.sessionId || "");
+      const session = sessionById.get(sessionId);
+      const node = nodeById.get(sessionId);
+      const title =
+        session?.purpose ||
+        session?.title ||
+        node?.purpose ||
+        sessionId ||
+        t("resources.worker.agentRun", "agent run");
+      const open = h("button", {
+        type: "button",
+        class: "worker-run-title",
+        text: title,
+        title: `${title}\n${sessionId}`,
+      });
+      if (this.onSelectSession && sessionId) {
+        open.addEventListener("click", () => this.onSelectSession(sessionId));
+      }
+      const progress =
+        sessionProgress && typeof sessionProgress.get === "function"
+          ? sessionProgress.get(sessionId)
+          : null;
+      const progressText = workerProgressText(progress || run.progress);
+      const phaseText = workerPhaseText(run);
+      const detailParts = [];
+      if (progressText) detailParts.push(progressText);
+      if (phaseText && phaseText !== progressText) detailParts.push(phaseText);
+      if (detailParts.length === 0 && sessionId) detailParts.push(sessionId);
+      const detailText = detailParts.join(" · ");
       const ptyJump = h("button", {
         type: "button",
         class: "small ghost pty-jump",
@@ -124,7 +228,7 @@ export class ResourcesView {
         if (this.onOpenPty) {
           this.onOpenPty({
             sessionId: run.sessionId || "",
-            purpose: run.runId || "agent run",
+            purpose: title || run.runId || "agent run",
           });
         }
       });
@@ -133,13 +237,37 @@ export class ResourcesView {
           "div",
           { class: "worker-row running" },
           h("span", { class: "status-dot running", text: "●" }),
-          h("span", { class: "worker-name", text: run.sessionId || t("resources.worker.agentRun", "agent run") }),
-          h("span", { class: "chip", text: run.runId || t("resources.worker.run", "run {id}").replace("{id}", String(runs)) }),
+          h(
+            "div",
+            { class: "worker-run-main" },
+            h(
+              "div",
+              { class: "worker-run-top" },
+              open,
+              h("span", {
+                class: "chip",
+                text:
+                  run.runId ||
+                  t("resources.worker.run", "run {id}").replace(
+                    "{id}",
+                    String(runs),
+                  ),
+                title: sessionId,
+              }),
+            ),
+            h("div", {
+              class: "worker-detail",
+              text: detailText,
+              title: detailText,
+            }),
+          ),
           ptyJump,
         ),
       );
+      workerCount += 1;
     }
     for (const session of running) {
+      if (activeRunSessionIds.has(String(session.sessionId || ""))) continue;
       const node = graphNodes.find((item) => item.sessionId === session.sessionId);
       const open = h(
         "button",
@@ -168,9 +296,10 @@ export class ResourcesView {
         if (this.onOpenPty) this.onOpenPty(session);
       });
       body.push(h("div", { class: "worker-row clickable" }, open, ptyJump));
+      workerCount += 1;
     }
     if (body.length === 0) body.push(empty(t("resources.workers.empty", "No workers running.")));
-    return section(t("resources.section.workers", "WORKERS"), running.length, body, { className: "workers" });
+    return section(t("resources.section.workers", "WORKERS"), workerCount, body, { className: "workers" });
   }
 
   renderMcp(mcp) {

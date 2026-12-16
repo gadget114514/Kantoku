@@ -279,6 +279,13 @@ class SessionAgentService final : public IAgentService {
     // Uncommitted assistant text of the current LLM step. Lets a reloaded page
     // resume the in-flight stream without duplicating persisted messages.
     std::string partial_text;
+    // Lightweight live state for the Workers panel: what the run is doing
+    // right now (starting / thinking / tool / streaming) and the latest tool
+    // or progress plan it reported.
+    std::string phase = "starting";
+    std::string last_tool;
+    std::string last_arguments;
+    nlohmann::json progress = nullptr;
     std::shared_ptr<RunControl> control;
     bool completed = false;
   };
