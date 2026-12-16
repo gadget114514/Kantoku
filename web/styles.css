@@ -1290,6 +1290,19 @@ button.tiny:hover {
   display: none;
 }
 
+.message-translation {
+  margin-top: 6px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--border-strong);
+}
+
+.message-translation-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 2px;
+}
+
 .message.role-tool {
   border-left-color: var(--warn);
 }
@@ -1690,7 +1703,6 @@ button.tiny:hover {
 
 /* The activity group's hint is a live counter breakdown, not a preview. */
 .fold.virtual-parent {
-  margin-left: var(--chat-tool-indent, 10px);
   font-size: var(--chat-min-font-size, 9px);
 }
 
@@ -4365,6 +4377,12 @@ button.solid.danger:hover:not(:disabled) {
   margin: 4px 0;
   border-color: var(--border);
   background: var(--panel);
+}
+
+/* The virtual [TOOL]/[ACTIVITY] parent is also a .fold.tool-group, whose
+   later margin shorthand would otherwise reset margin-left to 0. */
+.fold.tool-group.virtual-parent {
+  margin-left: var(--chat-tool-indent, 10px);
 }
 
 .tool-group-body {

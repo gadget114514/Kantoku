@@ -36,12 +36,17 @@ std::size_t size_arg(const nlohmann::json& arguments, const char* primary,
 
 }  // namespace
 
-nlohmann::json memory_query_parameters() {
+nlohmann::json memory_tool_parameters() {
   return nlohmann::json{
       {"type", "object"},
       {"properties",
        nlohmann::json{
-           {"text",
+           {"action",
+            nlohmann::json{
+                {"type", "string"},
+                {"enum", nlohmann::json::array({"query"})},
+                {"description", "Subcommand: query."}}},
+           {"query",
             nlohmann::json{{"type", "string"},
                            {"description", "Free-form keywords to search for"}}},
            {"taskId",
@@ -65,19 +70,30 @@ nlohmann::json memory_query_parameters() {
                 {"minimum", 1},
                 {"description", "Total byte budget across all fragments"}}},
        }},
+      {"required", nlohmann::json::array({"action"})},
       {"additionalProperties", false},
   };
 }
 
-ToolResult memory_query(recall::RecallService& service,
-                        const nlohmann::json& arguments) {
+ToolResult memory_tool(recall::RecallService& service,
+                       const nlohmann::json& arguments) {
   if (!arguments.is_object()) {
     return ToolResult::failure("arguments must be an object",
                                "invalid_arguments");
   }
+  const std::string action = string_arg(arguments, "action", nullptr);
+  if (action.empty()) {
+    return ToolResult::failure("memory requires action='query'",
+                               "invalid_arguments");
+  }
+  if (action != "query") {
+    return ToolResult::failure(
+        "unknown memory action: " + action + " (expected 'query')",
+        "invalid_arguments");
+  }
 
   recall::RecallQuery query;
-  query.text = string_arg(arguments, "text", "query");
+  query.text = string_arg(arguments, "query", "text");
   query.task_id = string_arg(arguments, "taskId", "task_id");
   query.job_id = string_arg(arguments, "jobId", "job_id");
   query.limit = size_arg(arguments, "limit", nullptr, query.limit);
@@ -88,7 +104,7 @@ ToolResult memory_query(recall::RecallService& service,
 
   if (query.text.empty() && query.task_id.empty() && query.job_id.empty()) {
     return ToolResult::failure(
-        "memory_query requires text, taskId, or jobId", "invalid_arguments");
+        "memory query requires query, taskId, or jobId", "invalid_arguments");
   }
 
   const recall::RecallResult result = service.search(query);
@@ -118,15 +134,15 @@ ToolResult memory_query(recall::RecallService& service,
   return ToolResult::success(output.dump());
 }
 
-ToolDefinition make_memory_query_tool(
+ToolDefinition make_memory_tool(
     std::shared_ptr<recall::RecallService> service) {
   ToolDefinition definition;
-  definition.name = "memory_query";
+  definition.name = "memory";
   definition.description =
-      "Search the external log/session store and return only the relevant "
-      "fragments (with surrounding lines and a byte budget) instead of "
-      "dumping full history.";
-  definition.parameters = memory_query_parameters();
+      "Search the external log/session store with action='query' and return "
+      "only the relevant fragments (with surrounding lines and a byte "
+      "budget) instead of dumping full history.";
+  definition.parameters = memory_tool_parameters();
   definition.handler = [service](const nlohmann::json& arguments,
                                  const ToolContext& context) {
     (void)context;
@@ -134,17 +150,17 @@ ToolDefinition make_memory_query_tool(
       return ToolResult::failure("recall service unavailable",
                                  "tool_unavailable");
     }
-    return memory_query(*service, arguments);
+    return memory_tool(*service, arguments);
   };
   return definition;
 }
 
-void register_memory_query(ToolRegistry& registry,
-                           std::shared_ptr<recall::RecallService> service) {
+void register_memory_tool(ToolRegistry& registry,
+                          std::shared_ptr<recall::RecallService> service) {
   if (service == nullptr) {
     return;
   }
-  registry.add(make_memory_query_tool(std::move(service)));
+  registry.add(make_memory_tool(std::move(service)));
 }
 
 }  // namespace kantoku::tools

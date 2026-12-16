@@ -62,7 +62,7 @@ constexpr const char* kDesignJson = R"json({
     "include_tool_summary": true
   },
   "tools": {
-    "allow": ["read", "memory_query", "skill_load", "mcp", "bash", "write",
+    "allow": ["read", "memory", "skill_load", "mcp", "bash", "write",
               "edit", "session", "comfyui"],
     "deny": []
   },

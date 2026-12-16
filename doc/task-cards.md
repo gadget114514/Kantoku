@@ -148,7 +148,7 @@ Depends on: 100-4, 101-1, 101-2
   - `SUPERVISOR BRIEF` 生成器を実装する（Open Task・稼働中 Worker・現在の隔離レベル・Escalation・Triage・Supervisor+Worker 合算 Usage を 300〜600 tokens 以内に圧縮し、毎ターン＆`--resume` 時に Ephemeral 注入）。
   - イベント駆動 `supervise` ループを実装する（並列投入 → 待機中は LLM 呼び出しゼロ → 完了/失敗/Escalation/Triage 到着で自動起床 → 全 Task 終端で停止）。
   - ツール単位の `allow` / `confirm` / `deny` ポリシーエンジンと承認待ちイベントを実装する。
-  - `exec` / `task_manage` / `dispatch` / `resolve` / `memory_query` の Supervisor 組み込みツールとエラー正規化（`error_class`, `next_actions`）を接続する。
+  - `exec` / `task_manage` / `dispatch` / `resolve` / `memory` の Supervisor 組み込みツールとエラー正規化（`error_class`, `next_actions`）を接続する。
   - **Supervisor の Worker 化防止ガード**（設計書 8.3 節）を実装する: `write`/`edit` ツールを持たず、`exec` に短時間タイムアウト上限（既定 15 秒）・書き込み／破壊／ビルド系コマンド拒否（`supervisor_boundary_violation` で `dispatch` へ誘導）・連続 `read`/`exec` 回数上限を適用する。
   - 「一手ずつ」プロトコルをハーネス側で強制する（設計書 3.5/3.6 節）: 応答の厳格パース、1 ターン 1 アクション検証（複数アクション・スキーマ不一致・空応答の検出）、修正要求の自動再プロンプト（最大 1〜2 回、超過で Escalation）、最大ターン数・連続同一アクション・予算上限によるループ停止。
   - Worker の生出力は Supervisor に直接渡さず、射影・要約した結果のみを次ターンへフィードバックする。
@@ -176,7 +176,7 @@ Depends on: 101-2
 - **目的**: Supervisor の窓には要約だけを置き、Worker の生出力・過去履歴は外部ストアから関連断片だけを検索して渡す（設計書 4.6 節）。
 - **作業**:
   - `<data-dir>/logs/` と Session 履歴を対象に、軽量なキーワード／BM25 インデックス（増分更新）を実装する。
-  - `memory_query`（または専用 `recall`）ツールから、Task ID・ジョブ ID・キーワードで断片（前後行付き・上限バイト付き）を取り出せるようにする。
+  - `memory`（または専用 `recall`）ツールから、Task ID・ジョブ ID・キーワードで断片（前後行付き・上限バイト付き）を取り出せるようにする。
   - 埋め込み検索（ローカル埋め込みモデル）を後から差し替えられるよう、検索バックエンドをインターフェース化する。
 - **触ってよいファイル**: `src/core/recall/**`, `src/core/tools/**`, `tests/test_recall*.cpp`, `CMakeLists.txt`
 - **完了条件**: 大量ログに対し、関連断片だけが上限内で返り、全文がコンテキストに入らないことを単体テストで確認できる。

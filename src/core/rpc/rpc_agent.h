@@ -135,6 +135,36 @@ class IAgentService {
     }
     return {};
   }
+  // Translates chat text into the requested language using the configured
+  // provider/model (or per-session override in `options`).
+  virtual std::string translate_text(const std::string& text,
+                                     const std::string& target_language,
+                                     const SessionTitleOptions& options,
+                                     std::string* error) {
+    (void)text;
+    (void)target_language;
+    (void)options;
+    if (error != nullptr) {
+      *error = "chat translation is not supported by this runtime";
+    }
+    return {};
+  }
+  // Starts an asynchronous translation and returns its id immediately.
+  // Completion is reported through `on_event` as `session.translation_done`
+  // or `session.translation_failed`.
+  virtual std::string translate_text_async(
+      const std::string& text, const std::string& target_language,
+      const SessionTitleOptions& options, const RpcEventSink& on_event,
+      std::string* error) {
+    (void)text;
+    (void)target_language;
+    (void)options;
+    (void)on_event;
+    if (error != nullptr) {
+      *error = "async chat translation is not supported by this runtime";
+    }
+    return {};
+  }
   // Summarizes the session context on demand and persists a compaction entry.
   virtual nlohmann::json summarize_context(const std::string& session_id,
                                            std::string* error) {
@@ -193,6 +223,15 @@ class SessionAgentService final : public IAgentService {
   std::string suggest_session_title(const std::string& content,
                                     const SessionTitleOptions& options,
                                     std::string* error) override;
+  std::string translate_text(const std::string& text,
+                             const std::string& target_language,
+                             const SessionTitleOptions& options,
+                             std::string* error) override;
+  std::string translate_text_async(const std::string& text,
+                                   const std::string& target_language,
+                                   const SessionTitleOptions& options,
+                                   const RpcEventSink& on_event,
+                                   std::string* error) override;
   nlohmann::json summarize_context(const std::string& session_id,
                                    std::string* error) override;
 
@@ -207,6 +246,9 @@ class SessionAgentService final : public IAgentService {
                                  const nlohmann::json& payload);
   void append_background_notification(const std::string& parent_session_id,
                                       const nlohmann::json& item);
+  bool resolve_text_llm(const SessionTitleOptions& options,
+                        std::shared_ptr<llm::ILlmProvider>* provider,
+                        std::string* model, std::string* error);
 
   SessionAgentServiceOptions options_;
   struct RunControl {
@@ -238,6 +280,9 @@ class SessionAgentService final : public IAgentService {
       pending_background_notifications_;
   std::mutex background_threads_mutex_;
   std::vector<std::thread> background_threads_;
+  std::mutex translation_threads_mutex_;
+  std::vector<std::thread> translation_threads_;
+  int translation_seq_ = 0;
   std::mutex background_file_mutex_;
   int background_seq_ = 0;
   // Sessions with an in-flight summarize_context() call. Kept separate from

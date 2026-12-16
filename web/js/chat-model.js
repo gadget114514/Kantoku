@@ -384,7 +384,7 @@ export function summarizeToolInput(input, toolName = "") {
     if (action && target) return truncate(`${action} ${target}`, 120);
     if (action) return truncate(action, 120);
   }
-  if (["memory_query", "query", "search", "skill_load", "skill"].includes(name)) {
+  if (["memory", "query", "search", "skill_load", "skill"].includes(name)) {
     const query = pick("query", "text", "q", "pattern", "name", "skill");
     if (query) return truncate(query, 120);
   }

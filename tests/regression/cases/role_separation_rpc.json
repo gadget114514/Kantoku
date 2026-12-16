@@ -131,7 +131,7 @@
           "label": "Reviewer",
           "extends": "design",
           "tools": {
-            "allow": ["read", "memory_query"],
+            "allow": ["read", "memory"],
             "deny": ["write", "edit", "bash"]
           },
           "permissions": {

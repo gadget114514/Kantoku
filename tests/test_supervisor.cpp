@@ -836,7 +836,7 @@ void test_supervisor_tools() {
   CHECK(tools.find("task_manage") != nullptr);
   CHECK(tools.find("dispatch") != nullptr);
   CHECK(tools.find("resolve") != nullptr);
-  CHECK(tools.find("memory_query") != nullptr);
+  CHECK(tools.find("memory") != nullptr);
   CHECK(tools.find("session_manage") != nullptr);
   CHECK(tools.find("write") == nullptr);
   CHECK(tools.find("edit") == nullptr);
@@ -874,7 +874,13 @@ void test_supervisor_tools() {
   CHECK(!missing.ok);
   CHECK_EQ(missing.error_class, std::string("invalid_arguments"));
 
-  const auto memory = tools.invoke("memory_query", {{"query", "auth"}}, context);
+  const auto memory_missing_action =
+      tools.invoke("memory", {{"query", "auth"}}, context);
+  CHECK(!memory_missing_action.ok);
+  CHECK_EQ(memory_missing_action.error_class, std::string("invalid_arguments"));
+
+  const auto memory = tools.invoke(
+      "memory", {{"action", "query"}, {"query", "auth"}}, context);
   CHECK(!memory.ok);
   CHECK_EQ(memory.error_class, std::string("memory_unavailable"));
 }

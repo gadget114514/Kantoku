@@ -124,7 +124,7 @@ constexpr CanonicalTool kCanonicalTools[] = {
     {"mcp",
      "manage MCP servers with action 'list' | 'enable' | 'disable' | "
      "'register'."},
-    {"memory_query", "search workspace logs and session history."},
+    {"memory", "search workspace logs and session history with action 'query'."},
     {"skill_load", "load a skill's full instructions by name."},
     {"session",
      "publish session output to the graph with action 'publish'."},
@@ -183,8 +183,8 @@ std::string render_tool_summary(const tools::ToolRegistry& registry) {
     entries.emplace_back(tools[index].name, std::move(description));
   }
 
-  static constexpr const char* kCoreNames[] = {"read",  "write",       "edit",
-                                               "bash",  "mcp",         "memory_query"};
+  static constexpr const char* kCoreNames[] = {"read",  "write",  "edit",
+                                               "bash",  "mcp",    "memory"};
   bool core_set = entries.size() == 6;
   if (core_set) {
     for (const char* name : kCoreNames) {

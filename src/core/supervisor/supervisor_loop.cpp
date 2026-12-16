@@ -98,7 +98,7 @@ const char* kDefaultSystemPrompt =
     "Every turn you receive a compact SUPERVISOR BRIEF with the current tasks, "
     "running workers, escalations, triage and usage.\n"
     "Return EXACTLY ONE action per turn:\n"
-    "- a single tool call: exec, task_manage, dispatch, resolve, memory_query "
+    "- a single tool call: exec, task_manage, dispatch, resolve, memory "
     "or session_manage, or\n"
     "- a final text report (no tool call) when the work is done or blocked.\n"
     "Rules enforced by the harness:\n"

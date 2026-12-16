@@ -36,7 +36,7 @@ struct ProtocolViolation {
 struct ProtocolSchema {
   std::vector<std::string> allowed_tools = {
       "exec",         "task_manage",   "dispatch",
-      "resolve",      "memory_query",  "session_manage",
+      "resolve",      "memory",        "session_manage",
   };
   std::vector<std::string> forbidden_tools = {"write", "edit", "patch"};
   std::string dispatch_tool = "dispatch";

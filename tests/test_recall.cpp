@@ -245,7 +245,7 @@ void test_swappable_backend() {
   }
 }
 
-void test_memory_query_tool() {
+void test_memory_tool() {
   const fs::path root = fresh_root("tool");
   std::string raw;
   for (int i = 0; i < 500; ++i) {
@@ -265,10 +265,11 @@ void test_memory_query_tool() {
   service->refresh();
 
   kantoku::tools::ToolRegistry registry;
-  kantoku::tools::register_memory_query(registry, service);
+  kantoku::tools::register_memory_tool(registry, service);
 
   CHECK_EQ(registry.size(), std::size_t{1});
-  CHECK(registry.find("memory_query") != nullptr);
+  CHECK(registry.find("memory") != nullptr);
+  CHECK(registry.find("memory_query") == nullptr);
   CHECK(registry.find("missing") == nullptr);
 
   kantoku::tools::ToolContext context;
@@ -276,8 +277,9 @@ void test_memory_query_tool() {
   context.data_dir = root;
 
   const kantoku::tools::ToolResult result = registry.invoke(
-      "memory_query",
-      nlohmann::json{{"text", "assertion failed"},
+      "memory",
+      nlohmann::json{{"action", "query"},
+                     {"query", "assertion failed"},
                      {"taskId", "T-42"},
                      {"maxBytes", 128},
                      {"limit", 2}},
@@ -289,8 +291,19 @@ void test_memory_query_tool() {
   CHECK(output.at("fragments").front().at("text").get<std::string>().find(
             "assertion failed") != std::string::npos);
 
+  const kantoku::tools::ToolResult missing_action =
+      registry.invoke("memory", nlohmann::json{{"query", "auth"}}, context);
+  CHECK(!missing_action.ok);
+  CHECK_EQ(missing_action.error_class, std::string("invalid_arguments"));
+
+  const kantoku::tools::ToolResult unknown_action = registry.invoke(
+      "memory", nlohmann::json{{"action", "stats"}}, context);
+  CHECK(!unknown_action.ok);
+  CHECK_EQ(unknown_action.error_class, std::string("invalid_arguments"));
+
   const kantoku::tools::ToolResult missing =
-      registry.invoke("memory_query", nlohmann::json{{"maxBytes", 100}},
+      registry.invoke("memory", nlohmann::json{{"action", "query"},
+                                              {"maxBytes", 100}},
                       context);
   CHECK(!missing.ok);
   CHECK(!missing.error.empty());
@@ -313,7 +326,7 @@ void run_tests() {
   test_incremental_indexing();
   test_session_history_task_lookup();
   test_swappable_backend();
-  test_memory_query_tool();
+  test_memory_tool();
   test_truncate_utf8_is_safe();
 }
 

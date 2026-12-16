@@ -1114,8 +1114,8 @@ std::unique_ptr<GuiRuntime> build_gui_runtime(
   runtime->recall =
       std::make_shared<kantoku::recall::RecallService>(data_dir);
   runtime->recall->refresh();
-  kantoku::tools::register_memory_query(runtime->tool_registry,
-                                        runtime->recall);
+  kantoku::tools::register_memory_tool(runtime->tool_registry,
+                                       runtime->recall);
 
   runtime->options.workspace = workspace;
   runtime->options.data_dir = data_dir;

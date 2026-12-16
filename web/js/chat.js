@@ -174,6 +174,7 @@ export class ChatView {
     providerLabel = null,
     modelLabel = null,
     hideRepeatedHeaders = false,
+    onTranslateMessage = null,
   } = {}) {
     this.timeline = timeline;
     this.onBranch = onBranch;
@@ -187,6 +188,8 @@ export class ChatView {
     this.providerLabel = providerLabel;
     this.modelLabel = modelLabel;
     this.hideRepeatedHeaders = Boolean(hideRepeatedHeaders);
+    this.onTranslateMessage = onTranslateMessage;
+    this.translatableTextByArticle = new WeakMap();
     this.sessionId = "";
     this.header = null;
     this.stream = null;
@@ -256,6 +259,11 @@ export class ChatView {
       this.onPrune(pruneButton.dataset.prune);
       return;
     }
+    const translateButton = event.target.closest("button[data-translate]");
+    if (translateButton) {
+      this.translateMessageArticle(translateButton);
+      return;
+    }
     const copyMessage = event.target.closest("button[data-copy-message]");
     if (copyMessage) {
       const article = copyMessage.closest(".message");
@@ -263,6 +271,55 @@ export class ChatView {
       copyText(text).then((ok) => {
         if (ok) showToast(t("chat.messageCopied", "Message copied"));
       });
+    }
+  }
+
+  async translateMessageArticle(button) {
+    if (!button || button.disabled || !this.onTranslateMessage) return;
+    const article = button.closest("article.message");
+    if (!article) return;
+    const text = String(this.translatableTextByArticle.get(article) || "").trim();
+    if (!text) return;
+    button.disabled = true;
+    const originalLabel = button.textContent;
+    button.textContent = t("chat.translating", "Translating…");
+    try {
+      const translation = String(
+        (await this.onTranslateMessage({ text, article })) || "",
+      ).trim();
+      if (!translation) {
+        throw new Error(
+          t("chat.translation.empty", "The LLM returned an empty translation"),
+        );
+      }
+      const body = article.querySelector(":scope > .message-body");
+      if (!body) return;
+      let block = body.querySelector(":scope > .message-translation");
+      if (!block) {
+        block = h("div", { class: "message-translation" });
+        body.append(block);
+      }
+      block.replaceChildren(
+        h(
+          "div",
+          { class: "message-translation-head" },
+          h("span", {
+            class: "chip",
+            text: t("chat.translation.label", "Translation"),
+          }),
+        ),
+        h("div", {
+          class: "md reply-body",
+          html: renderMarkdown(translation),
+        }),
+      );
+      block.scrollIntoView?.({ block: "nearest" });
+      showToast(t("chat.translation.done", "Translation appended"));
+    } catch (error) {
+      showToast(error?.message || String(error), { kind: "error" });
+    } finally {
+      button.disabled = false;
+      button.textContent = originalLabel;
     }
   }
 
@@ -558,7 +615,7 @@ export class ChatView {
     if (["bash", "exec", "shell", "command", "cmd", "powershell", "run"].includes(base)) {
       return "commands";
     }
-    if (["read", "memory_query", "search", "grep", "glob", "ls", "list", "list_dir", "fetch"].includes(base)) {
+    if (["read", "memory", "search", "grep", "glob", "ls", "list", "list_dir", "fetch"].includes(base)) {
       return "reads";
     }
     if (["edit", "patch", "apply_patch", "replace"].includes(base)) {
@@ -988,6 +1045,17 @@ export class ChatView {
         : "";
     const modelChip = rawModel ? (provider ? `${provider}/${rawModel}` : rawModel) : "";
     const isPrompt = model.category === "prompt";
+    const translatableText =
+      model.role === "assistant" && !isPrompt
+        ? (model.blocks || [])
+            .filter((block) => block.type === "text")
+            .map((block) => String(block.text || ""))
+            .join("\n\n")
+            .trim()
+        : "";
+    if (translatableText) {
+      this.translatableTextByArticle.set(article, translatableText);
+    }
     const canCollapse = model.role === "user" || model.role === "assistant";
     const collapseBtn = canCollapse
       ? h("button", {
@@ -1033,6 +1101,18 @@ export class ChatView {
       h(
         "span",
         { class: "message-actions" },
+          translatableText
+            ? h("button", {
+                type: "button",
+                class: "tiny",
+                "data-translate": "",
+                title: t(
+                  "chat.action.translate.title",
+                  "Translate this message with the LLM and append it to the same box",
+                ),
+                text: t("chat.action.translate", "Translate"),
+              })
+            : null,
           model.id
             ? h("button", {
                 type: "button",

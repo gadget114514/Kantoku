@@ -170,7 +170,7 @@ int run_rpc_mode(const std::string& data_dir_arg,
 
   auto recall = std::make_shared<recall::RecallService>(data_dir);
   recall->refresh();
-  tools::register_memory_query(tool_registry, recall);
+  tools::register_memory_tool(tool_registry, recall);
 
   // --- Dispatcher ---------------------------------------------------------
   rpc::RpcDispatcherOptions options;

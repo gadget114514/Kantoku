@@ -240,6 +240,13 @@ SessionAgentService::~SessionAgentService() {
     std::lock_guard<std::mutex> guard(background_threads_mutex_);
     threads.swap(background_threads_);
   }
+  {
+    std::lock_guard<std::mutex> guard(translation_threads_mutex_);
+    for (auto& thread : translation_threads_) {
+      threads.push_back(std::move(thread));
+    }
+    translation_threads_.clear();
+  }
   for (auto& thread : threads) {
     if (thread.joinable()) {
       thread.join();
@@ -1317,16 +1324,13 @@ nlohmann::json SessionAgentService::summarize_context(
           {"firstKeptEntryId", outcome.first_kept_entry_id}};
 }
 
-std::string SessionAgentService::suggest_session_title(
-    const std::string& content, const SessionTitleOptions& options,
+bool SessionAgentService::resolve_text_llm(
+    const SessionTitleOptions& options,
+    std::shared_ptr<llm::ILlmProvider>* provider_out, std::string* model_out,
     std::string* error) {
   std::string local_error;
   std::string* target_error = error == nullptr ? &local_error : error;
   target_error->clear();
-  if (content.empty()) {
-    *target_error = "session has no conversation content to name";
-    return {};
-  }
   std::shared_ptr<llm::ILlmProvider> provider;
   agent::AgentConfig config;
   {
@@ -1339,7 +1343,7 @@ std::string SessionAgentService::suggest_session_title(
       !options.provider_headers.empty() || options.clear_api_key) {
     if (options_.http == nullptr) {
       *target_error = "HTTP client is not configured for provider override";
-      return {};
+      return false;
     }
     if (!options.provider.empty()) {
       agent::apply_provider_override(config, options.provider, false,
@@ -1368,13 +1372,13 @@ std::string SessionAgentService::suggest_session_title(
     if (created == nullptr) {
       *target_error =
           "unable to create provider (check provider and API key reference)";
-      return {};
+      return false;
     }
     provider = std::shared_ptr<llm::ILlmProvider>(std::move(created));
   }
   if (provider == nullptr) {
-    *target_error = "no LLM provider configured for session naming";
-    return {};
+    *target_error = "no LLM provider configured for text generation";
+    return false;
   }
   std::string model = options.model;
   if (model == "default") {
@@ -1388,6 +1392,26 @@ std::string SessionAgentService::suggest_session_title(
   }
   if (model.empty()) {
     model = config.roles.default_model;
+  }
+  if (provider_out != nullptr) *provider_out = std::move(provider);
+  if (model_out != nullptr) *model_out = std::move(model);
+  return true;
+}
+
+std::string SessionAgentService::suggest_session_title(
+    const std::string& content, const SessionTitleOptions& options,
+    std::string* error) {
+  std::string local_error;
+  std::string* target_error = error == nullptr ? &local_error : error;
+  target_error->clear();
+  if (content.empty()) {
+    *target_error = "session has no conversation content to name";
+    return {};
+  }
+  std::shared_ptr<llm::ILlmProvider> provider;
+  std::string model;
+  if (!resolve_text_llm(options, &provider, &model, target_error)) {
+    return {};
   }
   try {
     const std::string title = generate_session_title(
@@ -1404,6 +1428,135 @@ std::string SessionAgentService::suggest_session_title(
     *target_error = exception.what();
     return {};
   }
+}
+
+std::string SessionAgentService::translate_text(
+    const std::string& text, const std::string& target_language,
+    const SessionTitleOptions& options, std::string* error) {
+  std::string local_error;
+  std::string* target_error = error == nullptr ? &local_error : error;
+  target_error->clear();
+  if (text.empty()) {
+    *target_error = "translation text is empty";
+    return {};
+  }
+  std::string target = target_language;
+  std::string lower;
+  for (const char ch : target) {
+    lower.push_back(static_cast<char>(
+        std::tolower(static_cast<unsigned char>(ch))));
+  }
+  if (lower == "ja" || lower == "japanese" || target == "日本語") {
+    target = "Japanese";
+  } else if (lower == "en" || lower == "english" || target == "English") {
+    target = "English";
+  } else if (lower == "es" || lower == "spanish" || target == "Español" ||
+             target == "Spanish") {
+    target = "Spanish";
+  } else if (lower == "zh" || lower == "chinese" || target == "中文") {
+    target = "Chinese";
+  } else if (lower == "ko" || lower == "korean" || target == "한국어") {
+    target = "Korean";
+  } else if (lower == "fr" || lower == "french" || target == "Français") {
+    target = "French";
+  } else if (lower == "de" || lower == "german" || target == "Deutsch") {
+    target = "German";
+  } else if (target.empty()) {
+    target = "Japanese";
+  }
+  std::shared_ptr<llm::ILlmProvider> provider;
+  std::string model;
+  if (!resolve_text_llm(options, &provider, &model, target_error)) {
+    return {};
+  }
+  try {
+    llm::LlmRequest request;
+    request.model = model;
+    request.system =
+        "You translate chat messages between languages. Preserve Markdown "
+        "formatting, code blocks, inline code, URLs, lists, and technical "
+        "identifiers. Reply with only the translated text, without preamble "
+        "or quotes.";
+    request.temperature = 0.0;
+    request.max_tokens = 4096;
+    llm::LlmMessage message;
+    message.role = "user";
+    message.content = "Translate the following message into " + target +
+                      ":\n\n" + text;
+    request.messages.push_back(std::move(message));
+    std::string translated;
+    provider->stream(
+        request,
+        [&translated](const llm::LlmEvent& event) {
+          if (event.type == llm::LlmEventType::TextDelta) {
+            translated += event.text;
+          }
+        },
+        []() { return false; });
+    const auto first = translated.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+      *target_error = "LLM returned an empty translation";
+      return {};
+    }
+    const auto last = translated.find_last_not_of(" \t\r\n");
+    translated = translated.substr(first, last - first + 1);
+    return translated;
+  } catch (const std::exception& exception) {
+    *target_error = exception.what();
+    return {};
+  }
+}
+
+std::string SessionAgentService::translate_text_async(
+    const std::string& text, const std::string& target_language,
+    const SessionTitleOptions& options, const RpcEventSink& on_event,
+    std::string* error) {
+  std::string local_error;
+  std::string* target_error = error == nullptr ? &local_error : error;
+  target_error->clear();
+  if (text.empty()) {
+    *target_error = "translation text is empty";
+    return {};
+  }
+  std::string translation_id;
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    translation_id = "tr-" + std::to_string(++translation_seq_);
+  }
+  RpcEventSink sink = on_event;
+  std::thread worker([this, translation_id, text, target_language, options,
+                      sink = std::move(sink)]() mutable {
+    std::string worker_error;
+    std::string translated;
+    try {
+      translated = translate_text(text, target_language, options, &worker_error);
+    } catch (const std::exception& exception) {
+      worker_error = exception.what();
+    } catch (...) {
+      worker_error = "translation failed with an unknown exception";
+    }
+    if (!sink) {
+      return;
+    }
+    if (translated.empty()) {
+      sink("session.translation_failed",
+           {{"translationId", translation_id},
+            {"error", worker_error.empty() ? "failed to translate text"
+                                           : worker_error},
+            {"targetLanguage", target_language}});
+    } else {
+      sink("session.translation_done",
+           {{"translationId", translation_id},
+            {"translation", translated},
+            {"text", translated},
+            {"targetLanguage", target_language}});
+    }
+  });
+  {
+    std::lock_guard<std::mutex> guard(translation_threads_mutex_);
+    translation_threads_.push_back(std::move(worker));
+  }
+  return translation_id;
 }
 
 }  // namespace kantoku::rpc

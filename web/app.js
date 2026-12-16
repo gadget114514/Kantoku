@@ -70,12 +70,23 @@ const CHAT_USER_INDENT_KEY = "kantoku.chat.userIndent.v1";
 const CHAT_SUPERVISOR_INDENT_KEY = "kantoku.chat.supervisorIndent.v1";
 const CHAT_TOOL_INDENT_KEY = "kantoku.chat.toolIndent.v1";
 const CHAT_HIDE_REPEATED_HEADERS_KEY = "kantoku.chat.hideRepeatedHeaders.v1";
+const CHAT_TRANSLATION_LANGUAGE_KEY = "kantoku.chat.translationLanguage.v1";
 const DEFAULT_CHAT_FONT_SIZE = 13;
 const DEFAULT_CHAT_LINE_HEIGHT = 1.3;
 const DEFAULT_CHAT_USER_INDENT = 0;
 const DEFAULT_CHAT_SUPERVISOR_INDENT = 10;
 const DEFAULT_CHAT_TOOL_INDENT = 10;
 const DEFAULT_CHAT_HIDE_REPEATED_HEADERS = true;
+const DEFAULT_CHAT_TRANSLATION_LANGUAGE = "ja";
+const TRANSLATION_LANGUAGE_OPTIONS = [
+  { value: "ja", label: "日本語" },
+  { value: "en", label: "English" },
+  { value: "es", label: "Español" },
+  { value: "zh", label: "中文" },
+  { value: "ko", label: "한국어" },
+  { value: "fr", label: "Français" },
+  { value: "de", label: "Deutsch" },
+];
 const MAX_TURNS_KEY = "kantoku.agent.maxTurns.v1";
 
 const $ = (id) => document.getElementById(id);
@@ -93,6 +104,7 @@ function loadChatDisplaySettings() {
   let supervisorIndent = DEFAULT_CHAT_SUPERVISOR_INDENT;
   let toolIndent = DEFAULT_CHAT_TOOL_INDENT;
   let hideRepeatedHeaders = DEFAULT_CHAT_HIDE_REPEATED_HEADERS;
+  let translationLanguage = DEFAULT_CHAT_TRANSLATION_LANGUAGE;
   const loadIndent = (key, fallback) => {
     const raw = localStorage.getItem(key);
     if (raw === null || raw.trim() === "") return fallback;
@@ -122,6 +134,16 @@ function loadChatDisplaySettings() {
     } else if (storedHideRepeated === "true" || storedHideRepeated === "1") {
       hideRepeatedHeaders = true;
     }
+    const storedTranslationLanguage = localStorage.getItem(
+      CHAT_TRANSLATION_LANGUAGE_KEY,
+    );
+    if (
+      TRANSLATION_LANGUAGE_OPTIONS.some(
+        (option) => option.value === storedTranslationLanguage,
+      )
+    ) {
+      translationLanguage = storedTranslationLanguage;
+    }
   } catch {
     // Storage unavailable; keep defaults.
   }
@@ -132,6 +154,7 @@ function loadChatDisplaySettings() {
     supervisorIndent,
     toolIndent,
     hideRepeatedHeaders,
+    translationLanguage,
   };
 }
 
@@ -160,6 +183,10 @@ function saveChatDisplaySettings(settings) {
     localStorage.setItem(
       CHAT_HIDE_REPEATED_HEADERS_KEY,
       settings.hideRepeatedHeaders ? "true" : "false",
+    );
+    localStorage.setItem(
+      CHAT_TRANSLATION_LANGUAGE_KEY,
+      String(settings.translationLanguage || DEFAULT_CHAT_TRANSLATION_LANGUAGE),
     );
   } catch {
     // Storage unavailable; the setting still applies for this session.
@@ -230,6 +257,8 @@ const sendingSessions = new Set();
 const foregroundRunTokens = new Map();
 const backgroundingSessions = new Set();
 const backgroundedRunIds = new Set();
+const pendingTranslations = new Map();
+const earlyTranslationResults = new Map();
 const interruptPendingSessions = new Set();
 const interruptRequestedSessions = new Set();
 let queueing = false;
@@ -2731,6 +2760,89 @@ function renameSessionDialog(session) {
         ),
       );
     },
+  });
+}
+
+function settleTranslationEvent(params = {}) {
+  const translationId = String(
+    params.translationId || params.translation_id || "",
+  );
+  if (!translationId) return;
+  const failed = String(params.type || "") === "session.translation_failed";
+  const result = failed
+    ? {
+        ok: false,
+        error: String(
+          params.error || t("chat.translation.failed", "Translation failed"),
+        ),
+      }
+    : {
+        ok: true,
+        translation: String(params.translation || params.text || ""),
+      };
+  const pending = pendingTranslations.get(translationId);
+  if (!pending) {
+    earlyTranslationResults.set(translationId, result);
+    return;
+  }
+  pendingTranslations.delete(translationId);
+  if (pending.timer) window.clearTimeout(pending.timer);
+  if (!result.ok) {
+    pending.reject(new Error(result.error));
+    return;
+  }
+  pending.resolve(result.translation);
+}
+
+async function translateChatWithSessionLlm(text) {
+  const value = String(text || "").trim();
+  if (!value) return "";
+  const allPrefs = state.sessionPrefs || loadSessionPrefs();
+  const pref = allPrefs[state.activeSessionId] || {};
+  const params = {
+    sessionId: state.activeSessionId,
+    text: value,
+    targetLanguage: loadChatDisplaySettings().translationLanguage,
+  };
+  const provider = pref.provider || state.selectedProvider || "";
+  if (provider) params.provider = provider;
+  const model =
+    pref.model ||
+    state.selectedModel ||
+    state.activeSession?.execution?.model ||
+    state.activeSession?.model ||
+    state.providerConfig?.model ||
+    state.workspace?.model ||
+    "";
+  if (model && model !== "default") params.model = model;
+  if (pref.apiKeySpec) params.apiKeySpec = pref.apiKeySpec;
+  // The RPC starts the translation asynchronously and returns immediately;
+  // the result arrives later as session.translation_done / _failed.
+  const result = await call("session.translate_text", params, {
+    timeoutMs: 15000,
+  });
+  const translationId = String(
+    result?.translationId || result?.translation_id || "",
+  );
+  if (!translationId) {
+    return String(result?.translation || result?.text || "");
+  }
+  const early = earlyTranslationResults.get(translationId);
+  if (early) {
+    earlyTranslationResults.delete(translationId);
+    if (!early.ok) throw new Error(early.error);
+    return early.translation;
+  }
+  return await new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      pendingTranslations.delete(translationId);
+      reject(
+        new Error(
+          t("chat.translation.timeout", "Translation timed out"),
+        ),
+      );
+    }, 120000);
+    pendingTranslations.set(translationId, { resolve, reject, timer });
   });
 }
 
@@ -6912,6 +7024,17 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     ),
     chatDisplay.hideRepeatedHeaders,
   );
+  const translationLanguageSelect = h(
+    "select",
+    { class: "select" },
+    TRANSLATION_LANGUAGE_OPTIONS.map((option) =>
+      h("option", {
+        value: option.value,
+        text: option.label,
+        selected: option.value === chatDisplay.translationLanguage,
+      }),
+    ),
+  );
   const applyChatDisplayFromInputs = () => {
     const fontSize = clampNumber(
       chatFontSizeInput.value,
@@ -6950,6 +7073,8 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       supervisorIndent,
       toolIndent,
       hideRepeatedHeaders: Boolean(chkHideRepeatedHeaders.input.checked),
+      translationLanguage:
+        translationLanguageSelect.value || DEFAULT_CHAT_TRANSLATION_LANGUAGE,
     };
     applyChatDisplaySettings(settings);
     saveChatDisplaySettings(settings);
@@ -6964,6 +7089,10 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     "change",
     applyChatDisplayFromInputs,
   );
+  translationLanguageSelect.addEventListener(
+    "change",
+    applyChatDisplayFromInputs,
+  );
   const resetChatDisplay = () => {
     chatFontSizeInput.value = String(DEFAULT_CHAT_FONT_SIZE);
     chatLineHeightInput.value = String(DEFAULT_CHAT_LINE_HEIGHT);
@@ -6971,6 +7100,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     chatSupervisorIndentInput.value = String(DEFAULT_CHAT_SUPERVISOR_INDENT);
     chatToolIndentInput.value = String(DEFAULT_CHAT_TOOL_INDENT);
     chkHideRepeatedHeaders.input.checked = DEFAULT_CHAT_HIDE_REPEATED_HEADERS;
+    translationLanguageSelect.value = DEFAULT_CHAT_TRANSLATION_LANGUAGE;
     applyChatDisplayFromInputs();
   };
   const resetChatDisplayBtn = h("button", {
@@ -7059,6 +7189,18 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
         ),
       }),
       chatToolIndentInput,
+    ),
+    h(
+      "div",
+      { class: "field" },
+      h("label", {
+        class: "field-label",
+        text: t(
+          "settings.chat.translationLanguage",
+          "Translation target language",
+        ),
+      }),
+      translationLanguageSelect,
     ),
     chkHideRepeatedHeaders.node,
   );
@@ -8877,6 +9019,12 @@ function subscribeEvents() {
       void refreshActiveWorktreeStatus();
     }
   });
+  rpc.on("session.translation_done", (params) =>
+    settleTranslationEvent(params),
+  );
+  rpc.on("session.translation_failed", (params) =>
+    settleTranslationEvent(params),
+  );
   rpc.on("project.*", () => refreshSessionsDebounced());
   rpc.on("task.*", () => refreshTasksDebounced());
   rpc.on("escalation.*", () => refreshEscalationsDebounced());
@@ -9057,6 +9205,7 @@ const chat = new ChatView({
   onFork: (entryId) => forkSession(entryId),
   onLabel: (entryId) => labelEntry(entryId),
   onPrune: (entryId) => pruneEntry(entryId),
+  onTranslateMessage: async ({ text }) => translateChatWithSessionLlm(text),
   onEscalateAnswer: async (params) => {
     await call("escalate.answer", params);
     await refreshEscalationsNow();

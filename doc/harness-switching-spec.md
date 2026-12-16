@@ -28,9 +28,9 @@
 
 | 要素 | 現在の場所 | 現状 |
 | :--- | :--- | :--- |
-| システムプロンプト | `agent::build_static_system_prefix()`（`agent_config.cpp`） | 単一固定文。read/write/edit/bash/mcp/memory_query + Skills 索引 |
+| システムプロンプト | `agent::build_static_system_prefix()`（`agent_config.cpp`） | 単一固定文。read/write/edit/bash/mcp/memory + Skills 索引 |
 | Supervisor プロンプト | `SupervisorLoop::build_system_prompt()` | ループ内で別途生成。1 手ずつプロトコル |
-| ツール | `ToolRegistry`（`register_builtin_tools` / `register_mcp_tools` / `register_memory_query` / `register_supervisor_tools`） | GUI 起動時に 1 つのレジストリを作り `SessionAgentService` に丸ごと渡す |
+| ツール | `ToolRegistry`（`register_builtin_tools` / `register_mcp_tools` / `register_memory_tool` / `register_supervisor_tools`） | GUI 起動時に 1 つのレジストリを作り `SessionAgentService` に丸ごと渡す |
 | 権限 | `AgentRunOptions` / `ToolContext` の `allowed_*_dirs` / `denied_dirs` | GUI の権限ツリー（セッション設定 `readDirs/writeDirs/denyDirs`）→ `agent.prompt` パラメタ |
 | GUI の「モード」 | `web/app.js` セッション設定 `mode: "build" | "plan"` + `writableDir` | plan は書込先を 1 フォルダに絞るだけ。プロンプト・ツールは同一 |
 | ループ | `AgentLoop::run`（max_turns）、`SupervisorLoop::run`（`SupervisorLimits`） | 別系統 |
@@ -65,7 +65,7 @@
     "include_tool_summary": true      // 実効ツール一覧から自動生成（手書き一覧と実ツールの乖離を防ぐ）
   },
   "tools": {
-    "allow": ["read", "memory_query", "skill_load", "write", "edit", "mcp:*", "bash"],  // glob。省略時は全部
+    "allow": ["read", "memory", "skill_load", "write", "edit", "mcp:*", "bash"],  // glob。省略時は全部
     "deny":  []                       // allow の後に適用
   },
   "permissions": {
@@ -98,7 +98,7 @@
 | driver | `supervisor`（`SupervisorLoop`） | `agent` | `agent` |
 | model_role | supervisor | design | default |
 | 目的 | ゴール分解・委譲・監視。自分では書かない | 調査・設計・仕様書作成 | 実装・ビルド・テスト |
-| ツール | read, memory_query, skill_load, supervisor 系（dispatch/session/hancho）, exec(read_only) | read, memory_query, skill_load, mcp, bash, write/edit（scoped）, comfyui | 全 builtin + mcp |
+| ツール | read, memory, skill_load, supervisor 系（dispatch/session/hancho）, exec(read_only) | read, memory, skill_load, mcp, bash, write/edit（scoped）, comfyui | 全 builtin + mcp |
 | write | none | scoped（`doc/` と plan 用フォルダ） | session（権限ツリーどおり） |
 | exec | read_only（既存 BoundaryGuard） | full | full |
 | brief | あり | なし | なし |
@@ -273,7 +273,7 @@ class IWorkBackend {
 - design の既定 write_scope は `doc/` と plan フォルダの両方。
 - ハーネス切替時のモデル追従は設定で選べる（`harness_switch.follow_model_role`、既定 true。セッションでモデルを明示固定していれば追従しない）。
 - 話題転換判定の LLM コストは受け入れる（事前フィルタ＋無料プロバイダプール優先は維持）。
-- supervisor harness のツールは `read` / `write` / `edit` / `dispatch` / `wait` / `status` / `resolve` の 7 個で確定。`write`/`edit` は `doc/`・plan フォルダ（Hancho 有効時は `.hancho/instructions/` も）に限定。bash・exec・mcp・memory_query・skill_load は持たない。投入先は §5.5 の `IWorkBackend` で抽象化。§2.3 の supervisor 列はこれで置き換える（組み込み定義の更新は Step 4）。
+- supervisor harness のツールは `read` / `write` / `edit` / `dispatch` / `wait` / `status` / `resolve` の 7 個で確定。`write`/`edit` は `doc/`・plan フォルダ（Hancho 有効時は `.hancho/instructions/` も）に限定。bash・exec・mcp・memory・skill_load は持たない。投入先は §5.5 の `IWorkBackend` で抽象化。§2.3 の supervisor 列はこれで置き換える（組み込み定義の更新は Step 4）。
 - workspace 側定義（§8 旧 1）は未回答のため案どおり trusted workspace のみで進める。
 
 ## 8.1 旧・未決事項

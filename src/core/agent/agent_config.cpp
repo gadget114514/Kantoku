@@ -656,7 +656,7 @@ std::string build_static_system_prefix(
          "- edit: replace an exact unique oldText with newText in a file.\n"
          "- bash: run a shell command in the workspace.\n"
          "- mcp: manage MCP servers with action 'list' | 'enable' | 'disable' | 'register'.\n"
-         "- memory_query: search workspace logs and session history.\n";
+         "- memory: search workspace logs and session history with action 'query'.\n";
   if (!workspace.empty()) {
     out << "Workspace: " << workspace << "\n";
   }

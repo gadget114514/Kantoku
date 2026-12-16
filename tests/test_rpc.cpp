@@ -1297,6 +1297,78 @@ void test_session_generate_title_rpc() {
   dispatcher.set_agent_service(nullptr);
 }
 
+void test_session_translate_text_async_rpc() {
+  Workspace ws = make_workspace("session_translate");
+  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  MockProvider provider;
+  rpc::SessionAgentServiceOptions options;
+  options.data_dir = ws.data_dir;
+  options.workspace = ws.workspace;
+  options.provider =
+      std::shared_ptr<llm::ILlmProvider>(&provider, [](llm::ILlmProvider*) {});
+  options.config = agent::default_agent_config(ws.data_dir);
+  options.config.provider.model = "mock-model";
+  rpc::SessionAgentService service(std::move(options));
+  dispatcher.set_agent_service(&service);
+
+  const auto created =
+      kantoku::session::Session::create_in(ws.data_dir, "Translate session");
+  const std::string session_id = created.header().id;
+  CHECK(!session_id.empty());
+
+  std::mutex events_mutex;
+  std::condition_variable events_cv;
+  json done_event;
+  json failed_event;
+  dispatcher.set_event_sink([&](const json& event) {
+    const json params = event.value("params", json::object());
+    const std::string type = params.value("type", std::string());
+    if (type != "session.translation_done" &&
+        type != "session.translation_failed") {
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(events_mutex);
+      if (type == "session.translation_done") {
+        done_event = params;
+      } else {
+        failed_event = params;
+      }
+    }
+    events_cv.notify_all();
+  });
+
+  const auto response = dispatcher.handle(
+      {{"jsonrpc", "2.0"},
+       {"id", 1},
+       {"method", "session.translate_text"},
+       {"params",
+        {{"sessionId", session_id},
+         {"text", "こんにちは"},
+         {"targetLanguage", "en"}}}});
+  CHECK(response.has_value());
+  const json pending = result_of(*response);
+  CHECK_EQ(pending.value("status", std::string()), std::string("pending"));
+  const std::string translation_id =
+      pending.value("translationId", std::string());
+  CHECK(!translation_id.empty());
+  {
+    std::unique_lock<std::mutex> lock(events_mutex);
+    CHECK(events_cv.wait_for(
+        lock, std::chrono::seconds(10),
+        [&] { return done_event.is_object() || failed_event.is_object(); }));
+  }
+  CHECK(done_event.is_object());
+  CHECK(!failed_event.is_object());
+  CHECK_EQ(done_event.value("translationId", std::string()), translation_id);
+  CHECK_EQ(done_event.value("translation", std::string()),
+           std::string("Hello from mock"));
+  CHECK_EQ(done_event.value("sessionId", std::string()), session_id);
+  CHECK(provider.last_request.system.find("translate") != std::string::npos ||
+        provider.last_request.system.find("Translate") != std::string::npos);
+  dispatcher.set_agent_service(nullptr);
+}
+
 void test_session_summarize_context_rpc() {
   Workspace ws = make_workspace("session_summarize");
   rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
@@ -3289,6 +3361,7 @@ int main() {
   test_agent_background_run();
   test_file_browser_rpc();
   test_session_generate_title_rpc();
+  test_session_translate_text_async_rpc();
   test_session_summarize_context_rpc();
   test_worktree_rpc();
   test_worktree_review_fixes_rpc();

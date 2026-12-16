@@ -314,14 +314,14 @@ void test_tool_patterns() {
   CHECK(tool_pattern_matches("mcp:*", "mcp__server__tool"));
   CHECK(!tool_pattern_matches("mcp:*", "read"));
   CHECK(tool_pattern_matches("re?d", "read"));
-  CHECK(tool_pattern_matches("*_query", "memory_query"));
+  CHECK(tool_pattern_matches("mem*", "memory"));
   CHECK(!tool_pattern_matches("read", "reader"));
 }
 
 void test_tool_filtering() {
   const ToolRegistry registry =
       make_registry({"read", "write", "bash", "mcp", "mcp_enable",
-                     "mcp__server__tool", "memory_query"});
+                     "mcp__server__tool", "memory"});
   HarnessDefinition definition;
   definition.id = "filter";
   definition.tools.allow = {"read", "mcp:*"};
@@ -418,7 +418,7 @@ void test_permission_narrowing() {
 void test_coding_prefix_matches_static() {
   const fs::path workspace = unique_dir("coding_prefix");
   const ToolRegistry registry = make_registry(
-      {"memory_query", "bash", "read", "mcp", "edit", "write"});
+      {"memory", "bash", "read", "mcp", "edit", "write"});
   const std::vector<std::string> skills = {
       "alpha (C:/skills/alpha.md): first skill", "beta: second"};
 
@@ -447,7 +447,7 @@ void test_coding_prefix_matches_static() {
 
 void test_builtin_tool_sets() {
   const ToolRegistry registry =
-      make_registry({"read", "write", "edit", "bash", "mcp", "memory_query",
+      make_registry({"read", "write", "edit", "bash", "mcp", "memory",
                      "skill_load", "exec", "dispatch", "session_manage",
                      "session", "comfyui"});
   ResolveInputs inputs;

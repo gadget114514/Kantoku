@@ -56,7 +56,7 @@ PolicyEngine::PolicyEngine() {
              "cancelling a task stops its worker");
   set("dispatch", PolicyDecision::Allow, "worker delegation");
   set("resolve", PolicyDecision::Allow, "answering an escalation");
-  set("memory_query", PolicyDecision::Allow, "read-only memory lookup");
+  set("memory", PolicyDecision::Allow, "read-only memory lookup");
   set("taskqueue_wait", PolicyDecision::Allow,
       "waiting on Hancho jobs is blocking, not polling");
   set("bt_wait", PolicyDecision::Allow,

@@ -117,10 +117,20 @@ std::optional<ProtocolViolation> validate_arguments(
     }
     return std::nullopt;
   }
-  if (tool == "memory_query") {
+  if (tool == "memory") {
+    if (!has_string(arguments, "action")) {
+      return ProtocolViolation{
+          ViolationCode::MissingArgument,
+          "memory requires a non-empty string 'action'"};
+    }
+    if (arguments.at("action").get<std::string>() != "query") {
+      return ProtocolViolation{
+          ViolationCode::InvalidArgumentType,
+          "memory only supports action='query'"};
+    }
     if (!has_string(arguments, "query")) {
       return ProtocolViolation{ViolationCode::MissingArgument,
-                               "memory_query requires a non-empty 'query'"};
+                               "memory query requires a non-empty 'query'"};
     }
     return std::nullopt;
   }
@@ -297,7 +307,7 @@ std::string correction_prompt(const ProtocolViolation& violation, int attempt) {
   out << "[HARNESS] Protocol violation (" << violation_code_name(violation.code)
       << "): " << violation.detail << "\n"
       << "Return exactly ONE action this turn: a single tool call "
-         "(exec / task_manage / dispatch / resolve / memory_query / "
+         "(exec / task_manage / dispatch / resolve / memory / "
          "session_manage), or a final text report with no tool call. "
          "Do not combine actions.\n";
   if (attempt > 0) {

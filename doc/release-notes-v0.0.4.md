@@ -45,7 +45,13 @@
   - SUPERVISOR のインデント量（既定 10px）
   - [TOOL] / [ACTIVITY] のインデント量（既定 10px）
   - 繰り返し表示される SUPERVISOR・[Chat]・プロバイダ／モデル名を、変更があるまで非表示にするオプション（既定 ON）
+  - チャット翻訳の翻訳先言語（日本語 / English / Español / 中文 / 한국어 / Français / Deutsch、既定 日本語）
+- LLM のチャットメッセージのヘッダーに **翻訳** ボタンを追加:
+  - そのセッションの Provider / Model を使って非同期に翻訳し、元のメッセージと同じボックス内に翻訳ブロックを追加表示
+  - `session.translate_text` は開始時に `translationId` を即時返却し、完了時に `session.translation_done` / `session.translation_failed` イベントで通知
+- `memory_query` ツールを `memory` ツールに改名し、`action: "query"` サブコマンドに変更（README 更新）
 - [TOOL] / [ACTIVITY] のヘッダーを最小フォント（9px）に統一し、右側に commands / thoughts / tools / reads / writes / edits の件数を表示（ツール詳細と稼働中コマンドはツールチップに表示）。
+- 仮想親の [TOOL] / [ACTIVITY] ボックスに `.fold.tool-group` の margin が上書きされてインデント設定が効かなかった問題を修正。
 - 実行中の処理を裏側へ切り離す **バックグラウンド** ボタンを追加（`agent.background`）:
   - メインセッションを即座に操作可能にし、同じセッションで別の指示を送信可能
   - バックグラウンド処理は継続し、完了時に親セッションへ `session_input`（port: `background`）として結果レポートを保存して完了通知を表示

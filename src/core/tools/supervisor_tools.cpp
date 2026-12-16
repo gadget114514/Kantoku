@@ -272,8 +272,20 @@ ToolResult resolve_tool(const nlohmann::json& arguments,
   return ToolResult::success("escalation " + id + " answered");
 }
 
-ToolResult memory_query_tool(const nlohmann::json& arguments,
-                             const SupervisorToolDeps& deps) {
+ToolResult memory_tool(const nlohmann::json& arguments,
+                       const SupervisorToolDeps& deps) {
+  const std::string action = json_string(arguments, "action");
+  if (action.empty()) {
+    return normalized_failure({"invalid_arguments",
+                               "memory requires action='query'",
+                               {"use the query subcommand"}});
+  }
+  if (action != "query") {
+    return normalized_failure(
+        {"invalid_arguments",
+         "unknown memory action: " + action + " (expected 'query')",
+         {"use the query subcommand"}});
+  }
   if (deps.recall == nullptr) {
     return normalized_failure({"memory_unavailable",
                                "no memory index is configured",
@@ -282,7 +294,7 @@ ToolResult memory_query_tool(const nlohmann::json& arguments,
   const std::string query = json_string(arguments, "query");
   if (query.empty()) {
     return normalized_failure({"invalid_arguments",
-                               "memory_query requires 'query'",
+                               "memory query requires 'query'",
                                {"provide a query"}});
   }
   recall::RecallQuery recall_query;
@@ -420,20 +432,25 @@ std::vector<ToolDefinition> make_supervisor_tools(SupervisorToolDeps deps) {
   tools.push_back(std::move(resolve));
 
   ToolDefinition memory;
-  memory.name = "memory_query";
+  memory.name = "memory";
   memory.description =
-      "Search past session memory and worker logs for relevant context.";
+      "Search past session memory and worker logs for relevant context "
+      "with action='query'.";
   memory.parameters = {
       {"type", "object"},
       {"properties",
-       {{"query", {{"type", "string"}}},
+       {{"action",
+         {{"type", "string"},
+          {"enum", nlohmann::json::array({"query"})},
+          {"description", "Subcommand: query."}}},
+        {"query", {{"type", "string"}}},
         {"taskId", {{"type", "string"}}},
         {"limit", {{"type", "integer"}, {"minimum", 1}}}}},
-      {"required", nlohmann::json::array({"query"})},
+      {"required", nlohmann::json::array({"action", "query"})},
       {"additionalProperties", false}};
   memory.handler = [deps](const nlohmann::json& arguments,
                           const ToolContext&) {
-    return memory_query_tool(arguments, deps);
+    return memory_tool(arguments, deps);
   };
   tools.push_back(std::move(memory));
 

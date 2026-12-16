@@ -912,6 +912,8 @@ void RpcDispatcher::register_methods() {
   });
   register_method("session.generate_title",
                   [this](const auto& p) { return session_generate_title(p); });
+  register_method("session.translate_text",
+                  [this](const auto& p) { return session_translate_text(p); });
   register_method("session.summarize_context",
                   [this](const auto& p) { return session_summarize_context(p); });
   register_method("session.plan", [this](const auto& p) {
@@ -1631,6 +1633,89 @@ nlohmann::json RpcDispatcher::session_read(const nlohmann::json& params) {
           {"activeLeaf", loaded->active_leaf()}};
 }
 
+SessionTitleOptions RpcDispatcher::text_llm_options(
+    const nlohmann::json& params) const {
+  SessionTitleOptions options;
+  options.model = param_string(params, "model", options_.model);
+  options.provider = param_string(params, "provider");
+  options.api_key_spec = param_string(params, "apiKeySpec");
+  options.provider_kind = param_string(params, "providerKind");
+  options.provider_base_url = param_string(params, "providerBaseUrl");
+  options.clear_api_key = param_bool(params, "clearApiKey", false);
+  if (params.contains("providerHeaders") &&
+      params["providerHeaders"].is_object()) {
+    for (const auto& [name, value] : params["providerHeaders"].items()) {
+      if (value.is_string()) {
+        options.provider_headers.emplace_back(name, value.get<std::string>());
+      }
+    }
+  }
+  // Resolve catalog provider ids exactly like agent.prompt does.
+  if (!options.provider.empty() && catalog_ != nullptr &&
+      !catalog_->is_builtin_provider_id(options.provider)) {
+    const nlohmann::json resolved = catalog_->resolve_provider(
+        {{"providerId", options.provider}, {"model", options.model}});
+    if (resolved.value("ok", false)) {
+      options.provider_kind = resolved.value("kind", std::string());
+      options.provider_base_url = resolved.value("baseUrl", std::string());
+      if (resolved.contains("headers") && resolved.at("headers").is_object()) {
+        options.provider_headers.clear();
+        for (const auto& [name, value] : resolved.at("headers").items()) {
+          if (value.is_string()) {
+            options.provider_headers.emplace_back(name, value.get<std::string>());
+          }
+        }
+      }
+      if (options.api_key_spec.empty()) {
+        options.api_key_spec = resolved.value("apiKeySpec", std::string());
+      }
+      options.clear_api_key = resolved.value("anonymous", false);
+      if (options.model.empty() || !param_has(params, "model")) {
+        const std::string catalog_model =
+            resolved.value("model", std::string());
+        if (!catalog_model.empty()) {
+          options.model = catalog_model;
+        }
+      }
+    }
+  }
+  return options;
+}
+
+nlohmann::json RpcDispatcher::session_translate_text(
+    const nlohmann::json& params) {
+  if (agent_ == nullptr) {
+    fail(ErrorCode::Unsupported, "agent runtime is not configured");
+  }
+  const std::string text = require_string(params, "text");
+  std::string target = param_string(params, "targetLanguage");
+  if (target.empty()) {
+    target = param_string(params, "locale");
+  }
+  const SessionTitleOptions options = text_llm_options(params);
+  const std::string session_id = session_id_param(params);
+  std::string error;
+  const std::string translation_id = agent_->translate_text_async(
+      text, target, options,
+      [this, session_id](const std::string& type, nlohmann::json event_params) {
+        if (!session_id.empty() && !event_params.contains("sessionId")) {
+          event_params["sessionId"] = session_id;
+        }
+        emit_event(type, std::move(event_params));
+      },
+      &error);
+  if (translation_id.empty()) {
+    fail(ErrorCode::ApplicationError,
+         error.empty() ? "failed to start translation" : error);
+  }
+  return {{"ok", true},
+          {"status", "pending"},
+          {"translationId", translation_id},
+          {"translation_id", translation_id},
+          {"sessionId", session_id},
+          {"targetLanguage", target}};
+}
+
 nlohmann::json RpcDispatcher::session_generate_title(
     const nlohmann::json& params) {
   if (agent_ == nullptr) {
@@ -1699,57 +1784,7 @@ nlohmann::json RpcDispatcher::session_generate_title(
     fail(ErrorCode::InvalidParams,
          "session has no conversation content to name");
   }
-  SessionTitleOptions title_options;
-  title_options.model = param_string(params, "model", options_.model);
-  title_options.provider = param_string(params, "provider");
-  title_options.api_key_spec = param_string(params, "apiKeySpec");
-  title_options.provider_kind = param_string(params, "providerKind");
-  title_options.provider_base_url = param_string(params, "providerBaseUrl");
-  title_options.clear_api_key = param_bool(params, "clearApiKey", false);
-  if (params.contains("providerHeaders") &&
-      params["providerHeaders"].is_object()) {
-    for (const auto& [name, value] : params["providerHeaders"].items()) {
-      if (value.is_string()) {
-        title_options.provider_headers.emplace_back(
-            name, value.get<std::string>());
-      }
-    }
-  }
-  // Resolve catalog provider ids exactly like agent.prompt does.
-  if (!title_options.provider.empty() && catalog_ != nullptr &&
-      !catalog_->is_builtin_provider_id(title_options.provider)) {
-    const nlohmann::json resolved = catalog_->resolve_provider(
-        {{"providerId", title_options.provider},
-         {"model", title_options.model}});
-    if (resolved.value("ok", false)) {
-      title_options.provider_kind =
-          resolved.value("kind", std::string());
-      title_options.provider_base_url =
-          resolved.value("baseUrl", std::string());
-      if (resolved.contains("headers") &&
-          resolved.at("headers").is_object()) {
-        title_options.provider_headers.clear();
-        for (const auto& [name, value] : resolved.at("headers").items()) {
-          if (value.is_string()) {
-            title_options.provider_headers.emplace_back(
-                name, value.get<std::string>());
-          }
-        }
-      }
-      if (title_options.api_key_spec.empty()) {
-        title_options.api_key_spec =
-            resolved.value("apiKeySpec", std::string());
-      }
-      title_options.clear_api_key = resolved.value("anonymous", false);
-      if (title_options.model.empty() || !param_has(params, "model")) {
-        const std::string catalog_model =
-            resolved.value("model", std::string());
-        if (!catalog_model.empty()) {
-          title_options.model = catalog_model;
-        }
-      }
-    }
-  }
+  const SessionTitleOptions title_options = text_llm_options(params);
   std::string title_error;
   const std::string title =
       agent_->suggest_session_title(source, title_options, &title_error);

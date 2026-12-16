@@ -64,7 +64,7 @@ Worker（LLM CLI / ビルド / テスト） … 実作業（コード編集・�
 | インターフェース | `kantoku-cli` の CLI（`-p` / `supervise` / 素の行入力 REPL）、`kantoku-cli sessions` の一覧（状態インジケーターを記号で表示） | GUI（§7.1〜7.3）、TUI（§7.4）、JSONL RPC |
 | LLM Provider | OpenAI 互換 API 1 本（ローカル Ollama とクラウドの両方をこれで扱う）、Streaming、Usage 記録 | Anthropic Messages API、モデル一覧検証 |
 | Supervisor ループ | 一手ずつプロトコルの強制（パース・再プロンプト最大 2 回・最大ターン数）、イベント起床（Task 完了 / 失敗）、`SUPERVISOR BRIEF` | Steering / Follow-up キュー、Escalation / Triage カード（失敗はそのまま BRIEF に載せる） |
-| ツール | `read` / `exec` / `task_manage` / `dispatch` / `session_manage`（`plan` / `create` / `move` / `send` / `connect` / `disconnect` / `publish_output` / `switch` / `project_*`）、`mcp_enable` と有効化した MCP ツール | `resolve`、`skill_load`、`memory_query`、`fork` / `branch` |
+| ツール | `read` / `exec` / `task_manage` / `dispatch` / `session_manage`（`plan` / `create` / `move` / `send` / `connect` / `disconnect` / `publish_output` / `switch` / `project_*`）、`mcp_enable` と有効化した MCP ツール | `resolve`、`skill_load`、`memory`、`fork` / `branch` |
 | 承認ポリシー | 破壊的操作（kill / cancel / ワークスペース外書き込み / `archive`）および `readOnlyHint` のない MCP ツールのみ `confirm` 固定 | ツール単位の設定変更 |
 | Session | ツリー型 JSONL（直線履歴のみ使用）、閾値で LLM 要約による `compaction`、`session_output` / `session_input` | 分岐・Fork・`branch_summary`、`context_edit` 自動ルール |
 | Workspace / Project / Session グラフ | Workspace 起点（Project なしで開始可）、Workspace・Project・Session のピン止め（CLI の一覧で先頭表示）、子 Session の作成と親の付け替え（`move --parent`、子孫ごと）・子 → 親の出力の自動受け渡し・親 → 子の `send`、Project 区画の作成・移動（`move`）・接続（`connect` / `disconnect`）を CLI コマンドで、Project（任意ゴール）と `graph.json`（`edges`）、`plan` と動的 `create`、版付き `publish_output`、`edges` の `when` は `every_publish` / `manual` のみ、状態は `active` / `idle` / `dormant` | カスタムポート・型変換・`artifact` 自動書き込み（§6.0.3：MVP は組み込みポートのみ）、`decision:` / `artifact:` 条件、版の差分通知（MVP は新しい版を丸ごと再注入）、Graph 表示 |
@@ -238,7 +238,7 @@ Usage (session): sup=18.4k tok ($0.04, cache 84%) | workers=142.0k tok ($0.19)
 Supervisor が誤って破壊的操作を実行しないよう、ツール単位で `allow` / `confirm` / `deny` ポリシーを設定可能にする（MCP ツール含む）。
 
 - **既定 `confirm`（人間承認待ち）**: プロセス終了・中断系（`kill_process`, `task_manage` の `cancel`, Hancho の `bt_cancel`, `power_suspend`）、`session_manage` の `archive` / 削除・自分の子孫以外の `move`・他 Session のポート変更、ワークスペース外ファイル書き込み、承認外モデル変更、`readOnlyHint` のない MCP ツール。
-- **既定 `allow`（自動許可）**: 読み取り系、タスク作成・更新・依存追加、ジョブ投入、待機、`memory_query`、`session_manage` の `plan` / `create` / `send` / `connect` / `disconnect` / `fork` / `branch` / `switch` / `publish_output`・自分の子孫の `move`、`readOnlyHint` 付き MCP ツール。
+- **既定 `allow`（自動許可）**: 読み取り系、タスク作成・更新・依存追加、ジョブ投入、待機、`memory`、`session_manage` の `plan` / `create` / `send` / `connect` / `disconnect` / `fork` / `branch` / `switch` / `publish_output`・自分の子孫の `move`、`readOnlyHint` 付き MCP ツール。
 - 承認待ちになると GUI 上に承認カードが表示され、CLI/RPC モードでは承認イベントを出力して待機する。
 
 ### 3.4 起動時ヘルスチェックとエラー正規化
@@ -303,7 +303,7 @@ Anthropic / OpenAI 等の Prompt Caching を最大限に効かせるため、リ
 | タスク制御 | `task_manage`（作成/分割/更新/依存/状態遷移） | 1ツールにアクション集約しスキーマ消費を削減 |
 | 実行委譲 | `dispatch`（ジョブ/Worker/Hancho 投入・待機） | 並列投入＋単一 wait を標準サポート |
 | 判断応答 | `resolve`（Escalation 回答 / Triage 決定） | `rationale` 必須 |
-| 知識参照 | `skill_load` / `memory_query` | 必要時のみ詳細ドキュメントをロード |
+| 知識参照 | `skill_load` / `memory` | 必要時のみ詳細ドキュメントをロード |
 | MCP | `mcp_enable`（サーバー単位でツール定義を展開） | 既定はサーバー名と 1 行説明のみ（§9.3） |
 | セッション操作 | `session_manage`（作成/Fork/分岐/切替/要約持ち帰り/アーカイブ） | 初期コンテキストはハーネスが組み立てる（§5.4） |
 
@@ -354,7 +354,7 @@ Anthropic / OpenAI 等の Prompt Caching を最大限に効かせるため、リ
 ### 4.6 RAG による履歴・Worker 出力の取り出し
 
 - 全履歴をコンテキスト窓に入れるのではなく、**関連する断片だけを検索して渡す**。
-- **Supervisor の窓には要約だけを置き、Worker の生出力は外部ストア（`<data-dir>/logs/` ＋検索インデックス）に退避**し、必要時に `memory_query`（または専用 `recall`）で引き出す。
+- **Supervisor の窓には要約だけを置き、Worker の生出力は外部ストア（`<data-dir>/logs/` ＋検索インデックス）に退避**し、必要時に `memory`（または専用 `recall`）で引き出す。
 - インデックスは当初は軽量なキーワード／BM25 で始め、埋め込み検索（ローカル埋め込みモデル）は差し替え可能な拡張とする。
 
 ---
