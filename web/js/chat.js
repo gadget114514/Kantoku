@@ -582,7 +582,7 @@ export class ChatView {
     const body = h("div", { class: "tool-group-body virtual-parent-body" });
     const parent = fold({
       className: "tool-group virtual-parent",
-      title: "[TOOL]",
+      title: "🛠️",
       tooltip: "Activity",
       // fold() omits an empty hint span; keep a placeholder so
       // updateVirtualParentSummary() can populate the live counters.
@@ -690,11 +690,11 @@ export class ChatView {
     if (!parent) return;
     const title = parent.querySelector(".fold-title");
     if (title) {
-      title.textContent = this.virtualParentAllTools ? "[TOOL]" : "[ACTIVITY]";
+      title.textContent = this.virtualParentAllTools ? "🛠️" : "⚡";
     }
     const hint = parent.querySelector(".fold-hint");
     if (hint) {
-      // Keep the activity counts visible right of [TOOL]/[ACTIVITY]. Tool
+      // Keep the activity counts visible right of the tool/activity icon. Tool
       // details and the currently running command stay available as tooltip.
       const summary = this.activitySummaryText();
       const details = [...new Set(this.virtualParentToolDetails)];

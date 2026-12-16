@@ -7307,7 +7307,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
         class: "field-label",
         text: t(
           "settings.chat.toolIndent",
-          "[TOOL] / [ACTIVITY] indentation (px)",
+          "🛠️ / ⚡ (tools / activity) indentation (px)",
         ),
       }),
       chatToolIndentInput,

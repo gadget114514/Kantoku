@@ -298,7 +298,7 @@ export default {
   "settings.chat.lineHeight": "Interlineado del chat",
   "settings.chat.userIndent": "Sangría de USER (px)",
   "settings.chat.supervisorIndent": "Sangría de SUPERVISOR (px)",
-  "settings.chat.toolIndent": "Sangría de [TOOL] / [ACTIVITY] (px)",
+  "settings.chat.toolIndent": "Sangría de 🛠️ / ⚡ (herramientas / actividad) (px)",
   "settings.chat.hideRepeatedHeaders": "Ocultar encabezados repetidos de SUPERVISOR / [Chat] / proveedor-modelo hasta que cambien",
   "settings.chat.translationLanguage": "Idioma de destino de la traducción del chat",
   "settings.chat.reset": "Restablecer",
