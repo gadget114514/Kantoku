@@ -1369,6 +1369,293 @@ void test_session_translate_text_async_rpc() {
   dispatcher.set_agent_service(nullptr);
 }
 
+// Provider that blocks every stream until the test releases the gate. Used to
+// verify that two different sessions can run concurrently while the same
+// session rejects a second parallel prompt.
+class ConcurrentGateProvider final : public llm::ILlmProvider {
+ public:
+  llm::ProviderKind kind() const override { return llm::ProviderKind::OpenAi; }
+
+  llm::StreamResult stream(const llm::LlmRequest& request,
+                           const llm::EventCallback& on_event,
+                           const llm::AbortPredicate& is_cancelled) override {
+    (void)is_cancelled;
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      entered_.insert(request.session_id);
+      ++active_;
+      max_active_ = std::max(max_active_, active_);
+      cv_.notify_all();
+      cv_.wait_for(lock, std::chrono::seconds(10),
+                   [this] { return release_; });
+      --active_;
+    }
+    if (on_event) {
+      on_event(llm::LlmEvent::make_text("reply:" + request.session_id));
+      on_event(llm::LlmEvent::make_done());
+    }
+    llm::StreamResult result;
+    result.status = llm::StreamStatus::Completed;
+    return result;
+  }
+
+  bool wait_for_entered(std::size_t count) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::seconds(5),
+                        [this, count] { return entered_.size() >= count; });
+  }
+
+  void release() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      release_ = true;
+    }
+    cv_.notify_all();
+  }
+
+  int max_active() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return max_active_;
+  }
+
+  int active_count() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return active_;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::set<std::string> entered_;
+  bool release_ = false;
+  int active_ = 0;
+  int max_active_ = 0;
+};
+
+class BlockingCompactor final : public agent::ICompactor {
+ public:
+  agent::CompactionOutcome compact(
+      const agent::CompactionRequest& request) override {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      entered_ = true;
+    }
+    cv_.notify_all();
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      cv_.wait_for(lock, std::chrono::seconds(5),
+                   [this] { return release_; });
+    }
+    agent::CompactionOutcome outcome;
+    outcome.compacted = true;
+    outcome.summary = "blocked summary";
+    outcome.first_kept_entry_id = request.history.empty()
+                                      ? std::string()
+                                      : request.history.back().entry_id;
+    outcome.tokens_before = 100;
+    outcome.tokens_after = 10;
+    return outcome;
+  }
+
+  bool wait_entered() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::seconds(5),
+                        [this] { return entered_; });
+  }
+
+  void release() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      release_ = true;
+    }
+    cv_.notify_all();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool entered_ = false;
+  bool release_ = false;
+};
+
+class CancellableBlockingProvider final : public llm::ILlmProvider {
+ public:
+  llm::ProviderKind kind() const override { return llm::ProviderKind::OpenAi; }
+
+  llm::StreamResult stream(const llm::LlmRequest& request,
+                           const llm::EventCallback& on_event,
+                           const llm::AbortPredicate& is_cancelled) override {
+    (void)request;
+    (void)on_event;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      entered_ = true;
+    }
+    cv_.notify_all();
+    while (!(is_cancelled && is_cancelled())) {
+      std::unique_lock<std::mutex> lock(mutex_);
+      cv_.wait_for(lock, std::chrono::milliseconds(2));
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      cancelled_ = true;
+    }
+    cv_.notify_all();
+    llm::StreamResult result;
+    result.status = llm::StreamStatus::Canceled;
+    return result;
+  }
+
+  bool wait_entered() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::seconds(5),
+                        [this] { return entered_; });
+  }
+
+  bool observed_cancel() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return cancelled_;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool entered_ = false;
+  bool cancelled_ = false;
+};
+
+void test_summarize_drains_pending_background_result() {
+  Workspace ws = make_workspace("summarize_drain");
+  const auto session =
+      kantoku::session::Session::create_in(ws.data_dir, "Summarize drain");
+  const std::string session_id = session.header().id;
+  CHECK(!session_id.empty());
+  const auto path = rpc::find_session_file(ws.data_dir, session_id);
+  auto saved = kantoku::session::Session::load(path);
+  CHECK(saved.has_value());
+  if (saved.has_value()) {
+    for (int i = 0; i < 6; ++i) {
+      saved->append_message(i % 2 == 0 ? "user" : "assistant",
+                            "history " + std::to_string(i) + "\n" +
+                                std::string(40, static_cast<char>('a' + i)));
+    }
+    CHECK(saved->save());
+  }
+
+  auto provider = std::make_shared<ConcurrentGateProvider>();
+  BlockingCompactor compactor;
+  rpc::SessionAgentServiceOptions options;
+  options.data_dir = ws.data_dir;
+  options.workspace = ws.workspace;
+  options.provider = provider;
+  options.config = agent::default_agent_config(ws.data_dir);
+  options.config.provider.model = "mock-model";
+  options.system_prefix = "";
+  options.compactor = &compactor;
+  rpc::SessionAgentService service(std::move(options));
+
+  rpc::AgentPromptRequest request;
+  request.session_id = session_id;
+  request.prompt = "background me";
+  json first_response;
+  std::string first_error;
+  std::thread first_thread([&] {
+    first_response = service.prompt(request, {}, &first_error);
+  });
+  CHECK(provider->wait_for_entered(1));
+  std::string background_error;
+  const json background = service.background(session_id, &background_error);
+  CHECK(background.is_object());
+  CHECK(background_error.empty());
+  first_thread.join();
+  CHECK(first_error.empty());
+
+  json summary;
+  std::string summary_error;
+  std::thread summary_thread([&] {
+    summary = service.summarize_context(session_id, &summary_error);
+  });
+  CHECK(compactor.wait_entered());
+
+  // The background run finishes while summarization is still in progress.
+  provider->release();
+  bool background_finished = false;
+  for (int i = 0; i < 500; ++i) {
+    if (service.status().value("backgroundRuns", json::array()).empty()) {
+      background_finished = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  CHECK(background_finished);
+
+  const auto during = kantoku::session::Session::load(path);
+  bool during_has_background = false;
+  if (during.has_value()) {
+    for (const auto& entry : during->entries()) {
+      if (entry.type == kantoku::session::EntryType::SessionInput &&
+          entry.value.value("port", std::string()) == "background") {
+        during_has_background = true;
+      }
+    }
+  }
+  CHECK(!during_has_background);
+
+  compactor.release();
+  summary_thread.join();
+  CHECK(summary_error.empty());
+  CHECK(summary.is_object());
+  CHECK(summary.value("ok", false));
+
+  const auto after = kantoku::session::Session::load(path);
+  bool has_background = false;
+  if (after.has_value()) {
+    for (const auto& entry : after->entries()) {
+      if (entry.type != kantoku::session::EntryType::SessionInput) continue;
+      if (entry.value.value("port", std::string()) != "background") continue;
+      const std::string content =
+          entry.value.value("content", std::string());
+      if (content.find("[BACKGROUND TASK COMPLETED]") != std::string::npos) {
+        has_background = true;
+      }
+    }
+  }
+  CHECK(has_background);
+}
+
+void test_translation_cancel_on_shutdown() {
+  Workspace ws = make_workspace("translation_cancel");
+  auto provider = std::make_shared<CancellableBlockingProvider>();
+  rpc::SessionAgentServiceOptions options;
+  options.data_dir = ws.data_dir;
+  options.workspace = ws.workspace;
+  options.provider = provider;
+  options.config = agent::default_agent_config(ws.data_dir);
+  options.config.provider.model = "mock-model";
+  auto service = std::make_unique<rpc::SessionAgentService>(std::move(options));
+
+  int events = 0;
+  std::string error;
+  const std::string translation_id = service->translate_text_async(
+      "hello", "en", rpc::SessionTitleOptions{},
+      [&](const std::string& type, nlohmann::json params) {
+        (void)type;
+        (void)params;
+        ++events;
+      },
+      &error);
+  CHECK(!translation_id.empty());
+  CHECK(error.empty());
+  CHECK(provider->wait_entered());
+
+  const auto started = std::chrono::steady_clock::now();
+  service.reset();
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+  CHECK(elapsed < std::chrono::seconds(2));
+  CHECK(provider->observed_cancel());
+  CHECK_EQ(events, 0);
+}
+
 void test_session_summarize_context_rpc() {
   Workspace ws = make_workspace("session_summarize");
   rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
@@ -2566,69 +2853,6 @@ void test_full_jsonl_run() {
   CHECK(events >= 2);  // session.created + server.shutdown
 }
 
-// Provider that blocks every stream until the test releases the gate. Used to
-// verify that two different sessions can run concurrently while the same
-// session rejects a second parallel prompt.
-class ConcurrentGateProvider final : public llm::ILlmProvider {
- public:
-  llm::ProviderKind kind() const override { return llm::ProviderKind::OpenAi; }
-
-  llm::StreamResult stream(const llm::LlmRequest& request,
-                           const llm::EventCallback& on_event,
-                           const llm::AbortPredicate& is_cancelled) override {
-    (void)is_cancelled;
-    {
-      std::unique_lock<std::mutex> lock(mutex_);
-      entered_.insert(request.session_id);
-      ++active_;
-      max_active_ = std::max(max_active_, active_);
-      cv_.notify_all();
-      cv_.wait_for(lock, std::chrono::seconds(10),
-                   [this] { return release_; });
-      --active_;
-    }
-    if (on_event) {
-      on_event(llm::LlmEvent::make_text("reply:" + request.session_id));
-      on_event(llm::LlmEvent::make_done());
-    }
-    llm::StreamResult result;
-    result.status = llm::StreamStatus::Completed;
-    return result;
-  }
-
-  bool wait_for_entered(std::size_t count) {
-    std::unique_lock<std::mutex> lock(mutex_);
-    return cv_.wait_for(lock, std::chrono::seconds(5),
-                        [this, count] { return entered_.size() >= count; });
-  }
-
-  void release() {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      release_ = true;
-    }
-    cv_.notify_all();
-  }
-
-  int max_active() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return max_active_;
-  }
-
-  int active_count() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return active_;
-  }
-
- private:
-  std::mutex mutex_;
-  std::condition_variable cv_;
-  std::set<std::string> entered_;
-  bool release_ = false;
-  int active_ = 0;
-  int max_active_ = 0;
-};
-
 void test_agent_concurrent_sessions() {
   Workspace ws = make_workspace("agent_concurrent");
   const auto session_a =
@@ -3362,6 +3586,8 @@ int main() {
   test_file_browser_rpc();
   test_session_generate_title_rpc();
   test_session_translate_text_async_rpc();
+  test_summarize_drains_pending_background_result();
+  test_translation_cancel_on_shutdown();
   test_session_summarize_context_rpc();
   test_worktree_rpc();
   test_worktree_review_fixes_rpc();

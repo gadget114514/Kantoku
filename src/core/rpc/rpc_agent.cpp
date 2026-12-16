@@ -235,21 +235,69 @@ SessionAgentService::~SessionAgentService() {
   for (const auto& loop : loops) {
     loop->cancel();
   }
-  std::vector<std::thread> threads;
+  std::vector<TrackedThread> threads;
   {
     std::lock_guard<std::mutex> guard(background_threads_mutex_);
-    threads.swap(background_threads_);
+    for (auto& entry : background_threads_) {
+      threads.push_back(std::move(entry));
+    }
+    background_threads_.clear();
   }
   {
     std::lock_guard<std::mutex> guard(translation_threads_mutex_);
-    for (auto& thread : translation_threads_) {
-      threads.push_back(std::move(thread));
+    for (auto& entry : translation_threads_) {
+      if (entry.cancelled) {
+        entry.cancelled->store(true);
+      }
+      threads.push_back(std::move(entry));
     }
     translation_threads_.clear();
   }
-  for (auto& thread : threads) {
-    if (thread.joinable()) {
-      thread.join();
+  for (auto& entry : threads) {
+    if (entry.thread.joinable()) {
+      entry.thread.join();
+    }
+  }
+}
+
+void SessionAgentService::reap_finished_background_threads() {
+  std::vector<TrackedThread> finished_entries;
+  {
+    std::lock_guard<std::mutex> guard(background_threads_mutex_);
+    auto it = background_threads_.begin();
+    while (it != background_threads_.end()) {
+      if (it->finished && it->finished->load()) {
+        finished_entries.push_back(std::move(*it));
+        it = background_threads_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (auto& entry : finished_entries) {
+    if (entry.thread.joinable()) {
+      entry.thread.join();
+    }
+  }
+}
+
+void SessionAgentService::reap_finished_translation_threads() {
+  std::vector<TrackedThread> finished_entries;
+  {
+    std::lock_guard<std::mutex> guard(translation_threads_mutex_);
+    auto it = translation_threads_.begin();
+    while (it != translation_threads_.end()) {
+      if (it->finished && it->finished->load()) {
+        finished_entries.push_back(std::move(*it));
+        it = translation_threads_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (auto& entry : finished_entries) {
+    if (entry.thread.joinable()) {
+      entry.thread.join();
     }
   }
 }
@@ -592,9 +640,17 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
 
   const std::string session_id = request.session_id;
   RpcEventSink sink = on_event;
+  auto runner_finished = std::make_shared<std::atomic<bool>>(false);
   std::thread runner = std::thread(
       [this, loop, loaded, session_id, run_id, prompt = request.prompt,
-       control, sink = std::move(sink)]() mutable {
+       control, sink = std::move(sink),
+       runner_finished]() mutable {
+        struct FinishedGuard {
+          std::shared_ptr<std::atomic<bool>> flag;
+          ~FinishedGuard() {
+            if (flag) flag->store(true);
+          }
+        } finished_guard{runner_finished};
         const auto emit_foreground = [&](const std::string& type,
                                          nlohmann::json params) {
           if (!sink || control->backgrounded.load()) {
@@ -720,16 +776,7 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
           // active, then release the session's foreground slot.
           {
             std::lock_guard<std::mutex> guard(mutex_);
-            const auto pending_it =
-                pending_background_notifications_.find(session_id);
-            if (pending_it != pending_background_notifications_.end()) {
-              std::vector<nlohmann::json> pending;
-              pending.swap(pending_it->second);
-              pending_background_notifications_.erase(pending_it);
-              for (const auto& item : pending) {
-                append_background_notification(session_id, item);
-              }
-            }
+            drain_pending_background_notifications_locked(session_id);
             const auto erase_it = active_runs_.find(session_id);
             if (erase_it != active_runs_.end() &&
                 erase_it->second.control == control) {
@@ -821,9 +868,11 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
     if (control->background_requested) {
       const std::string background_id = control->background_id;
       lock.unlock();
+      reap_finished_background_threads();
       {
         std::lock_guard<std::mutex> tguard(background_threads_mutex_);
-        background_threads_.push_back(std::move(runner));
+        background_threads_.push_back(
+            TrackedThread{std::move(runner), runner_finished, nullptr});
       }
       return {{"runId", run_id},
               {"sessionId", session_id},
@@ -925,6 +974,20 @@ void SessionAgentService::deliver_background_result(
   }
   if (!defer) {
     append_background_notification(parent_session_id, item);
+  }
+}
+
+void SessionAgentService::drain_pending_background_notifications_locked(
+    const std::string& session_id) {
+  const auto pending_it = pending_background_notifications_.find(session_id);
+  if (pending_it == pending_background_notifications_.end()) {
+    return;
+  }
+  std::vector<nlohmann::json> pending;
+  pending.swap(pending_it->second);
+  pending_background_notifications_.erase(pending_it);
+  for (const auto& item : pending) {
+    append_background_notification(session_id, item);
   }
 }
 
@@ -1237,6 +1300,7 @@ nlohmann::json SessionAgentService::summarize_context(
     ~SummarizeGuard() {
       std::lock_guard<std::mutex> guard(service->mutex_);
       service->summarizing_sessions_.erase(session_id);
+      service->drain_pending_background_notifications_locked(session_id);
     }
   };
   SummarizeGuard summarize_guard{this, session_id};
@@ -1433,6 +1497,13 @@ std::string SessionAgentService::suggest_session_title(
 std::string SessionAgentService::translate_text(
     const std::string& text, const std::string& target_language,
     const SessionTitleOptions& options, std::string* error) {
+  return translate_text_impl(text, target_language, options, nullptr, error);
+}
+
+std::string SessionAgentService::translate_text_impl(
+    const std::string& text, const std::string& target_language,
+    const SessionTitleOptions& options, const std::atomic<bool>* cancelled,
+    std::string* error) {
   std::string local_error;
   std::string* target_error = error == nullptr ? &local_error : error;
   target_error->clear();
@@ -1484,6 +1555,13 @@ std::string SessionAgentService::translate_text(
     message.content = "Translate the following message into " + target +
                       ":\n\n" + text;
     request.messages.push_back(std::move(message));
+    const auto is_cancelled = [cancelled]() {
+      return cancelled != nullptr && cancelled->load();
+    };
+    if (is_cancelled()) {
+      *target_error = "translation cancelled";
+      return {};
+    }
     std::string translated;
     provider->stream(
         request,
@@ -1492,7 +1570,11 @@ std::string SessionAgentService::translate_text(
             translated += event.text;
           }
         },
-        []() { return false; });
+        is_cancelled);
+    if (is_cancelled()) {
+      *target_error = "translation cancelled";
+      return {};
+    }
     const auto first = translated.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) {
       *target_error = "LLM returned an empty translation";
@@ -1524,18 +1606,29 @@ std::string SessionAgentService::translate_text_async(
     translation_id = "tr-" + std::to_string(++translation_seq_);
   }
   RpcEventSink sink = on_event;
+  reap_finished_translation_threads();
+  auto cancelled = std::make_shared<std::atomic<bool>>(false);
+  auto finished = std::make_shared<std::atomic<bool>>(false);
   std::thread worker([this, translation_id, text, target_language, options,
-                      sink = std::move(sink)]() mutable {
+                      sink = std::move(sink), cancelled,
+                      finished]() mutable {
+    struct FinishedGuard {
+      std::shared_ptr<std::atomic<bool>> flag;
+      ~FinishedGuard() {
+        if (flag) flag->store(true);
+      }
+    } finished_guard{finished};
     std::string worker_error;
     std::string translated;
     try {
-      translated = translate_text(text, target_language, options, &worker_error);
+      translated = translate_text_impl(text, target_language, options,
+                                       cancelled.get(), &worker_error);
     } catch (const std::exception& exception) {
       worker_error = exception.what();
     } catch (...) {
       worker_error = "translation failed with an unknown exception";
     }
-    if (!sink) {
+    if (!sink || cancelled->load()) {
       return;
     }
     if (translated.empty()) {
@@ -1554,7 +1647,8 @@ std::string SessionAgentService::translate_text_async(
   });
   {
     std::lock_guard<std::mutex> guard(translation_threads_mutex_);
-    translation_threads_.push_back(std::move(worker));
+    translation_threads_.push_back(
+        TrackedThread{std::move(worker), finished, cancelled});
   }
   return translation_id;
 }

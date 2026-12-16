@@ -246,6 +246,16 @@ class SessionAgentService final : public IAgentService {
                                  const nlohmann::json& payload);
   void append_background_notification(const std::string& parent_session_id,
                                       const nlohmann::json& item);
+  // Must be called with mutex_ held.
+  void drain_pending_background_notifications_locked(
+      const std::string& session_id);
+  void reap_finished_background_threads();
+  void reap_finished_translation_threads();
+  std::string translate_text_impl(const std::string& text,
+                                  const std::string& target_language,
+                                  const SessionTitleOptions& options,
+                                  const std::atomic<bool>* cancelled,
+                                  std::string* error);
   bool resolve_text_llm(const SessionTitleOptions& options,
                         std::shared_ptr<llm::ILlmProvider>* provider,
                         std::string* model, std::string* error);
@@ -278,10 +288,17 @@ class SessionAgentService final : public IAgentService {
   std::map<std::string, ActiveRun> background_runs_;
   std::map<std::string, std::vector<nlohmann::json>>
       pending_background_notifications_;
+  // A spawned worker thread plus the flags used to reap it once finished and
+  // (for translations) to cancel its in-flight LLM request on shutdown.
+  struct TrackedThread {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> finished;
+    std::shared_ptr<std::atomic<bool>> cancelled;
+  };
   std::mutex background_threads_mutex_;
-  std::vector<std::thread> background_threads_;
+  std::vector<TrackedThread> background_threads_;
   std::mutex translation_threads_mutex_;
-  std::vector<std::thread> translation_threads_;
+  std::vector<TrackedThread> translation_threads_;
   int translation_seq_ = 0;
   std::mutex background_file_mutex_;
   int background_seq_ = 0;
