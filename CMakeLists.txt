@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(Kantoku VERSION 0.0.3 LANGUAGES CXX)
+project(Kantoku VERSION 0.0.4 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -81,6 +81,7 @@ add_library(kantoku_core STATIC
   src/core/exec/stream_json.cpp
   src/core/exec/text.cpp
   src/core/fs/file_browser.cpp
+  src/core/git/worktree.cpp
   src/core/recall/recall.cpp
   src/core/tools/recall_tool.cpp
   src/core/mcp/mcp_types.cpp

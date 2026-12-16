@@ -354,6 +354,63 @@ void test_header_harness_roundtrip() {
   CHECK_EQ(kantoku::session::effective_harness(*legacy), std::string("coding"));
 }
 
+void test_header_worktree_roundtrip() {
+  const auto dir = unique_dir("worktree_header");
+  Session session = make_session("sess_wt");
+  session.header().cwd = "C:/Projects/MyRepo/.worktrees/sess_wt";
+  kantoku::session::SessionWorktree worktree;
+  worktree.session_id = "sess_wt";
+  worktree.mode = "worktree";
+  worktree.repo_root = "C:/Projects/MyRepo";
+  worktree.active_cwd = "C:/Projects/MyRepo/.worktrees/sess_wt";
+  worktree.worktree_path = "C:/Projects/MyRepo/.worktrees/sess_wt";
+  worktree.branch_name = "wt/sess_wt";
+  worktree.base_branch = "main";
+  worktree.status = "active";
+  worktree.created_at = "2026-12-16T08:30:00+09:00";
+  session.header().worktree = worktree;
+  session.append_message("user", "work in worktree");
+  const auto path = dir / "with_worktree.jsonl";
+  CHECK(session.save(path));
+
+  const auto loaded = Session::load(path);
+  CHECK(loaded.has_value());
+  if (loaded.has_value()) {
+    CHECK(loaded->header().worktree.has_value());
+    const auto& restored = *loaded->header().worktree;
+    CHECK_EQ(restored.session_id, std::string("sess_wt"));
+    CHECK_EQ(restored.mode, std::string("worktree"));
+    CHECK_EQ(restored.repo_root, std::string("C:/Projects/MyRepo"));
+    CHECK_EQ(restored.active_cwd,
+             std::string("C:/Projects/MyRepo/.worktrees/sess_wt"));
+    CHECK_EQ(restored.worktree_path,
+             std::string("C:/Projects/MyRepo/.worktrees/sess_wt"));
+    CHECK_EQ(restored.branch_name, std::string("wt/sess_wt"));
+    CHECK_EQ(restored.base_branch, std::string("main"));
+    CHECK_EQ(restored.status, std::string("active"));
+    CHECK_EQ(restored.created_at, std::string("2026-12-16T08:30:00+09:00"));
+  }
+
+  // Standard-mode records keep repo_root/active_cwd and emit worktree_path=null.
+  kantoku::session::SessionWorktree standard;
+  standard.session_id = "sess_wt";
+  standard.mode = "standard";
+  standard.repo_root = "C:/Projects/MyRepo";
+  standard.active_cwd = "C:/Projects/MyRepo";
+  standard.status = "standard";
+  const auto standard_json = standard.to_json();
+  CHECK_EQ(standard_json.value("mode", std::string()), std::string("standard"));
+  CHECK_EQ(standard_json.value("active_cwd", std::string()),
+           std::string("C:/Projects/MyRepo"));
+  CHECK(standard_json.at("worktree_path").is_null());
+
+  // Forks never inherit the 1:1 worktree binding.
+  Session parent = make_session("sess_fork_parent");
+  parent.header().worktree = worktree;
+  Session forked = parent.fork_branch("", "sess_fork_child");
+  CHECK(!forked.header().worktree.has_value());
+}
+
 }  // namespace
 
 int run_session_tests() {
@@ -369,5 +426,6 @@ int run_session_tests() {
   test_append_only_incremental_write();
   test_effective_harness_and_header();
   test_header_harness_roundtrip();
+  test_header_worktree_roundtrip();
   return kantoku_test::failures();
 }

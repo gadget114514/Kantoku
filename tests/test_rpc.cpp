@@ -20,6 +20,7 @@
 
 #include "core/agent/agent_config.h"
 #include "core/agent/agent_loop.h"
+#include "core/exec/process.h"
 #include "core/harness/harness_registry.h"
 #include "core/llm/provider.h"
 #include "core/rpc/rpc_agent.h"
@@ -2668,6 +2669,318 @@ void test_agent_concurrent_sessions() {
   }
 }
 
+kantoku::exec::ProcessResult run_test_git(
+    const fs::path& cwd, const std::vector<std::string>& args) {
+  auto runner = kantoku::exec::make_process_runner();
+  kantoku::exec::ProcessRequest request;
+  request.argv.push_back("git");
+  request.argv.push_back("-C");
+  request.argv.push_back(kantoku::platform::path_to_utf8(cwd));
+  for (const auto& arg : args) {
+    request.argv.push_back(arg);
+  }
+  request.timeout_ms = 30000;
+  request.create_no_window = true;
+  return runner->run(request);
+}
+
+bool run_test_git_ok(const fs::path& cwd,
+                     const std::vector<std::string>& args) {
+  const auto result = run_test_git(cwd, args);
+  if (!result.ok()) {
+    std::cerr << "git failed: " << result.std_err << result.error << "\n";
+  }
+  return result.ok();
+}
+
+std::string test_git_output(const fs::path& cwd,
+                            const std::vector<std::string>& args) {
+  auto result = run_test_git(cwd, args);
+  if (!result.ok()) {
+    return {};
+  }
+  std::string out = result.std_out;
+  while (!out.empty() &&
+         (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) {
+    out.pop_back();
+  }
+  return out;
+}
+
+void test_worktree_rpc() {
+  Workspace ws = make_workspace("worktree");
+  CHECK(run_test_git_ok(ws.workspace, {"init"}));
+  CHECK(run_test_git_ok(ws.workspace,
+                        {"config", "user.email", "test@example.com"}));
+  CHECK(run_test_git_ok(ws.workspace, {"config", "user.name", "Test"}));
+  {
+    std::ofstream ignore(ws.workspace / ".gitignore", std::ios::binary);
+    ignore << ".kantoku/\n.worktrees/\n";
+    std::ofstream readme(ws.workspace / "README.md", std::ios::binary);
+    readme << "initial\n";
+  }
+  CHECK(run_test_git_ok(ws.workspace, {"add", "."}));
+  CHECK(run_test_git_ok(ws.workspace, {"commit", "-m", "initial"}));
+  const std::string initial_branch =
+      test_git_output(ws.workspace, {"rev-parse", "--abbrev-ref", "HEAD"});
+  CHECK(!initial_branch.empty());
+
+  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  RpcClient client(dispatcher);
+
+  const json detect = result_of(client.call(
+      "worktree.detect",
+      {{"path", kantoku::platform::path_to_utf8(ws.workspace)}}));
+  CHECK(detect.value("isRepository", false));
+  CHECK(!detect.value("repoRoot", std::string()).empty());
+  CHECK_EQ(detect.value("baseBranch", std::string()), initial_branch);
+
+  // Create a session with a worktree and verify the full data model.
+  const json created = result_of(client.call(
+      "session.create",
+      {{"purpose", "worktree session"},
+       {"cwd", kantoku::platform::path_to_utf8(ws.workspace)},
+       {"useWorktree", true}}));
+  const std::string session_id = created.value("sessionId", std::string());
+  CHECK(!session_id.empty());
+  const json worktree = created.at("data").at("worktree");
+  CHECK_EQ(worktree.value("session_id", std::string()), session_id);
+  CHECK_EQ(worktree.value("mode", std::string()), std::string("worktree"));
+  CHECK_EQ(worktree.value("branch_name", std::string()),
+           std::string("wt/") + session_id);
+  CHECK_EQ(worktree.value("base_branch", std::string()), initial_branch);
+  CHECK_EQ(worktree.value("status", std::string()), std::string("active"));
+  CHECK(!worktree.value("created_at", std::string()).empty());
+  const std::string worktree_path =
+      worktree.value("worktree_path", std::string());
+  const std::string repo_root = worktree.value("repo_root", std::string());
+  CHECK(!worktree_path.empty());
+  CHECK_EQ(worktree.value("active_cwd", std::string()), worktree_path);
+  CHECK_EQ(worktree.value("session_id", std::string()), session_id);
+  CHECK(fs::is_directory(kantoku::platform::path_from_utf8(worktree_path)));
+  CHECK_EQ(fs::weakly_canonical(
+               kantoku::platform::path_from_utf8(repo_root)),
+           fs::weakly_canonical(ws.workspace));
+  CHECK_EQ(test_git_output(kantoku::platform::path_from_utf8(worktree_path),
+                           {"rev-parse", "--abbrev-ref", "HEAD"}),
+           std::string("wt/") + session_id);
+  // The parent checkout stays clean because .worktrees/ is in info/exclude.
+  CHECK(test_git_output(ws.workspace, {"status", "--porcelain"}).empty());
+
+  const json fetched =
+      result_of(client.call("session.get", {{"sessionId", session_id}}));
+  CHECK_EQ(fetched.at("session").value("cwd", std::string()), worktree_path);
+  CHECK_EQ(fetched.at("session").at("worktree").value("session_id", std::string()),
+           session_id);
+  CHECK_EQ(fetched.at("worktree").value("branch_name", std::string()),
+           std::string("wt/") + session_id);
+
+  json status =
+      result_of(client.call("worktree.status", {{"sessionId", session_id}}));
+  CHECK(status.value("ok", false));
+  CHECK_EQ(status.value("active", false), true);
+  CHECK_EQ(status.value("dirty", true), false);
+  CHECK_EQ(status.value("changedFiles", -1), 0);
+  {
+    std::ofstream file(kantoku::platform::path_from_utf8(worktree_path) /
+                           "feature.txt",
+                       std::ios::binary);
+    file << "work\n";
+  }
+  status =
+      result_of(client.call("worktree.status", {{"sessionId", session_id}}));
+  CHECK_EQ(status.value("dirty", false), true);
+  CHECK(status.value("changedFiles", 0) >= 1);
+
+  // Mid-session detach with keep: auto-commits dirty changes, removes the
+  // worktree, keeps the branch, and resets cwd/mode in the session data.
+  const json detached = result_of(client.call(
+      "worktree.detach",
+      {{"sessionId", session_id}, {"strategy", "keep"}}));
+  CHECK_EQ(detached.value("mode", std::string()), std::string("standard"));
+  CHECK_EQ(detached.value("branchDeleted", true), false);
+  CHECK_EQ(detached.value("autoCommitted", false), true);
+  CHECK_EQ(detached.value("cwd", std::string()), repo_root);
+  CHECK(!fs::exists(kantoku::platform::path_from_utf8(worktree_path)));
+  CHECK(!test_git_output(ws.workspace,
+                         {"rev-parse", "--verify",
+                          "refs/heads/wt/" + session_id})
+             .empty());
+  const json fetched_standard =
+      result_of(client.call("session.get", {{"sessionId", session_id}}));
+  CHECK_EQ(fetched_standard.at("session").value("cwd", std::string()),
+           repo_root);
+  CHECK_EQ(fetched_standard.at("session").at("worktree").value("mode", std::string()),
+           std::string("standard"));
+  CHECK(fetched_standard.at("session").at("worktree").at("worktree_path").is_null());
+
+  // Mid-session attach again: branch exists, so a unique branch name is
+  // generated; then detach with discard removes both worktree and branch.
+  const json reattached =
+      result_of(client.call("worktree.attach", {{"sessionId", session_id}}));
+  CHECK_EQ(reattached.value("mode", std::string()), std::string("worktree"));
+  const std::string second_branch =
+      reattached.at("worktree").value("branch_name", std::string());
+  CHECK(!second_branch.empty());
+  CHECK(second_branch != "wt/" + session_id);
+  CHECK(fs::is_directory(kantoku::platform::path_from_utf8(
+      reattached.at("worktree").value("worktree_path", std::string()))));
+  const json discarded = result_of(client.call(
+      "worktree.detach",
+      {{"sessionId", session_id}, {"strategy", "discard"}}));
+  CHECK_EQ(discarded.value("branchDeleted", false), true);
+  CHECK(test_git_output(ws.workspace,
+                        {"rev-parse", "--verify",
+                         "refs/heads/" + second_branch})
+            .empty());
+
+  // Mid-session attach from a standard session carries dirty parent changes
+  // via stash into the new worktree and leaves the parent clean.
+  const json plain_created = result_of(client.call(
+      "session.create",
+      {{"purpose", "plain session"},
+       {"cwd", kantoku::platform::path_to_utf8(ws.workspace)}}));
+  const std::string plain_id =
+      plain_created.value("sessionId", std::string());
+  CHECK(!plain_id.empty());
+  {
+    std::ofstream dirty(ws.workspace / "dirty.txt", std::ios::binary);
+    dirty << "dirty work\n";
+  }
+  const json attached =
+      result_of(client.call("worktree.attach", {{"sessionId", plain_id}}));
+  CHECK_EQ(attached.value("mode", std::string()), std::string("worktree"));
+  const std::string carried_path =
+      attached.at("worktree").value("worktree_path", std::string());
+  CHECK(fs::exists(kantoku::platform::path_from_utf8(carried_path) /
+                   "dirty.txt"));
+  CHECK(fs::exists(kantoku::platform::path_from_utf8(carried_path) /
+                   "dirty.txt"));
+  CHECK(test_git_output(ws.workspace, {"status", "--porcelain"}).empty());
+  result_of(client.call(
+      "worktree.detach",
+      {{"sessionId", plain_id}, {"strategy", "discard"}}));
+
+  // Merge strategy: dirty worktree changes are auto-committed and merged back.
+  const json merge_created = result_of(client.call(
+      "session.create",
+      {{"purpose", "merge session"},
+       {"cwd", kantoku::platform::path_to_utf8(ws.workspace)},
+       {"useWorktree", true}}));
+  const std::string merge_id = merge_created.value("sessionId", std::string());
+  const std::string merge_path =
+      merge_created.at("data").at("worktree").value("worktree_path", std::string());
+  {
+    std::ofstream out(kantoku::platform::path_from_utf8(merge_path) /
+                          "merged.txt",
+                      std::ios::binary);
+    out << "merged\n";
+  }
+  const json merged = result_of(client.call(
+      "worktree.detach",
+      {{"sessionId", merge_id}, {"strategy", "merge"}}));
+  CHECK_EQ(merged.value("autoCommitted", false), true);
+  CHECK_EQ(merged.value("branchDeleted", false), true);
+  CHECK(fs::exists(ws.workspace / "merged.txt"));
+  CHECK(!fs::exists(kantoku::platform::path_from_utf8(merge_path)));
+
+  // Transfer strategy: uncommitted and new files are applied to the parent's
+  // working tree.
+  const json transfer_created = result_of(client.call(
+      "session.create",
+      {{"purpose", "transfer session"},
+       {"cwd", kantoku::platform::path_to_utf8(ws.workspace)},
+       {"useWorktree", true}}));
+  const std::string transfer_id =
+      transfer_created.value("sessionId", std::string());
+  const std::string transfer_path = transfer_created.at("data")
+                                        .at("worktree")
+                                        .value("worktree_path", std::string());
+  {
+    std::ofstream out(kantoku::platform::path_from_utf8(transfer_path) /
+                          "transferred.txt",
+                      std::ios::binary);
+    out << "carry me\n";
+  }
+  const json transferred = result_of(client.call(
+      "worktree.detach",
+      {{"sessionId", transfer_id}, {"strategy", "transfer"}}));
+  CHECK_EQ(transferred.value("branchDeleted", false), true);
+  CHECK(fs::exists(ws.workspace / "transferred.txt"));
+  CHECK(!fs::exists(kantoku::platform::path_from_utf8(transfer_path)));
+
+  // Session-end close: discard removes the worktree and branch, updates status.
+  const json close_created = result_of(client.call(
+      "session.create",
+      {{"purpose", "close session"},
+       {"cwd", kantoku::platform::path_to_utf8(ws.workspace)},
+       {"useWorktree", true}}));
+  const std::string close_id = close_created.value("sessionId", std::string());
+  const std::string close_path =
+      close_created.at("data").at("worktree").value("worktree_path", std::string());
+  {
+    std::ofstream out(kantoku::platform::path_from_utf8(close_path) /
+                          "closed.txt",
+                      std::ios::binary);
+    out << "discard\n";
+  }
+  const json closed = result_of(client.call(
+      "worktree.close",
+      {{"sessionId", close_id}, {"action", "discard"}}));
+  CHECK_EQ(closed.value("closed", false), true);
+  CHECK_EQ(closed.value("branchDeleted", false), true);
+  CHECK(!fs::exists(kantoku::platform::path_from_utf8(close_path)));
+  const json close_fetched =
+      result_of(client.call("session.get", {{"sessionId", close_id}}));
+  CHECK_EQ(close_fetched.at("session").at("worktree").value("status", std::string()),
+           std::string("closed"));
+
+  // Orphan worktrees listed by git are reported and pruned.
+  CHECK(run_test_git_ok(
+      ws.workspace,
+      {"worktree", "add", "-b", "wt/orphan",
+       kantoku::platform::path_to_utf8(ws.workspace / ".worktrees" / "orphan"),
+       "HEAD"}));
+  const json orphans = result_of(client.call("worktree.orphans"));
+  const fs::path expected_orphan =
+      fs::weakly_canonical(ws.workspace / ".worktrees" / "orphan");
+  bool saw_orphan = false;
+  for (const auto& item : orphans.at("orphans")) {
+    const fs::path actual = fs::weakly_canonical(
+        kantoku::platform::path_from_utf8(
+            item.value("worktree_path", std::string())));
+    if (actual == expected_orphan) {
+      saw_orphan = true;
+    }
+  }
+  CHECK(saw_orphan);
+  const json pruned =
+      result_of(client.call("worktree.prune", {{"orphans", orphans.at("orphans")}}));
+  CHECK(pruned.value("pruned", 0) >= 1);
+  CHECK(!fs::exists(ws.workspace / ".worktrees" / "orphan"));
+
+  // Non-git folders fall back to a normal session without failing creation.
+  // Use the OS temp directory (outside this source checkout) so rev-parse
+  // cannot see an enclosing repository.
+  Workspace plain_ws;
+  plain_ws.root =
+      fs::temp_directory_path() /
+      ("kantoku-worktree-nogit-" + std::to_string(++g_counter));
+  plain_ws.workspace = plain_ws.root / "workspace";
+  plain_ws.data_dir = plain_ws.workspace / ".kantoku";
+  fs::remove_all(plain_ws.root);
+  fs::create_directories(plain_ws.data_dir);
+  rpc::RpcDispatcher plain_dispatcher(dispatcher_options(plain_ws));
+  RpcClient plain_client(plain_dispatcher);
+  const json plain = result_of(plain_client.call(
+      "session.create",
+      {{"purpose", "no repo"},
+       {"cwd", kantoku::platform::path_to_utf8(plain_ws.workspace)},
+       {"useWorktree", true}}));
+  CHECK(plain.at("data").at("worktree").is_null());
+  CHECK(plain.at("data").contains("worktreeSkipped"));
+}
+
 }  // namespace
 
 int main() {
@@ -2707,6 +3020,7 @@ int main() {
   test_file_browser_rpc();
   test_session_generate_title_rpc();
   test_session_summarize_context_rpc();
+  test_worktree_rpc();
   test_topic_shift_rpc();
 
   const int failures = kantoku_test::failures();

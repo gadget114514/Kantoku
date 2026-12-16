@@ -16,6 +16,8 @@
 #include <utility>
 
 #include "core/exec/json_utf8.h"
+#include "core/exec/process.h"
+#include "core/git/worktree.h"
 #include "core/agent/context_assembler.h"
 #include "core/mcp/mcp_config.h"
 #include "core/mcp/mcp_manager.h"
@@ -362,6 +364,29 @@ class RpcPtyService {
       return false;
     }
     return true;
+  }
+
+  // Sends input to every live PTY owned by a session (used when a session
+  // switches between standard and worktree working directories).
+  bool send_to_session(const std::string& session_id, std::string_view data) {
+    std::vector<std::shared_ptr<Entry>> targets;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (const auto& [id, entry] : entries_) {
+        (void)id;
+        if (entry->session_id == session_id && entry->host &&
+            entry->host->running()) {
+          targets.push_back(entry);
+        }
+      }
+    }
+    bool sent = false;
+    for (const auto& entry : targets) {
+      if (entry->host->write(data)) {
+        sent = true;
+      }
+    }
+    return sent;
   }
 
   bool resize(const std::string& id, PtySize size, std::string* error) {
@@ -919,6 +944,22 @@ void RpcDispatcher::register_methods() {
   register_method("session.harness.set",
                   [this](const auto& p) { return session_harness_set(p); });
 
+  // worktree.*
+  register_method("worktree.detect",
+                  [this](const auto& p) { return worktree_detect(p); });
+  register_method("worktree.status",
+                  [this](const auto& p) { return worktree_status(p); });
+  register_method("worktree.attach",
+                  [this](const auto& p) { return worktree_attach(p); });
+  register_method("worktree.detach",
+                  [this](const auto& p) { return worktree_detach(p); });
+  register_method("worktree.close",
+                  [this](const auto& p) { return worktree_close(p); });
+  register_method("worktree.orphans",
+                  [this](const auto& p) { return worktree_orphans(p); });
+  register_method("worktree.prune",
+                  [this](const auto& p) { return worktree_prune(p); });
+
   // harness.*
   register_method("harness.list",
                   [this](const auto& p) { return harness_list(p); });
@@ -1459,7 +1500,12 @@ nlohmann::json RpcDispatcher::session_list(const nlohmann::json& params) {
     if (!parent_filter.empty() && info.parent_id != parent_filter) {
       continue;
     }
-    items.push_back(session_info_json(info, sessions_.graph()));
+    nlohmann::json item = session_info_json(info, sessions_.graph());
+    if (const auto loaded = sessions_.session(id);
+        loaded.has_value() && loaded->header().worktree.has_value()) {
+      item["worktree"] = loaded->header().worktree->to_json();
+    }
+    items.push_back(std::move(item));
   }
   const std::size_t count = items.size();
   return {{"sessions", std::move(items)}, {"count", count}};
@@ -1494,6 +1540,11 @@ nlohmann::json RpcDispatcher::session_get(const nlohmann::json& params) {
   }
   if (const auto* info = sessions_.node(id)) {
     result["info"] = session_info_json(*info, sessions_.graph());
+  }
+  if (loaded->header().worktree.has_value()) {
+    result["worktree"] = loaded->header().worktree->to_json();
+  } else {
+    result["worktree"] = nullptr;
   }
   return result;
 }
@@ -1590,55 +1641,113 @@ nlohmann::json RpcDispatcher::session_generate_title(
     fail(ErrorCode::NotFound, error.empty() ? "session not found: " + id
                                            : error);
   }
-  std::vector<std::string> messages;
+  // Use the opening message of the active branch so the LLM names the
+  // session from its first sentence/prompt rather than the latest turns.
   const std::vector<std::string> path_ids = loaded->path_to(loaded->active_leaf());
+  std::string first_user;
+  std::string first_any;
+  const auto strip_context = [](std::string text) {
+    while (true) {
+      const auto first = text.find_first_not_of(" \t\r\n");
+      if (first == std::string::npos) return std::string();
+      text = text.substr(first);
+      const bool context_block =
+          text.rfind("[Session folders]", 0) == 0 ||
+          text.rfind("[Session info]", 0) == 0 ||
+          text.rfind("[Session harness]", 0) == 0 ||
+          text.rfind("[Session mode]", 0) == 0 ||
+          text.rfind("[Attached files]", 0) == 0 ||
+          text.rfind("[Timestamp]", 0) == 0 ||
+          text.rfind("[CLAUDE.md", 0) == 0 ||
+          text.rfind("[Attached:", 0) == 0 ||
+          text.rfind("[SESSION PURPOSE]", 0) == 0;
+      if (!context_block) return text;
+      const std::size_t next = text.find("\n\n");
+      if (next == std::string::npos) return std::string();
+      text = text.substr(next + 2);
+    }
+  };
   for (const std::string& entry_id : path_ids) {
     const session::SessionEntry* entry = loaded->find(entry_id);
-    if (entry == nullptr) continue;
-    if (entry->type == session::EntryType::Message) {
-      const std::string role = entry->value.value("role", std::string());
-      if (role != "user" && role != "assistant" && role != "supervisor") {
-        continue;
-      }
-      std::string content = agent::ContextAssembler::content_to_text(
-          entry->value.contains("content") ? entry->value.at("content")
-                                           : nlohmann::json());
-      const auto first = content.find_first_not_of(" \t\r\n");
-      if (first == std::string::npos) continue;
-      content = content.substr(first);
-      if (content.rfind("[TOOL ", 0) == 0) continue;
-      if (content.rfind("[SESSION PURPOSE]", 0) == 0) continue;
-      messages.push_back(role + ": " +
-                         platform::truncate_utf8_bytes(content, 1600));
-    } else if (entry->type == session::EntryType::Compaction) {
-      const std::string summary = entry->value.value("summary", std::string());
-      if (!summary.empty()) {
-        messages.push_back("summary: " +
-                           platform::truncate_utf8_bytes(summary, 1600));
-      }
+    if (entry == nullptr || entry->type != session::EntryType::Message) {
+      continue;
+    }
+    const std::string role = entry->value.value("role", std::string());
+    if (role != "user" && role != "assistant" && role != "supervisor") {
+      continue;
+    }
+    std::string content = agent::ContextAssembler::content_to_text(
+        entry->value.contains("content") ? entry->value.at("content")
+                                         : nlohmann::json());
+    content = strip_context(std::move(content));
+    if (content.empty()) continue;
+    if (content.rfind("[TOOL ", 0) == 0) continue;
+    if (first_any.empty()) first_any = content;
+    if (role == "user" && first_user.empty()) {
+      first_user = content;
+      break;
     }
   }
-  std::string source;
-  const std::size_t keep_recent = 8;
-  if (messages.size() <= keep_recent) {
-    for (const auto& line : messages) {
-      source += line;
-      source += "\n";
-    }
-  } else {
-    source += messages.front() + "\n";
-    for (std::size_t i = messages.size() - keep_recent; i < messages.size();
-         ++i) {
-      source += messages[i] + "\n";
-    }
-  }
-  source = platform::truncate_utf8_bytes(source, 6000);
+  std::string source = !first_user.empty() ? first_user : first_any;
+  source = platform::truncate_utf8_bytes(source, 4000);
   if (source.empty()) {
     fail(ErrorCode::InvalidParams,
          "session has no conversation content to name");
   }
+  SessionTitleOptions title_options;
+  title_options.model = param_string(params, "model", options_.model);
+  title_options.provider = param_string(params, "provider");
+  title_options.api_key_spec = param_string(params, "apiKeySpec");
+  title_options.provider_kind = param_string(params, "providerKind");
+  title_options.provider_base_url = param_string(params, "providerBaseUrl");
+  title_options.clear_api_key = param_bool(params, "clearApiKey", false);
+  if (params.contains("providerHeaders") &&
+      params["providerHeaders"].is_object()) {
+    for (const auto& [name, value] : params["providerHeaders"].items()) {
+      if (value.is_string()) {
+        title_options.provider_headers.emplace_back(
+            name, value.get<std::string>());
+      }
+    }
+  }
+  // Resolve catalog provider ids exactly like agent.prompt does.
+  if (!title_options.provider.empty() && catalog_ != nullptr &&
+      !catalog_->is_builtin_provider_id(title_options.provider)) {
+    const nlohmann::json resolved = catalog_->resolve_provider(
+        {{"providerId", title_options.provider},
+         {"model", title_options.model}});
+    if (resolved.value("ok", false)) {
+      title_options.provider_kind =
+          resolved.value("kind", std::string());
+      title_options.provider_base_url =
+          resolved.value("baseUrl", std::string());
+      if (resolved.contains("headers") &&
+          resolved.at("headers").is_object()) {
+        title_options.provider_headers.clear();
+        for (const auto& [name, value] : resolved.at("headers").items()) {
+          if (value.is_string()) {
+            title_options.provider_headers.emplace_back(
+                name, value.get<std::string>());
+          }
+        }
+      }
+      if (title_options.api_key_spec.empty()) {
+        title_options.api_key_spec =
+            resolved.value("apiKeySpec", std::string());
+      }
+      title_options.clear_api_key = resolved.value("anonymous", false);
+      if (title_options.model.empty() || !param_has(params, "model")) {
+        const std::string catalog_model =
+            resolved.value("model", std::string());
+        if (!catalog_model.empty()) {
+          title_options.model = catalog_model;
+        }
+      }
+    }
+  }
   std::string title_error;
-  const std::string title = agent_->suggest_session_title(source, &title_error);
+  const std::string title =
+      agent_->suggest_session_title(source, title_options, &title_error);
   if (title.empty()) {
     fail(ErrorCode::ApplicationError,
          title_error.empty() ? "failed to generate session title" : title_error);
@@ -1674,6 +1783,433 @@ nlohmann::json RpcDispatcher::session_summarize_context(
               {"tokensAfter", result.value("tokensAfter", 0)},
               {"usedLlm", result.value("usedLlm", false)}});
   return result;
+}
+
+namespace {
+
+std::filesystem::path resolve_worktree_path(
+    const std::string& raw, const std::filesystem::path& workspace) {
+  if (raw.empty()) {
+    return {};
+  }
+  std::filesystem::path path = platform::path_from_utf8(raw);
+  if (path.is_relative()) {
+    path = workspace / path;
+  }
+  return path.lexically_normal();
+}
+
+std::string pty_change_directory_command(const std::string& cwd) {
+  std::string escaped;
+  escaped.reserve(cwd.size() + 4);
+  for (const char ch : cwd) {
+    if (ch == '"') {
+      escaped += "\\\"";
+    } else {
+      escaped.push_back(ch);
+    }
+  }
+  // `pushd` exists in PowerShell, cmd.exe and POSIX shells and changes drive
+  // on Windows too, so it is a portable "cd" for an existing PTY.
+  return "pushd \"" + escaped + "\"\r";
+}
+
+}  // namespace
+
+nlohmann::json RpcDispatcher::worktree_detect(const nlohmann::json& params) {
+  std::string raw = param_string(params, "path");
+  if (raw.empty()) {
+    raw = param_string(params, "cwd", param_string(params, "folder"));
+  }
+  std::filesystem::path path = options_.workspace;
+  if (!raw.empty()) {
+    path = resolve_worktree_path(raw, options_.workspace);
+  }
+  auto runner = exec::make_process_runner();
+  const git::RepositoryInfo info = git::detect_repository(path, *runner);
+  return {{"ok", true},
+          {"isRepository", info.is_repository},
+          {"repoRoot",
+           info.is_repository ? platform::path_to_utf8(info.repo_root)
+                              : std::string()},
+          {"baseBranch", info.base_branch},
+          {"error", info.error}};
+}
+
+nlohmann::json RpcDispatcher::worktree_status(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = session_id_param(params);
+  if (id.empty()) {
+    fail(ErrorCode::InvalidParams, "sessionId is required");
+  }
+  std::string error;
+  const auto loaded = load_session(id, &error);
+  if (!loaded.has_value()) {
+    fail(ErrorCode::NotFound, error.empty() ? "session not found: " + id
+                                           : error);
+  }
+  nlohmann::json result = {{"ok", true},
+                           {"sessionId", id},
+                           {"mode", "standard"},
+                           {"active", false},
+                           {"dirty", false},
+                           {"changedFiles", 0},
+                           {"changes", nlohmann::json::array()},
+                           {"exists", false}};
+  const auto& worktree = loaded->header().worktree;
+  if (!worktree.has_value()) {
+    result["worktree"] = nullptr;
+    return result;
+  }
+  const std::string mode =
+      worktree->mode.empty()
+          ? (worktree->worktree_path.empty() ? "standard" : "worktree")
+          : worktree->mode;
+  result["worktree"] = worktree->to_json();
+  result["mode"] = mode;
+  result["active"] = worktree->uses_worktree();
+  if (!worktree->uses_worktree()) {
+    return result;
+  }
+  const std::filesystem::path wt_path =
+      platform::path_from_utf8(worktree->worktree_path);
+  std::error_code ec;
+  result["exists"] = std::filesystem::is_directory(wt_path, ec);
+  auto runner = exec::make_process_runner();
+  const git::WorktreeStatus status =
+      git::worktree_status(*worktree, *runner);
+  result["dirty"] = status.dirty;
+  result["changedFiles"] = status.changed_files;
+  nlohmann::json changes = nlohmann::json::array();
+  for (std::size_t i = 0;
+       i < status.changes.size() && i < 100; ++i) {
+    changes.push_back(status.changes[i]);
+  }
+  result["changes"] = std::move(changes);
+  if (!status.error.empty()) {
+    result["error"] = status.error;
+  }
+  return result;
+}
+
+nlohmann::json RpcDispatcher::worktree_attach(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = session_id_param(params);
+  if (id.empty()) {
+    fail(ErrorCode::InvalidParams, "sessionId is required");
+  }
+  std::string error;
+  auto loaded = load_session(id, &error);
+  if (!loaded.has_value()) {
+    fail(ErrorCode::NotFound, error.empty() ? "session not found: " + id
+                                           : error);
+  }
+  auto& header = loaded->header();
+  if (header.worktree.has_value() && header.worktree->uses_worktree()) {
+    return {{"ok", true},
+            {"sessionId", id},
+            {"alreadyAttached", true},
+            {"mode", "worktree"},
+            {"cwd", header.cwd},
+            {"worktree", header.worktree->to_json()}};
+  }
+
+  std::string raw_source = param_string(params, "path");
+  if (raw_source.empty()) {
+    raw_source = param_string(params, "cwd");
+  }
+  std::filesystem::path source_path;
+  if (!raw_source.empty()) {
+    source_path = resolve_worktree_path(raw_source, options_.workspace);
+  } else if (header.worktree.has_value() &&
+             !header.worktree->repo_root.empty()) {
+    source_path = platform::path_from_utf8(header.worktree->repo_root);
+  } else if (!header.cwd.empty()) {
+    source_path = platform::path_from_utf8(header.cwd);
+  } else {
+    source_path = options_.workspace;
+  }
+
+  bool carry_changes = param_bool(params, "carryChanges", true);
+  if (params.contains("carry_changes")) {
+    carry_changes = param_bool(params, "carry_changes", carry_changes);
+  }
+  auto runner = exec::make_process_runner();
+  std::string attach_error;
+  auto worktree =
+      git::attach_worktree(id, source_path, *runner, carry_changes,
+                           &attach_error);
+  if (!worktree.has_value()) {
+    fail(ErrorCode::ApplicationError,
+         attach_error.empty() ? "failed to create git worktree" : attach_error,
+         {{"errorClass", "worktree_attach_failed"}});
+  }
+  worktree->session_id = id;
+  worktree->mode = "worktree";
+  worktree->status = "active";
+  worktree->active_cwd = worktree->worktree_path;
+  header.cwd = worktree->worktree_path;
+  header.worktree = *worktree;
+  std::string save_error;
+  if (!loaded->save(&save_error)) {
+    fail(ErrorCode::ApplicationError,
+         save_error.empty() ? "failed to save session" : save_error);
+  }
+  sessions_.update_session_header(id, header, nullptr);
+  if (pty_ && pty_->available()) {
+    pty_->send_to_session(id, pty_change_directory_command(header.cwd));
+  }
+  const nlohmann::json worktree_json = worktree->to_json();
+  emit_event("session.worktree_changed",
+             {{"sessionId", id},
+              {"mode", "worktree"},
+              {"cwd", header.cwd},
+              {"worktree", worktree_json}});
+  return {{"ok", true},
+          {"sessionId", id},
+          {"alreadyAttached", false},
+          {"mode", "worktree"},
+          {"cwd", header.cwd},
+          {"worktree", worktree_json}};
+}
+
+nlohmann::json RpcDispatcher::worktree_detach(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = session_id_param(params);
+  if (id.empty()) {
+    fail(ErrorCode::InvalidParams, "sessionId is required");
+  }
+  std::string error;
+  auto loaded = load_session(id, &error);
+  if (!loaded.has_value()) {
+    fail(ErrorCode::NotFound, error.empty() ? "session not found: " + id
+                                           : error);
+  }
+  auto& header = loaded->header();
+  if (!header.worktree.has_value() || !header.worktree->uses_worktree()) {
+    fail(ErrorCode::InvalidParams,
+         "session is not using a git worktree",
+         {{"errorClass", "worktree_not_active"}});
+  }
+  const session::SessionWorktree original = *header.worktree;
+  const session::SessionHeader original_header = header;
+  std::string strategy = param_string(params, "strategy");
+  if (strategy.empty()) {
+    strategy = param_string(params, "action");
+  }
+  if (strategy.empty()) {
+    strategy = "keep";
+  }
+  const std::string message = param_string(params, "message");
+  const std::string repo_root = original.repo_root;
+
+  // Move the session cwd out of the worktree and notify PTYs before removing
+  // the directory; Windows refuses to delete a directory that is a shell's
+  // current directory.
+  header.cwd = repo_root;
+  if (header.worktree.has_value()) {
+    header.worktree->mode = "standard";
+    header.worktree->active_cwd = repo_root;
+    header.worktree->worktree_path.clear();
+  }
+  if (!loaded->save(&error)) {
+    fail(ErrorCode::ApplicationError,
+         error.empty() ? "failed to save session" : error);
+  }
+  sessions_.update_session_header(id, header, nullptr);
+  if (pty_ && pty_->available()) {
+    pty_->send_to_session(id, pty_change_directory_command(repo_root));
+  }
+
+  auto runner = exec::make_process_runner();
+  bool branch_deleted = false;
+  bool auto_committed = false;
+  std::string detach_error;
+  if (!git::detach_worktree(original, *runner, strategy, message,
+                            &branch_deleted, &auto_committed,
+                            &detach_error)) {
+    loaded->header() = original_header;
+    loaded->save(nullptr);
+    sessions_.update_session_header(id, original_header, nullptr);
+    std::error_code ec;
+    if (pty_ && pty_->available() &&
+        std::filesystem::is_directory(
+            platform::path_from_utf8(original.worktree_path), ec)) {
+      pty_->send_to_session(
+          id, pty_change_directory_command(original.worktree_path));
+    }
+    fail(ErrorCode::ApplicationError,
+         detach_error.empty() ? "failed to detach git worktree" : detach_error,
+         {{"errorClass", "worktree_detach_failed"}});
+  }
+
+  auto& updated = *loaded->header().worktree;
+  updated.mode = "standard";
+  updated.active_cwd = repo_root;
+  updated.worktree_path.clear();
+  updated.status = "standard";
+  if (branch_deleted || strategy == "discard") {
+    updated.branch_name.clear();
+  }
+  if (!loaded->save(&error)) {
+    fail(ErrorCode::ApplicationError,
+         error.empty() ? "failed to save session" : error);
+  }
+  sessions_.update_session_header(id, loaded->header(), nullptr);
+  const nlohmann::json worktree_json = loaded->header().worktree->to_json();
+  emit_event("session.worktree_changed",
+             {{"sessionId", id},
+              {"mode", "standard"},
+              {"cwd", repo_root},
+              {"branchDeleted", branch_deleted},
+              {"autoCommitted", auto_committed},
+              {"worktree", worktree_json}});
+  return {{"ok", true},
+          {"sessionId", id},
+          {"mode", "standard"},
+          {"cwd", repo_root},
+          {"branchDeleted", branch_deleted},
+          {"autoCommitted", auto_committed},
+          {"worktree", worktree_json}};
+}
+
+nlohmann::json RpcDispatcher::worktree_close(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = session_id_param(params);
+  if (id.empty()) {
+    fail(ErrorCode::InvalidParams, "sessionId is required");
+  }
+  std::string error;
+  auto loaded = load_session(id, &error);
+  if (!loaded.has_value()) {
+    fail(ErrorCode::NotFound, error.empty() ? "session not found: " + id
+                                           : error);
+  }
+  auto& header = loaded->header();
+  if (!header.worktree.has_value() || !header.worktree->uses_worktree()) {
+    fail(ErrorCode::InvalidParams,
+         "session is not using a git worktree",
+         {{"errorClass", "worktree_not_active"}});
+  }
+  const session::SessionWorktree original = *header.worktree;
+  const session::SessionHeader original_header = header;
+  std::string action = param_string(params, "action");
+  if (action.empty()) {
+    action = param_string(params, "strategy");
+  }
+  const std::string message = param_string(params, "message");
+  const std::string repo_root = original.repo_root;
+
+  header.cwd = repo_root;
+  if (header.worktree.has_value()) {
+    header.worktree->mode = "standard";
+    header.worktree->active_cwd = repo_root;
+    header.worktree->worktree_path.clear();
+  }
+  if (!loaded->save(&error)) {
+    fail(ErrorCode::ApplicationError,
+         error.empty() ? "failed to save session" : error);
+  }
+  sessions_.update_session_header(id, header, nullptr);
+  if (pty_ && pty_->available()) {
+    pty_->send_to_session(id, pty_change_directory_command(repo_root));
+  }
+
+  auto runner = exec::make_process_runner();
+  bool branch_deleted = false;
+  std::string close_error;
+  if (!git::close_worktree(original, *runner, action, message, &branch_deleted,
+                           &close_error)) {
+    loaded->header() = original_header;
+    loaded->save(nullptr);
+    sessions_.update_session_header(id, original_header, nullptr);
+    std::error_code ec;
+    if (pty_ && pty_->available() &&
+        std::filesystem::is_directory(
+            platform::path_from_utf8(original.worktree_path), ec)) {
+      pty_->send_to_session(
+          id, pty_change_directory_command(original.worktree_path));
+    }
+    fail(ErrorCode::ApplicationError,
+         close_error.empty() ? "failed to close git worktree" : close_error,
+         {{"errorClass", "worktree_close_failed"}});
+  }
+
+  auto& updated = *loaded->header().worktree;
+  updated.mode = "standard";
+  updated.active_cwd = repo_root;
+  updated.worktree_path.clear();
+  updated.status = "closed";
+  if (branch_deleted || action == "discard") {
+    updated.branch_name.clear();
+  }
+  if (!loaded->save(&error)) {
+    fail(ErrorCode::ApplicationError,
+         error.empty() ? "failed to save session" : error);
+  }
+  sessions_.update_session_header(id, loaded->header(), nullptr);
+  const nlohmann::json worktree_json = loaded->header().worktree->to_json();
+  emit_event("session.worktree_changed",
+             {{"sessionId", id},
+              {"mode", "standard"},
+              {"cwd", repo_root},
+              {"closed", true},
+              {"branchDeleted", branch_deleted},
+              {"worktree", worktree_json}});
+  return {{"ok", true},
+          {"sessionId", id},
+          {"mode", "standard"},
+          {"cwd", repo_root},
+          {"closed", true},
+          {"branchDeleted", branch_deleted},
+          {"worktree", worktree_json}};
+}
+
+nlohmann::json RpcDispatcher::worktree_orphans(const nlohmann::json& params) {
+  (void)params;
+  auto runner = exec::make_process_runner();
+  const std::vector<git::OrphanWorktree> orphans =
+      git::find_orphan_worktrees(options_.data_dir, options_.workspace,
+                                 *runner);
+  nlohmann::json items = nlohmann::json::array();
+  for (const auto& orphan : orphans) {
+    items.push_back({{"repo_root", orphan.repo_root},
+                     {"worktree_path", orphan.worktree_path},
+                     {"branch_name", orphan.branch_name}});
+  }
+  return {{"ok", true}, {"orphans", items}, {"count", items.size()}};
+}
+
+nlohmann::json RpcDispatcher::worktree_prune(const nlohmann::json& params) {
+  auto runner = exec::make_process_runner();
+  std::vector<git::OrphanWorktree> orphans;
+  if (params.contains("orphans") && params["orphans"].is_array()) {
+    for (const auto& item : params["orphans"]) {
+      if (!item.is_object()) {
+        continue;
+      }
+      git::OrphanWorktree orphan;
+      orphan.repo_root = item.value("repo_root", std::string());
+      orphan.worktree_path = item.value("worktree_path", std::string());
+      orphan.branch_name = item.value("branch_name", std::string());
+      if (!orphan.repo_root.empty() && !orphan.worktree_path.empty()) {
+        orphans.push_back(std::move(orphan));
+      }
+    }
+  } else {
+    orphans = git::find_orphan_worktrees(options_.data_dir, options_.workspace,
+                                         *runner);
+  }
+  if (orphans.empty()) {
+    return {{"ok", true}, {"pruned", 0}};
+  }
+  std::string error;
+  if (!git::prune_worktrees(orphans, *runner, &error)) {
+    fail(ErrorCode::ApplicationError,
+         error.empty() ? "failed to prune orphan worktrees" : error);
+  }
+  emit_event("worktree.pruned", {{"count", orphans.size()}});
+  return {{"ok", true}, {"pruned", orphans.size()}};
 }
 
 nlohmann::json RpcDispatcher::session_output(const nlohmann::json& params) {
@@ -3358,7 +3894,15 @@ nlohmann::json RpcDispatcher::pty_spawn(const nlohmann::json& params) {
 
   PtyLaunchOptions options;
   options.command = std::move(command_line);
-  const std::string cwd = param_string(params, "cwd");
+  const std::string session_id = param_string(params, "sessionId");
+  std::string cwd = param_string(params, "cwd");
+  if (cwd.empty() && !session_id.empty()) {
+    std::string load_error;
+    const auto session = load_session(session_id, &load_error);
+    if (session.has_value() && !session->header().cwd.empty()) {
+      cwd = session->header().cwd;
+    }
+  }
   std::filesystem::path working_directory = options_.workspace;
   if (!cwd.empty()) {
     working_directory = kantoku::platform::path_from_utf8(cwd);
@@ -3384,7 +3928,6 @@ nlohmann::json RpcDispatcher::pty_spawn(const nlohmann::json& params) {
   options.size.rows = std::clamp(param_int(params, "rows", 24), 5, 200);
   options.scrollback_limit = static_cast<std::size_t>(
       std::clamp(param_int(params, "scrollback", 1000), 100, 10000));
-  const std::string session_id = param_string(params, "sessionId");
 
   std::string error;
   const std::string id = pty_->spawn(options, session_id, &error);

@@ -66,6 +66,16 @@ struct AgentPromptRequest {
       approve_outside_path;
 };
 
+struct SessionTitleOptions {
+  std::string model;
+  std::string provider;
+  std::string api_key_spec;
+  std::string provider_kind;
+  std::string provider_base_url;
+  std::vector<std::pair<std::string, std::string>> provider_headers;
+  bool clear_api_key = false;
+};
+
 // The agent side of the dispatcher.  The CLI / GUI provide an implementation;
 // tests can provide a fake.  Implementations must tolerate steer/follow_up
 // being called from another thread while prompt() is running.
@@ -101,8 +111,10 @@ class IAgentService {
   // Asks the configured LLM for a short session title summarizing the
   // supplied conversation text. Returns an empty string on failure.
   virtual std::string suggest_session_title(const std::string& content,
+                                            const SessionTitleOptions& options,
                                             std::string* error) {
     (void)content;
+    (void)options;
     if (error != nullptr) {
       *error = "session title generation is not supported by this runtime";
     }
@@ -161,6 +173,7 @@ class SessionAgentService final : public IAgentService {
   bool cancel(const std::string& session_id, std::string* error) override;
   nlohmann::json status() const override;
   std::string suggest_session_title(const std::string& content,
+                                    const SessionTitleOptions& options,
                                     std::string* error) override;
   nlohmann::json summarize_context(const std::string& session_id,
                                    std::string* error) override;

@@ -643,7 +643,7 @@ export function installDemoBridge() {
       case "rpc.version":
         return {
           name: "kantoku-demo",
-          version: "0.0.3",
+          version: "0.0.4",
           protocolVersion: "1.0",
           jsonrpc: "2.0",
           methods: ["workspace.status", "session.list", "task.list"],
@@ -851,6 +851,34 @@ export function installDemoBridge() {
         }
         return { ok: true };
       }
+      case "worktree.detect":
+        return {
+          ok: true,
+          isRepository: false,
+          repoRoot: "",
+          baseBranch: "",
+          error: "",
+        };
+      case "worktree.status":
+        return {
+          ok: true,
+          sessionId: params.sessionId,
+          mode: "standard",
+          active: false,
+          dirty: false,
+          changedFiles: 0,
+          changes: [],
+          exists: false,
+          worktree: null,
+        };
+      case "worktree.orphans":
+        return { ok: true, orphans: [], count: 0 };
+      case "worktree.prune":
+        return { ok: true, pruned: 0 };
+      case "worktree.attach":
+      case "worktree.detach":
+      case "worktree.close":
+        throw new Error("worktree operations are unavailable in demo mode");
       case "session.create":
         return { ok: true, sessionId: "sess_demo_new", data: {} };
       case "session.archive":
@@ -871,7 +899,7 @@ export function installDemoBridge() {
       case "project.create": {
         const project = {
           id: `P-${projects.length + 1}`,
-          title: params.title || "New project",
+          title: params.title || "New group",
           goal: "",
           status: "active",
           pinned: false,

@@ -88,8 +88,8 @@ export class SessionsView {
       type: "button",
       class: `caret${group.collapsed ? " collapsed" : ""}`,
       "aria-label": group.collapsed
-        ? t("sessions.project.expand", "Expand project")
-        : t("sessions.project.collapse", "Collapse project"),
+        ? t("sessions.project.expand", "Expand group")
+        : t("sessions.project.collapse", "Collapse group"),
       "aria-expanded": String(!group.collapsed),
       text: "▾",
     });
@@ -123,11 +123,11 @@ export class SessionsView {
       type: "button",
       class: `pin${group.pinned ? " pinned" : ""}`,
       title: group.pinned
-        ? t("sessions.project.unpin", "Unpin project")
-        : t("sessions.project.pin", "Pin project"),
+        ? t("sessions.project.unpin", "Unpin group")
+        : t("sessions.project.pin", "Pin group"),
       "aria-label": group.pinned
-        ? t("sessions.project.unpin", "Unpin project")
-        : t("sessions.project.pin", "Pin project"),
+        ? t("sessions.project.unpin", "Unpin group")
+        : t("sessions.project.pin", "Pin group"),
       text: group.pinned ? "★" : "☆",
     });
     pin.addEventListener("click", (event) => {
@@ -136,7 +136,7 @@ export class SessionsView {
     });
     if (group.pinned && !group.unclassified) {
       pin.draggable = true;
-      pin.title = t("sessions.project.reorder", "Drag onto another pinned project to reorder");
+      pin.title = t("sessions.project.reorder", "Drag onto another pinned group to reorder");
       pin.addEventListener("dragstart", (event) => {
         draggingProjectId = group.id;
         event.dataTransfer.effectAllowed = "move";
@@ -155,8 +155,8 @@ export class SessionsView {
     const menu = h("button", {
       type: "button",
       class: "icon-button",
-      title: t("sessions.project.actions", "Project actions"),
-      "aria-label": t("sessions.project.actions", "Project actions"),
+      title: t("sessions.project.actions", "Group actions"),
+      "aria-label": t("sessions.project.actions", "Group actions"),
       text: "⋯",
     });
     menu.addEventListener("click", (event) => {
@@ -256,7 +256,7 @@ export class SessionsView {
             class: "group-empty",
             text: group.unclassified
               ? t("sessions.group.empty.unclassified", "No sessions directly under the Workspace.")
-              : t("sessions.group.empty.project", "No sessions in this project."),
+              : t("sessions.group.empty.project", "No sessions in this group."),
           }),
         );
       }

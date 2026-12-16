@@ -300,6 +300,14 @@ class RpcDispatcher {
   nlohmann::json session_generate_title(const nlohmann::json& params);
   nlohmann::json session_summarize_context(const nlohmann::json& params);
 
+  nlohmann::json worktree_detect(const nlohmann::json& params);
+  nlohmann::json worktree_status(const nlohmann::json& params);
+  nlohmann::json worktree_attach(const nlohmann::json& params);
+  nlohmann::json worktree_detach(const nlohmann::json& params);
+  nlohmann::json worktree_close(const nlohmann::json& params);
+  nlohmann::json worktree_orphans(const nlohmann::json& params);
+  nlohmann::json worktree_prune(const nlohmann::json& params);
+
   // Resolves params.sessionId, falling back to the dispatcher default.
   std::string session_id_param(const nlohmann::json& params) const;
   std::optional<session::Session> load_session(const std::string& id,

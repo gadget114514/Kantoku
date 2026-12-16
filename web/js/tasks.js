@@ -420,7 +420,7 @@ export class TasksView {
     const detail = h("div", { class: "task-detail" });
     detail.style.setProperty("--depth", String(Math.min(depth, 10)));
     const meta = [];
-    if (task.projectId) meta.push(`${t("tasks.detail.project", "project")} ${task.projectId}`);
+    if (task.projectId) meta.push(`${t("tasks.detail.project", "group")} ${task.projectId}`);
     if (task.parentId) meta.push(`${t("tasks.detail.parent", "parent")} ${task.parentId}`);
     if (task.linkedSessions && task.linkedSessions.length) {
       meta.push(`${t("tasks.detail.sessions", "sessions")} ${task.linkedSessions.join(", ")}`);

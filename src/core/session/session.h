@@ -32,6 +32,33 @@ enum class EntryType {
 std::string_view entry_type_name(EntryType type);
 EntryType entry_type_from_string(std::string_view name);
 
+// One-to-one session <-> git worktree binding stored in the session header.
+// The JSON keys follow the harness worktree data model (snake_case).
+struct SessionWorktree {
+  std::string session_id;
+  // "worktree" (isolated worktree) or "standard" (parent repo / folder).
+  std::string mode = "worktree";
+  std::string repo_root;
+  // Current working directory for the session (worktree path or repo root).
+  std::string active_cwd;
+  // Empty / null when the session is in standard mode.
+  std::string worktree_path;
+  std::string branch_name;
+  std::string base_branch;
+  std::string status = "active";
+  std::string created_at;
+
+  bool empty() const {
+    return session_id.empty() && repo_root.empty() && worktree_path.empty() &&
+           branch_name.empty() && active_cwd.empty();
+  }
+  bool uses_worktree() const {
+    return mode == "worktree" && !worktree_path.empty();
+  }
+  nlohmann::json to_json() const;
+  static SessionWorktree from_json(const nlohmann::json& value);
+};
+
 struct SessionHeader {
   int version = 1;
   std::string id;
@@ -44,6 +71,8 @@ struct SessionHeader {
   // old session files without it load fine and fall back to "coding".
   std::string harness;
   std::vector<std::string> tags;
+  // Optional 1:1 git worktree binding for this session.
+  std::optional<SessionWorktree> worktree;
 
   nlohmann::json to_json() const;
   static SessionHeader from_json(const nlohmann::json& value);

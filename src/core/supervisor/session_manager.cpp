@@ -5,8 +5,11 @@
 #include <set>
 #include <sstream>
 
+#include "core/exec/process.h"
+#include "core/git/worktree.h"
 #include "core/project/ports.h"
 #include "core/supervisor/types.h"
+#include "platform/platform.h"
 
 namespace kantoku::supervisor {
 namespace {
@@ -193,6 +196,16 @@ SessionManageRequest SessionManageRequest::from_json(
   request.harness = json_string(arguments, "harness");
   request.status = json_string(arguments, "status");
   request.message = json_string(arguments, "message");
+  request.cwd = json_string(arguments, "cwd");
+  request.folders = json_strings(arguments, "folders");
+  if (arguments.contains("useWorktree") ||
+      arguments.contains("use_worktree")) {
+    request.has_use_worktree = true;
+    const auto& flag = arguments.contains("useWorktree")
+                           ? arguments.at("useWorktree")
+                           : arguments.at("use_worktree");
+    request.use_worktree = flag.is_boolean() && flag.get<bool>();
+  }
   request.attachments = json_strings(arguments, "attachments");
   request.from_port = json_string(arguments, "fromPort");
   request.to_port = json_string(arguments, "toPort");
@@ -230,6 +243,12 @@ SessionManager::SessionManager(SessionManagerOptions options)
     : options_(std::move(options)),
       projects_(options_.data_dir),
       graph_(options_.data_dir, options_.workspace) {
+  if (options_.process_runner != nullptr) {
+    process_runner_ = options_.process_runner;
+  } else {
+    owned_process_runner_ = exec::make_process_runner();
+    process_runner_ = owned_process_runner_.get();
+  }
   projects_.initialize();
   graph_.load();
   restore_graph_sessions();
@@ -690,12 +709,52 @@ SessionManageResult SessionManager::create(
     return result;
   }
 
+  std::string requested_cwd = request.cwd;
+  if (requested_cwd.empty() && !request.folders.empty()) {
+    requested_cwd = request.folders.front();
+  }
+  std::filesystem::path source_path = options_.workspace;
+  if (!requested_cwd.empty()) {
+    source_path = platform::path_from_utf8(requested_cwd);
+    if (source_path.is_relative()) {
+      source_path = options_.workspace / source_path;
+    }
+    source_path = source_path.lexically_normal();
+  }
   const std::string header_project = parent == nullptr ? project_id : "";
   session::Session created =
       session::Session::create_in(options_.data_dir, request.purpose,
-                                  options_.workspace.string(), header_project);
+                                  platform::path_to_utf8(source_path),
+                                  header_project);
   if (!request.harness.empty()) {
     created.header().harness = request.harness;
+  }
+
+  std::string worktree_skip_reason;
+  if (request.use_worktree && process_runner_ != nullptr) {
+    std::string worktree_error;
+    auto worktree = git::create_worktree(
+        created.header().id, source_path, *process_runner_, &worktree_error);
+    if (worktree.has_value()) {
+      created.header().cwd = worktree->worktree_path;
+      created.header().worktree = std::move(worktree);
+    } else if (worktree_error.rfind("not a git repository", 0) == 0) {
+      // Non-git folders fall back to a normal session (design note: only
+      // repositories need isolation).
+      worktree_skip_reason = worktree_error;
+    } else {
+      std::error_code remove_error;
+      std::filesystem::remove(created.path(), remove_error);
+      result.ok = false;
+      result.error_class = "worktree_create_failed";
+      result.error = worktree_error.empty()
+                         ? "failed to create git worktree"
+                         : worktree_error;
+      result.next_actions = {
+          "verify git is installed and the repository has an initial commit",
+          "retry with useWorktree=false to use the folder directly"};
+      return result;
+    }
   }
 
   SessionNodeInfo info;
@@ -777,7 +836,17 @@ SessionManageResult SessionManager::create(
       {"purpose", info.purpose},
       {"taskIds", info.task_ids},
       {"initialContext", context},
+      {"cwd", created.header().cwd},
   };
+  if (sessions_.at(info.id).header().worktree.has_value()) {
+    result.data["worktree"] =
+        sessions_.at(info.id).header().worktree->to_json();
+  } else {
+    result.data["worktree"] = nullptr;
+  }
+  if (!worktree_skip_reason.empty()) {
+    result.data["worktreeSkipped"] = worktree_skip_reason;
+  }
   record_audit("create", actor, request.purpose, info.id, result.data);
   return result;
 }
@@ -793,6 +862,17 @@ bool SessionManager::set_harness(const std::string& id,
     return false;
   }
   it->second.header().harness = harness;
+  return it->second.save(error);
+}
+
+bool SessionManager::update_session_header(const std::string& id,
+                                           const session::SessionHeader& header,
+                                           std::string* error) {
+  const auto it = sessions_.find(id);
+  if (it == sessions_.end()) {
+    return true;
+  }
+  it->second.header() = header;
   return it->second.save(error);
 }
 

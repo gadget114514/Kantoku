@@ -3905,6 +3905,20 @@ button.solid.danger:hover:not(:disabled) {
   white-space: nowrap;
 }
 
+.chat-meta-worktree {
+  flex: none;
+  color: var(--accent, #4aa3df);
+  font-family: var(--mono);
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-meta-worktree.dirty {
+  color: var(--warn, #d79b3a);
+}
+
 .chat-usage {
   flex: none;
   padding: 2px 9px;

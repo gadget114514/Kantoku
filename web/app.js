@@ -156,6 +156,7 @@ const state = {
   activeSession: null,
   activeContextTokens: null,
   activeSessionLastTs: "",
+  activeWorktreeStatus: null,
   harnesses: [],
   harnessErrors: [],
   activeHarness: null,
@@ -1162,6 +1163,7 @@ async function loadActiveSession({ seen = false } = {}) {
     chat.showError(describeError(read.error), read.error?.data || null);
     renderHeader();
   }
+  void refreshActiveWorktreeStatus();
 }
 
 async function selectSession(id, { seen = true } = {}) {
@@ -1177,6 +1179,7 @@ async function selectSession(id, { seen = true } = {}) {
     state.activeHarness = null;
     state.activeContextTokens = null;
     state.activeSessionLastTs = "";
+    state.activeWorktreeStatus = null;
     chat.setTitle(t("common.loading", "Loading…"));
     chat.clear();
     restoreSessionUiState(id);
@@ -1232,6 +1235,7 @@ async function reloadActiveSessionEntries(
     sessionMetaSummary(),
   );
   renderHeader();
+  void refreshActiveWorktreeStatus();
 }
 
 async function refreshActiveSessionUsage() {
@@ -1381,8 +1385,31 @@ function sessionFolderPath() {
   return folders[0] || "";
 }
 
+function sessionWorktreeInfo(sessionId = state.activeSessionId) {
+  if (!sessionId) return null;
+  if (state.activeSessionId === sessionId) {
+    const active =
+      state.activeSession?.session?.worktree ||
+      state.activeSession?.worktree ||
+      state.activeSession?.info?.worktree;
+    if (active) return active;
+  }
+  const item = state.sessions.find((entry) => entry.sessionId === sessionId);
+  return item?.worktree || null;
+}
+
+function isWorktreeActive(worktree) {
+  if (!worktree || !worktree.worktree_path) return false;
+  if (worktree.status === "closed") return false;
+  return !worktree.mode || worktree.mode === "worktree";
+}
+
 function sessionFoldersList() {
   const pref = currentSessionPref();
+  const activeWorktree = sessionWorktreeInfo(state.activeSessionId);
+  if (isWorktreeActive(activeWorktree)) {
+    return [activeWorktree.worktree_path];
+  }
   const base =
     state.activeSession?.session?.cwd ||
     state.activeSession?.info?.cwd ||
@@ -1392,6 +1419,27 @@ function sessionFoldersList() {
     ? pref.folders
     : [pref?.cwd || base];
   return [...new Set(raw.map((item) => String(item || "").trim()).filter(Boolean))];
+}
+
+function setSessionCwdPref(sessionId, cwd) {
+  if (!sessionId || !cwd) return;
+  const all = state.sessionPrefs || loadSessionPrefs();
+  const pref = all[sessionId] || {};
+  saveSessionPref(sessionId, { ...pref, cwd, folders: [cwd] });
+}
+
+async function refreshActiveWorktreeStatus() {
+  const sessionId = state.activeSessionId;
+  const worktree = sessionWorktreeInfo(sessionId);
+  if (!isWorktreeActive(worktree)) {
+    state.activeWorktreeStatus = null;
+    renderHeader();
+    return;
+  }
+  const res = await attempt("worktree.status", { sessionId });
+  if (state.activeSessionId !== sessionId) return;
+  state.activeWorktreeStatus = res.ok ? res.value : null;
+  renderHeader();
 }
 
 function sessionHarnessId() {
@@ -1508,7 +1556,7 @@ function sessionMetaSummary() {
   const model = sessionModelLabel();
   const parts = [`${provider}/${model}`, folder, harness];
   const project = activeProjectTitle();
-  if (project && project !== "All projects") {
+  if (project && project !== t("left.projects.all", "All groups")) {
     parts.push(project);
   }
   const time = sessionTimeLabel();
@@ -1575,7 +1623,7 @@ function renderHeader() {
   }
   syncWorkspacePin();
   $("header-project").textContent = activeProjectTitle();
-  $("header-project").title = activeProjectId() || "No project";
+  $("header-project").title = activeProjectId() || "No group";
   const metaEl = $("chat-meta");
   if (metaEl) {
     const folders = sessionFoldersList();
@@ -1586,7 +1634,12 @@ function renderHeader() {
       folders.length > 1 ? `${primaryFolder} (+${folders.length - 1})` : primaryFolder;
     const project = activeProjectTitle();
     const detailParts = [folder, sessionHarnessLabel()];
-    if (project && project !== "All projects") detailParts.push(project);
+    if (project && project !== t("left.projects.all", "All groups")) detailParts.push(project);
+    const worktree = sessionWorktreeInfo(state.activeSessionId);
+    const worktreeActive = isWorktreeActive(worktree);
+    const worktreeStatus = worktreeActive ? state.activeWorktreeStatus : null;
+    const worktreeDirty = Boolean(worktreeStatus?.dirty);
+    const worktreeBranch = worktreeActive ? worktree.branch_name || "" : "";
     metaEl.replaceChildren(
       h("span", {
         class: "chat-meta-model",
@@ -1600,6 +1653,23 @@ function renderHeader() {
             title: t("chat.sessionTime", "Session time"),
           })
         : null,
+      worktreeActive && worktreeBranch
+        ? h("span", {
+            class: `chat-meta-worktree${worktreeDirty ? " dirty" : ""}`,
+            text: `⎇ ${worktreeBranch}${worktreeDirty ? ` ●${worktreeStatus?.changedFiles || ""}` : ""}`,
+            title: worktreeDirty
+              ? t(
+                  "worktree.header.dirty",
+                  "Branch {branch} · {count} uncommitted change(s)\n{path}",
+                )
+                  .replace("{branch}", worktreeBranch)
+                  .replace("{count}", String(worktreeStatus?.changedFiles || 0))
+                  .replace("{path}", worktree.worktree_path || "")
+              : t("worktree.header.clean", "Branch {branch} · clean\n{path}")
+                  .replace("{branch}", worktreeBranch)
+                  .replace("{path}", worktree.worktree_path || ""),
+          })
+        : null,
       h("span", {
         class: "chat-meta-detail",
         text: detailParts.join(" · "),
@@ -1608,7 +1678,7 @@ function renderHeader() {
     metaEl.classList.toggle("clickable", Boolean(state.activeSessionId));
     metaEl.title = `Folders (click to manage):\n${
       folders.length ? folders.map((f) => `- ${f}`).join("\n") : "- –"
-    }\nHarness: ${sessionHarnessLabel()}\nProvider: ${sessionProviderLabel()}\nModel: ${sessionModelLabel()}${time ? `\nTime: ${time}` : ""}`;
+    }\nHarness: ${sessionHarnessLabel()}\nProvider: ${sessionProviderLabel()}\nModel: ${sessionModelLabel()}${worktreeActive ? `\nWorktree: ${worktree.worktree_path} (${worktree.branch_name})${worktreeDirty ? " · dirty" : " · clean"}` : ""}${time ? `\nTime: ${time}` : ""}`;
   }
   const chatUsageEl = $("chat-usage");
   if (chatUsageEl) {
@@ -1867,7 +1937,7 @@ function activeProjectId() {
 }
 
 function activeProjectTitle() {
-  if (!state.activeSessionId) return t("left.projects.all", "All projects");
+  if (!state.activeSessionId) return t("left.projects.all", "All groups");
   const id = activeProjectId();
   if (!id) return t("session.menu.unclassified", "Unclassified");
   return state.projects.find((project) => project.id === id)?.title || id;
@@ -2334,7 +2404,7 @@ function projectMenu(group, anchor, action = "") {
     openMenu(anchor, [
       { heading: group.title },
       {
-        label: t("project.menu.new", "New project…"),
+        label: t("project.menu.new", "New group…"),
         onSelect: () => createProjectInline(),
       },
     ]);
@@ -2359,8 +2429,8 @@ function projectMenu(group, anchor, action = "") {
     },
     {
       label: project.pinned
-        ? t("project.menu.unpin", "Unpin project")
-        : t("project.menu.pin", "Pin project"),
+        ? t("project.menu.unpin", "Unpin group")
+        : t("project.menu.pin", "Pin group"),
       icon: "★",
       onSelect: () =>
         call("project.pin", { projectId: project.id, pinned: !project.pinned })
@@ -2368,7 +2438,7 @@ function projectMenu(group, anchor, action = "") {
           .catch((error) => showToast(describeError(error), { kind: "error" })),
     },
     {
-      label: t("project.menu.settings", "Project Settings…"),
+      label: t("project.menu.settings", "Group Settings…"),
       icon: "⚙",
       onSelect: () => openProjectSettingsDialog(project),
     },
@@ -2394,7 +2464,7 @@ function projectMenu(group, anchor, action = "") {
         ]
       : []),
     {
-      label: t("project.menu.archive", "Archive project"),
+      label: t("project.menu.archive", "Archive group"),
       icon: "⌫",
       danger: true,
       onSelect: () =>
@@ -2404,7 +2474,7 @@ function projectMenu(group, anchor, action = "") {
     },
     "separator",
     {
-      label: t("project.menu.new", "New project…"),
+      label: t("project.menu.new", "New group…"),
       icon: "＋",
       onSelect: () => createProjectInline(),
     },
@@ -2420,7 +2490,7 @@ function renameProjectInline(group) {
       type: "text",
       class: "text-input",
       value: group.title,
-      "aria-label": t("project.form.title", "Project title"),
+      "aria-label": t("project.form.title", "Group title"),
     }),
     h("button", {
       type: "submit",
@@ -2460,8 +2530,8 @@ function createProjectInline() {
     h("input", {
       type: "text",
       class: "text-input",
-      placeholder: t("project.form.newPlaceholder", "New project title"),
-      "aria-label": t("project.form.newPlaceholder", "New project title"),
+      placeholder: t("project.form.newPlaceholder", "New group title"),
+      "aria-label": t("project.form.newPlaceholder", "New group title"),
     }),
     h("button", {
       type: "submit",
@@ -2538,7 +2608,24 @@ async function nameSessionWithLlm(session) {
     kind: "info",
   });
   try {
-    const result = await call("session.generate_title", { sessionId: session.id });
+    const allPrefs = state.sessionPrefs || loadSessionPrefs();
+    const pref = allPrefs[session.id] || {};
+    const params = { sessionId: session.id };
+    const isActive = state.activeSessionId === session.id;
+    const provider = pref.provider || state.selectedProvider || "";
+    if (provider) params.provider = provider;
+    const model =
+      pref.model ||
+      state.selectedModel ||
+      (isActive
+        ? state.activeSession?.execution?.model || state.activeSession?.model
+        : "") ||
+      state.providerConfig?.model ||
+      state.workspace?.model ||
+      "";
+    if (model && model !== "default") params.model = model;
+    if (pref.apiKeySpec) params.apiKeySpec = pref.apiKeySpec;
+    const result = await call("session.generate_title", params);
     const title = String(result?.title || result?.data?.title || "").trim();
     await refreshSessionsNow();
     if (state.activeSessionId === session.id) {
@@ -2611,8 +2698,254 @@ async function copySessionId(id = state.activeSessionId) {
   );
 }
 
+async function attachSessionWorktree(session) {
+  if (!session?.id) return;
+  try {
+    const result = await call("worktree.attach", {
+      sessionId: session.id,
+      carryChanges: true,
+    });
+    const worktree = result?.worktree || null;
+    const cwd = result?.cwd || worktree?.worktree_path || "";
+    if (cwd) {
+      setSessionCwdPref(session.id, cwd);
+      ptyPanel.syncCwd?.(session.id, cwd);
+    }
+    await refreshSessionsNow();
+    if (state.activeSessionId === session.id) {
+      await reloadActiveSessionEntries(session.id);
+    }
+    showToast(
+      t("worktree.attach.done", "Switched to Git worktree ({branch})").replace(
+        "{branch}",
+        worktree?.branch_name || "",
+      ),
+    );
+  } catch (error) {
+    showToast(describeError(error), { kind: "error" });
+  }
+}
+
+async function detachSessionWorktree(session) {
+  if (!session?.id) return;
+  const info = sessionWorktreeInfo(session.id);
+  if (!isWorktreeActive(info)) {
+    showToast(t("worktree.notActive", "This session is not using a worktree"), {
+      kind: "info",
+    });
+    return;
+  }
+  const status = await attempt("worktree.status", { sessionId: session.id });
+  if (!status.ok) {
+    showToast(describeError(status.error), { kind: "error" });
+    return;
+  }
+  const dirty = Boolean(status.value?.dirty);
+  const dirtyLabel = dirty
+    ? ` · ${t("worktree.dirtyChanges", "{count} uncommitted change(s)").replace(
+        "{count}",
+        String(status.value?.changedFiles || 0),
+      )}`
+    : "";
+  formModal({
+    title: t("worktree.detach.title", "Return to standard repository"),
+    subtitle: `${info.branch_name || ""}${dirtyLabel}`,
+    submitLabel: t("worktree.detach.submit", "Switch to standard"),
+    fields: [
+      {
+        name: "strategy",
+        label: t("worktree.detach.strategy", "How to handle changes"),
+        type: "select",
+        value: "keep",
+        options: [
+          {
+            value: "merge",
+            label: t(
+              "worktree.detach.merge",
+              "Commit and merge into the base branch",
+            ),
+          },
+          {
+            value: "transfer",
+            label: t(
+              "worktree.detach.transfer",
+              "Carry all changes into the parent repository",
+            ),
+          },
+          {
+            value: "keep",
+            label: t(
+              "worktree.detach.keep",
+              "Remove the worktree and keep the branch",
+            ),
+          },
+          {
+            value: "discard",
+            label: t(
+              "worktree.detach.discard",
+              "Discard all changes and remove the branch",
+            ),
+          },
+        ],
+        hint: t(
+          "worktree.detach.hint",
+          "The session cwd is moved back to the parent repository before the worktree is removed.",
+        ),
+      },
+    ],
+    onSubmit: async (values) => {
+      const result = await call("worktree.detach", {
+        sessionId: session.id,
+        strategy: values.strategy,
+      });
+      const cwd = result?.cwd || info.repo_root || "";
+      if (cwd) {
+        setSessionCwdPref(session.id, cwd);
+        ptyPanel.syncCwd?.(session.id, cwd);
+      }
+      await refreshSessionsNow();
+      if (state.activeSessionId === session.id) {
+        await reloadActiveSessionEntries(session.id);
+      }
+      showToast(t("worktree.detach.done", "Switched to standard repository"));
+    },
+  });
+}
+
+async function closeSessionWorktree(session) {
+  if (!session?.id) return;
+  const info = sessionWorktreeInfo(session.id);
+  if (!isWorktreeActive(info)) {
+    showToast(t("worktree.notActive", "This session is not using a worktree"), {
+      kind: "info",
+    });
+    return;
+  }
+  const status = await attempt("worktree.status", { sessionId: session.id });
+  if (!status.ok) {
+    showToast(describeError(status.error), { kind: "error" });
+    return;
+  }
+  const dirty = Boolean(status.value?.dirty);
+  const finishClose = async (result) => {
+    const cwd = result?.cwd || info.repo_root || "";
+    if (cwd) {
+      setSessionCwdPref(session.id, cwd);
+      ptyPanel.syncCwd?.(session.id, cwd);
+    }
+    await refreshSessionsNow();
+    if (state.activeSessionId === session.id) {
+      await reloadActiveSessionEntries(session.id);
+    }
+    showToast(t("worktree.close.done", "Worktree closed and cleaned up"));
+  };
+  if (dirty) {
+    const dirtyLabel = t(
+      "worktree.dirtyChanges",
+      "{count} uncommitted change(s)",
+    ).replace("{count}", String(status.value?.changedFiles || 0));
+    formModal({
+      title: t("worktree.close.title", "Close worktree"),
+      subtitle: `${info.branch_name || ""} · ${dirtyLabel}`,
+      submitLabel: t("worktree.close.submit", "Close worktree"),
+      fields: [
+        {
+          name: "action",
+          label: t("worktree.close.action", "Handle uncommitted changes"),
+          type: "select",
+          value: "commit",
+          options: [
+            {
+              value: "commit",
+              label: t("worktree.close.commit", "Commit changes to the branch"),
+            },
+            {
+              value: "stash",
+              label: t("worktree.close.stash", "Stash changes and close"),
+            },
+            {
+              value: "discard",
+              label: t("worktree.close.discard", "Discard changes and close"),
+            },
+          ],
+        },
+      ],
+      onSubmit: async (values) => {
+        let result;
+        try {
+          result = await call("worktree.close", {
+            sessionId: session.id,
+            action: values.action,
+          });
+        } catch (error) {
+          throw new Error(describeError(error));
+        }
+        await finishClose(result);
+      },
+    });
+    return;
+  }
+  const confirmed = await confirmDialog({
+    title: t("worktree.close.title", "Close worktree"),
+    message: t(
+      "worktree.close.cleanMessage",
+      "Remove the worktree directory and delete the branch if it is merged?",
+    ),
+    confirmLabel: t("worktree.close.submit", "Close worktree"),
+    danger: true,
+  });
+  if (!confirmed) return;
+  try {
+    const result = await call("worktree.close", {
+      sessionId: session.id,
+      action: "",
+    });
+    await finishClose(result);
+  } catch (error) {
+    showToast(describeError(error), { kind: "error" });
+  }
+}
+
+async function checkOrphanWorktrees() {
+  const res = await attempt("worktree.orphans");
+  if (!res.ok) return;
+  const orphans = res.value?.orphans || [];
+  if (orphans.length === 0) return;
+  const details = orphans
+    .map(
+      (item) =>
+        `- ${item.worktree_path}${item.branch_name ? ` (${item.branch_name})` : ""}`,
+    )
+    .join("\n");
+  const confirmed = await confirmDialog({
+    title: t("worktree.orphans.title", "Orphaned worktrees found"),
+    message: t(
+      "worktree.orphans.message",
+      "{count} worktree(s) are not linked to any active session. Remove them?",
+    ).replace("{count}", String(orphans.length)),
+    details,
+    confirmLabel: t("worktree.orphans.confirm", "Remove orphaned worktrees"),
+    danger: true,
+  });
+  if (!confirmed) return;
+  try {
+    await call("worktree.prune", { orphans });
+    showToast(
+      t("worktree.orphans.done", "Removed {count} orphaned worktree(s)").replace(
+        "{count}",
+        String(orphans.length),
+      ),
+    );
+    await refreshSessionsNow();
+  } catch (error) {
+    showToast(describeError(error), { kind: "error" });
+  }
+}
+
 function sessionMenu(session, anchor) {
   const pinned = Boolean(session.pinned);
+  const worktree = sessionWorktreeInfo(session.id);
+  const worktreeActive = isWorktreeActive(worktree);
   const projectChoices = [
     {
       label: t("session.menu.unclassified", "Unclassified"),
@@ -2633,7 +2966,7 @@ function sessionMenu(session, anchor) {
     "";
   const parentChoices = [
     {
-      label: t("session.menu.noParent", "No parent (project root)"),
+      label: t("session.menu.noParent", "No parent (group root)"),
       hint: effectiveProject || t("session.menu.workspaceRoot", "workspace root"),
       onSelect: () => moveSession(session.id, { projectId: effectiveProject }),
     },
@@ -2686,6 +3019,100 @@ function sessionMenu(session, anchor) {
       icon: "⤓",
       onSelect: () => summarizeSessionContext(session),
     },
+    ...(worktreeActive
+      ? [
+          {
+            label: t("session.menu.worktree", "Git worktree"),
+            icon: "⎇",
+            hint: worktree?.branch_name || "",
+            submenu: [
+              {
+                label: t(
+                  "session.menu.worktree.copyPath",
+                  "Copy worktree path",
+                ),
+                icon: "⧉",
+                hint: worktree?.worktree_path || "",
+                onSelect: async () => {
+                  const copied = await copyText(worktree.worktree_path || "");
+                  showToast(
+                    copied
+                      ? t("worktree.pathCopied", "Worktree path copied")
+                      : t("worktree.copyFailed", "Copy failed"),
+                    { kind: copied ? "info" : "error" },
+                  );
+                },
+              },
+              {
+                label: t(
+                  "session.menu.worktree.copyBranch",
+                  "Copy branch name",
+                ),
+                icon: "⎇",
+                hint: worktree?.branch_name || "",
+                onSelect: async () => {
+                  const copied = await copyText(worktree.branch_name || "");
+                  showToast(
+                    copied
+                      ? t("worktree.branchCopied", "Branch name copied")
+                      : t("worktree.copyFailed", "Copy failed"),
+                    { kind: copied ? "info" : "error" },
+                  );
+                },
+              },
+              {
+                label: t(
+                  "session.menu.worktree.reveal",
+                  "Show worktree in Explorer",
+                ),
+                icon: "📂",
+                onSelect: async () => {
+                  const reveal = await attempt("gui.fs.reveal", {
+                    path: worktree.worktree_path || "",
+                  });
+                  if (!reveal.ok || reveal.value?.ok === false) {
+                    showToast(
+                      describeError(
+                        reveal.error ||
+                          reveal.value?.error ||
+                          "Failed to open file manager",
+                      ),
+                      { kind: "error" },
+                    );
+                  }
+                },
+              },
+              "separator",
+              {
+                label: t(
+                  "session.menu.worktree.detach",
+                  "Return to standard repository…",
+                ),
+                icon: "⇱",
+                onSelect: () => detachSessionWorktree(session),
+              },
+              {
+                label: t(
+                  "session.menu.worktree.close",
+                  "Close worktree and clean up…",
+                ),
+                icon: "⌫",
+                danger: true,
+                onSelect: () => closeSessionWorktree(session),
+              },
+            ],
+          },
+        ]
+      : [
+          {
+            label: t(
+              "session.menu.worktree.attach",
+              "Switch to Git worktree…",
+            ),
+            icon: "⎇",
+            onSelect: () => attachSessionWorktree(session),
+          },
+        ]),
     {
       label: pinned
         ? t("session.menu.unpin", "Unpin session")
@@ -2731,7 +3158,7 @@ function sessionMenu(session, anchor) {
       : []),
     "separator",
     {
-      label: t("session.menu.moveProject", "Move to project…"),
+      label: t("session.menu.moveProject", "Move to group…"),
       icon: "▣",
       submenu: projectChoices,
     },
@@ -3204,6 +3631,7 @@ async function createSession({
   provider = "",
   model = "",
   apiKeySpec = "",
+  useWorktree = false,
 }) {
   const cleanFolders = [
     ...new Set(
@@ -3222,18 +3650,38 @@ async function createSession({
   if (provider) params.provider = provider;
   if (model) params.model = model;
   if (apiKeySpec) params.apiKeySpec = apiKeySpec;
+  if (useWorktree) params.useWorktree = true;
   try {
     const result = await call("session.create", params);
+    const worktree = result?.data?.worktree || null;
+    const worktreePath = worktree?.worktree_path || "";
+    const effectiveCwd = worktreePath || result?.data?.cwd || primaryCwd;
+    const effectiveFolders = worktreePath
+      ? [worktreePath]
+      : cleanFolders.length > 0
+        ? cleanFolders
+        : primaryCwd
+          ? [primaryCwd]
+          : [];
     if (result?.sessionId) {
       saveSessionPref(result.sessionId, {
-        cwd: primaryCwd,
-        folders: cleanFolders.length > 0 ? cleanFolders : primaryCwd ? [primaryCwd] : [],
+        cwd: effectiveCwd,
+        folders: effectiveFolders,
         harness: harnessId,
         writableDir: writableDir,
         provider: provider || "opencode",
         model: model || sessionModelLabel(),
         apiKeySpec: apiKeySpec || "",
       });
+    }
+    if (useWorktree && result?.data?.worktreeSkipped) {
+      showToast(
+        t(
+          "worktree.skipped",
+          "Git worktree was not created (not a Git repository); using the folder directly.",
+        ),
+        { kind: "info" },
+      );
     }
     await refreshSessionsNow();
     if (result?.sessionId) await selectSession(result.sessionId);
@@ -3356,6 +3804,16 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
     }
   }
 
+  let workspaceIsGitRepo = false;
+  try {
+    const detected = await attempt("worktree.detect", {
+      path: state.workspace?.workspace || "",
+    });
+    workspaceIsGitRepo = Boolean(detected.ok && detected.value?.isRepository);
+  } catch {
+    workspaceIsGitRepo = false;
+  }
+
   const modal = formModal({
     title: t("newSession.title", "New Session"),
     subtitle: t(
@@ -3397,6 +3855,16 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
           }
           return "";
         },
+      },
+      {
+        name: "useWorktree",
+        label: t("newSession.useWorktree", "Use a Git worktree"),
+        type: "checkbox",
+        value: workspaceIsGitRepo,
+        hint: t(
+          "newSession.useWorktree.hint",
+          "Create a dedicated worktree and branch for this session and use it as the working directory (Git repositories only).",
+        ),
       },
       {
         name: "harness",
@@ -3470,6 +3938,7 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
         writableDir: harnessId === "design" ? values.writableDir.trim() : "",
         provider: values.provider || initialId,
         model: values.model.trim(),
+        useWorktree: Boolean(values.useWorktree),
       });
     },
   });
@@ -4328,7 +4797,7 @@ async function openPermissionsDialog() {
 
 function openProjectSettingsDialog(project) {
   if (!project) {
-    showToast(t("project.settings.select", "Select a project first"), { kind: "info" });
+    showToast(t("project.settings.select", "Select a group first"), { kind: "info" });
     return;
   }
   const current = loadProjectSettings(project.id);
@@ -4336,7 +4805,7 @@ function openProjectSettingsDialog(project) {
     type: "text",
     class: "text-input",
     value: project.title || "",
-    placeholder: t("project.form.title", "Project title"),
+    placeholder: t("project.form.title", "Group title"),
   });
   const wsRoot = state.workspace?.workspace ? [state.workspace.workspace] : [];
   const editor = createPermissionTreeEditor({
@@ -4354,7 +4823,7 @@ function openProjectSettingsDialog(project) {
       { class: "field" },
       h("label", {
         class: "field-label",
-        text: t("project.settings.titleField", "Project Title"),
+        text: t("project.settings.titleField", "Group Title"),
       }),
       titleInput,
     ),
@@ -4363,19 +4832,19 @@ function openProjectSettingsDialog(project) {
       { class: "field" },
       h("label", {
         class: "field-label",
-        text: t("project.settings.permissions", "Project File Permissions"),
+        text: t("project.settings.permissions", "Group File Permissions"),
       }),
       editor.node,
     ),
   );
   const modal = openModal({
-    title: t("project.settings.title", "Project Settings — {name}").replace(
+    title: t("project.settings.title", "Group Settings — {name}").replace(
       "{name}",
       project.title || project.id,
     ),
     subtitle: t(
       "project.settings.subtitle",
-      "Per-project title and Read/Write folder permissions.",
+      "Per-group title and Read/Write folder permissions.",
     ),
     width: "min(700px, 92vw)",
     body,
@@ -4402,7 +4871,7 @@ function openProjectSettingsDialog(project) {
           saveProjectSettings(project.id, editor.values());
           modal.close("save");
           showToast(
-            t("project.settings.saved", "Saved settings for project: {name}").replace(
+            t("project.settings.saved", "Saved settings for group: {name}").replace(
               "{name}",
               nextTitle || project.title || project.id,
             ),
@@ -6882,11 +7351,11 @@ function openTaskForm({ parent = null, task = null } = {}) {
       0,
       {
         name: "projectId",
-        label: t("tasks.form.project", "Project"),
+        label: t("tasks.form.project", "Group"),
         type: "select",
         value: parent ? parent.projectId || "" : activeProjectId() || "",
         options: [
-          { value: "", label: t("tasks.form.noProject", "(no project)") },
+          { value: "", label: t("tasks.form.noProject", "(no group)") },
           ...state.projects.map((project) => ({ value: project.id, label: project.title })),
         ],
       },
@@ -8162,6 +8631,11 @@ function subscribeEvents() {
   });
   rpc.on("session.*", () => refreshSessionsDebounced());
   rpc.on("session.harness_changed", (params) => handleHarnessChanged(params));
+  rpc.on("session.worktree_changed", (params) => {
+    if (String(params.sessionId || "") === state.activeSessionId) {
+      void refreshActiveWorktreeStatus();
+    }
+  });
   rpc.on("project.*", () => refreshSessionsDebounced());
   rpc.on("task.*", () => refreshTasksDebounced());
   rpc.on("escalation.*", () => refreshEscalationsDebounced());
@@ -8435,7 +8909,7 @@ function openSearch() {
   const input = h("input", {
     type: "search",
     class: "text-input search-input",
-    placeholder: "Search sessions and projects…",
+    placeholder: "Search sessions and groups…",
     "aria-label": "Search",
   });
   const results = h("div", { class: "search-results" });
@@ -8471,7 +8945,7 @@ function openSearch() {
       results.append(
         h("div", {
           class: "empty-hint",
-          text: "Type to filter Sessions and Projects.",
+          text: "Type to filter Sessions and Groups.",
         }),
       );
       return;
@@ -8553,7 +9027,7 @@ function setupShortcuts() {
     .add("Ctrl+2", "Focus the chat composer", () => $("composer-input").focus())
     .add("Ctrl+3", "Focus the resources / graph pane", () => focusPane("right"))
     .add("Ctrl+Enter", "Add the composer message to the queue", () => submitComposer("queue"))
-    .add("Ctrl+F", "Search sessions and projects", () => openSearch())
+    .add("Ctrl+F", "Search sessions and groups", () => openSearch())
     .add("Ctrl+N", "Create a session", () => createSession({ projectId: activeProjectId() }))
     .add("Ctrl+G", "Show the session graph", () => rightTabs.activate("graph"))
     .add("Ctrl+Shift+H", "Cycle the session harness", () => cycleHarness())
@@ -8806,6 +9280,7 @@ async function boot() {
   await resumeLiveStream();
   await loadProviderConfig();
   if (state.workspace?.workspace) recordWorkspace(state.workspace.workspace);
+  void checkOrphanWorktrees();
 
   if (!rpc.available) {
     chat.setTitle("Native bridge unavailable");

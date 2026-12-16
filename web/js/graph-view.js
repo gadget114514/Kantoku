@@ -530,7 +530,7 @@ export class GraphView {
       const clear = h("button", {
         type: "button",
         class: "chip",
-        title: t("graph.showAll.title", "Show every project"),
+        title: t("graph.showAll.title", "Show every group"),
         text: t("graph.showAll", "× show all"),
       });
       clear.addEventListener("click", () => this.setProjectFilter(""));
@@ -540,7 +540,7 @@ export class GraphView {
           { class: "graph-filter" },
           h("span", {
             class: "chip warn",
-            text: t("graph.project", "project: {name}").replace("{name}", project?.title || this.projectFilter),
+            text: t("graph.project", "group: {name}").replace("{name}", project?.title || this.projectFilter),
           }),
           clear,
         ),

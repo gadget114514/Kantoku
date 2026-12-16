@@ -344,11 +344,24 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
   if (!effective_config.comfyui_enabled) {
     available_tools = without_tool(available_tools, "comfyui");
   }
+  std::filesystem::path session_workspace = options_.workspace;
+  if (!loaded->header().cwd.empty()) {
+    std::filesystem::path candidate =
+        platform::path_from_utf8(loaded->header().cwd);
+    if (candidate.is_relative()) {
+      candidate = options_.workspace / candidate;
+    }
+    candidate = candidate.lexically_normal();
+    std::error_code workspace_error;
+    if (std::filesystem::is_directory(candidate, workspace_error)) {
+      session_workspace = std::move(candidate);
+    }
+  }
   std::optional<harness::ResolvedHarness> resolved;
   if (harness_definition != nullptr) {
     harness::ResolveInputs inputs;
     inputs.all_tools = &available_tools;
-    inputs.workspace = options_.workspace;
+    inputs.workspace = session_workspace;
     inputs.skill_index_lines = options_.skill_index_lines;
     for (const auto& raw : request.allowed_read_dirs) {
       if (!raw.empty()) {
@@ -417,7 +430,7 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
   } else if (resolved.has_value()) {
     run_options.max_turns = resolved->loop.max_turns;
   }
-  run_options.workspace = options_.workspace;
+  run_options.workspace = session_workspace;
   run_options.data_dir = options_.data_dir;
   for (const auto& dir : request.allowed_dirs) {
     if (!dir.empty()) {
@@ -452,7 +465,7 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
             ? std::filesystem::path()
             : platform::path_from_utf8(request.plan_dir);
     if (plan_dir.empty()) {
-      plan_dir = options_.workspace / "doc";
+      plan_dir = session_workspace / "doc";
     }
     run_options.allowed_write_dirs = {plan_dir};
     run_options.approve_outside_path =
@@ -978,7 +991,8 @@ nlohmann::json SessionAgentService::summarize_context(
 }
 
 std::string SessionAgentService::suggest_session_title(
-    const std::string& content, std::string* error) {
+    const std::string& content, const SessionTitleOptions& options,
+    std::string* error) {
   std::string local_error;
   std::string* target_error = error == nullptr ? &local_error : error;
   target_error->clear();
@@ -993,13 +1007,57 @@ std::string SessionAgentService::suggest_session_title(
     provider = options_.provider;
     config = options_.config;
   }
+  if (!options.provider.empty() || !options.api_key_spec.empty() ||
+      !options.provider_kind.empty() || !options.provider_base_url.empty() ||
+      !options.provider_headers.empty() || options.clear_api_key) {
+    if (options_.http == nullptr) {
+      *target_error = "HTTP client is not configured for provider override";
+      return {};
+    }
+    if (!options.provider.empty()) {
+      agent::apply_provider_override(config, options.provider, false,
+                                     !options.api_key_spec.empty(),
+                                     !options.model.empty());
+    }
+    if (!options.provider_kind.empty()) {
+      config.provider.provider.kind =
+          options.provider_kind == "anthropic"
+              ? llm::ProviderKind::Anthropic
+              : llm::ProviderKind::OpenAi;
+    }
+    if (!options.provider_base_url.empty()) {
+      config.provider.provider.base_url = options.provider_base_url;
+    }
+    if (!options.provider_headers.empty()) {
+      config.provider.provider.extra_headers = options.provider_headers;
+    }
+    if (!options.api_key_spec.empty()) {
+      config.provider.provider.api_key_spec = options.api_key_spec;
+    } else if (options.clear_api_key) {
+      config.provider.provider.api_key_spec.clear();
+    }
+    auto created =
+        llm::make_provider(config.provider.provider, *options_.http);
+    if (created == nullptr) {
+      *target_error =
+          "unable to create provider (check provider and API key reference)";
+      return {};
+    }
+    provider = std::shared_ptr<llm::ILlmProvider>(std::move(created));
+  }
   if (provider == nullptr) {
     *target_error = "no LLM provider configured for session naming";
     return {};
   }
-  std::string model = config.roles.model_for(agent::Role::Router);
+  std::string model = options.model;
+  if (model == "default") {
+    model.clear();
+  }
   if (model.empty()) {
     model = config.provider.model;
+  }
+  if (model.empty()) {
+    model = config.roles.model_for(agent::Role::Supervisor);
   }
   if (model.empty()) {
     model = config.roles.default_model;
@@ -1009,8 +1067,8 @@ std::string SessionAgentService::suggest_session_title(
         *provider, model, content,
         "You name chat sessions. Reply with only a short title (at most 8 "
         "words, no quotes, no trailing punctuation) that summarizes the "
-        "conversation. Write the title in the same language as the "
-        "conversation.");
+        "user's opening message. Write the title in the same language as the "
+        "message.");
     if (title.empty()) {
       *target_error = "LLM returned an empty session title";
     }

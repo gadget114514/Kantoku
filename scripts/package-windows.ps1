@@ -90,7 +90,7 @@ function Get-ProductVersion {
     if ($cmakeLists -match 'project\s*\(\s*Kantoku\s+VERSION\s+([0-9]+(?:\.[0-9]+)*)') {
         return $Matches[1]
     }
-    return '0.0.3'
+    return '0.0.4'
 }
 
 function Find-Artifact {

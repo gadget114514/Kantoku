@@ -142,6 +142,57 @@ EntryType entry_type_from_string(std::string_view name) {
   return EntryType::Unknown;
 }
 
+nlohmann::json SessionWorktree::to_json() const {
+  const std::string resolved_mode =
+      mode.empty() ? (worktree_path.empty() ? "standard" : "worktree") : mode;
+  std::string resolved_cwd = active_cwd;
+  if (resolved_cwd.empty()) {
+    resolved_cwd = worktree_path.empty() ? repo_root : worktree_path;
+  }
+  return {
+      {"session_id", session_id},
+      {"mode", resolved_mode},
+      {"repo_root", repo_root},
+      {"active_cwd", resolved_cwd},
+      {"worktree_path",
+       worktree_path.empty() ? nlohmann::json(nullptr)
+                             : nlohmann::json(worktree_path)},
+      {"branch_name", branch_name},
+      {"base_branch", base_branch},
+      {"status", status.empty() ? std::string("active") : status},
+      {"created_at", created_at},
+  };
+}
+
+SessionWorktree SessionWorktree::from_json(const nlohmann::json& value) {
+  SessionWorktree worktree;
+  if (!value.is_object()) {
+    return worktree;
+  }
+  worktree.session_id = string_field(value, "session_id");
+  worktree.mode = string_field(value, "mode");
+  worktree.repo_root = string_field(value, "repo_root");
+  worktree.active_cwd = string_field(value, "active_cwd");
+  worktree.worktree_path = string_field(value, "worktree_path");
+  worktree.branch_name = string_field(value, "branch_name");
+  worktree.base_branch = string_field(value, "base_branch");
+  worktree.status = string_field(value, "status");
+  if (worktree.status.empty()) {
+    worktree.status = "active";
+  }
+  if (worktree.mode.empty()) {
+    worktree.mode =
+        worktree.worktree_path.empty() ? "standard" : "worktree";
+  }
+  if (worktree.active_cwd.empty()) {
+    worktree.active_cwd = worktree.worktree_path.empty()
+                              ? worktree.repo_root
+                              : worktree.worktree_path;
+  }
+  worktree.created_at = string_field(value, "created_at");
+  return worktree;
+}
+
 nlohmann::json SessionHeader::to_json() const {
   nlohmann::json value = {
       {"type", std::string(kTypeSession)},
@@ -163,6 +214,9 @@ nlohmann::json SessionHeader::to_json() const {
   if (!tags.empty()) {
     value["tags"] = tags;
   }
+  if (worktree.has_value() && !worktree->empty()) {
+    value["worktree"] = worktree->to_json();
+  }
   return value;
 }
 
@@ -181,6 +235,13 @@ SessionHeader SessionHeader::from_json(const nlohmann::json& value) {
       if (tag.is_string()) {
         header.tags.push_back(tag.get<std::string>());
       }
+    }
+  }
+  if (value.contains("worktree") && value["worktree"].is_object()) {
+    SessionWorktree worktree =
+        SessionWorktree::from_json(value["worktree"]);
+    if (!worktree.empty()) {
+      header.worktree = std::move(worktree);
     }
   }
   return header;
@@ -911,6 +972,8 @@ Session Session::fork_branch(const std::string& leaf,
   fork.header_.id = newSessionId.empty() ? make_session_id() : newSessionId;
   fork.header_.parentSessionId = header_.id;
   fork.header_.createdAt = iso8601_now();
+  // A worktree is bound 1:1 to its owning session; forks get their own later.
+  fork.header_.worktree.reset();
   if (!header_.title.empty()) {
     fork.header_.title = header_.title + " (fork)";
   }

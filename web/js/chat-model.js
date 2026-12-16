@@ -263,7 +263,7 @@ export function entryToModel(entry) {
       return {
         kind: "notice",
         tone: "move",
-        title: "Moved project",
+        title: "Moved group",
         text: `${entry.fromProject || "(workspace)"} → ${entry.toProject || "(workspace)"}`,
         meta: entry.actor || "",
         ts: entry.ts || "",

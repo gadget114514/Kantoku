@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -13,6 +14,10 @@
 #include "core/project/plan.h"
 #include "core/project/project.h"
 #include "core/session/session.h"
+
+namespace kantoku::exec {
+class IProcessRunner;
+}
 
 namespace kantoku::supervisor {
 
@@ -43,6 +48,9 @@ struct SessionManagerOptions {
   int max_plan_sessions = 8;
   bool plan_requires_confirmation = false;
   std::string title_prefix = "kantoku";
+  // Optional injected git process runner (tests). When null the manager owns
+  // the platform process runner.
+  exec::IProcessRunner* process_runner = nullptr;
 };
 
 struct SessionManageRequest {
@@ -60,6 +68,10 @@ struct SessionManageRequest {
   std::string harness;
   std::string status;
   std::string message;
+  std::string cwd;
+  std::vector<std::string> folders;
+  bool use_worktree = false;
+  bool has_use_worktree = false;
   std::vector<std::string> attachments;
   std::string from_port;
   std::string to_port;
@@ -112,6 +124,11 @@ class SessionManager {
   // session changed outside SessionManager::handle.
   bool set_harness(const std::string& id, const std::string& harness,
                    std::string* error = nullptr);
+  // Mirrors a header mutation performed by the RPC dispatcher (for example a
+  // worktree cwd/mode switch) into the in-memory session cache and disk.
+  bool update_session_header(const std::string& id,
+                             const session::SessionHeader& header,
+                             std::string* error = nullptr);
   bool is_descendant(const std::string& ancestor, const std::string& node) const;
   int depth(const std::string& id) const;
   std::string current_session_id() const { return current_session_id_; }
@@ -181,6 +198,8 @@ class SessionManager {
   project::WorkspaceGraph graph_;
   std::map<std::string, SessionNodeInfo> nodes_;
   std::map<std::string, session::Session> sessions_;
+  std::unique_ptr<exec::IProcessRunner> owned_process_runner_;
+  exec::IProcessRunner* process_runner_ = nullptr;
   std::string current_session_id_;
   std::vector<std::pair<std::string, std::string>> edges_;
   std::vector<nlohmann::json> audit_;
