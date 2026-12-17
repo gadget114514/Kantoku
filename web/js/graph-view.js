@@ -573,11 +573,82 @@ export function routeEdgePoints(from, to, obstacles = []) {
   ]);
 }
 
-function svgPathFromPoints(points, radius = 7) {
+function cubicBezierPoint(spec, t) {
+  const mt = 1 - t;
+  const a = mt * mt * mt;
+  const b = 3 * mt * mt * t;
+  const c = 3 * mt * t * t;
+  const d = t * t * t;
+  return {
+    x: a * spec.p0.x + b * spec.c1.x + c * spec.c2.x + d * spec.p3.x,
+    y: a * spec.p0.y + b * spec.c1.y + c * spec.c2.y + d * spec.p3.y,
+  };
+}
+
+function sampleBezier(spec, steps = 32) {
+  const points = [];
+  for (let index = 0; index <= steps; index += 1) {
+    points.push(cubicBezierPoint(spec, index / steps));
+  }
+  return points;
+}
+
+function directBezierSpec(from, to) {
+  const x1 = from.x + NODE_WIDTH;
+  const y1 = from.y + NODE_HEIGHT / 2;
+  const x2 = to.x;
+  const y2 = to.y + NODE_HEIGHT / 2;
+  if (x2 >= x1 + 8) {
+    const mid = (x1 + x2) / 2;
+    return {
+      p0: { x: x1, y: y1 },
+      c1: { x: mid, y: y1 },
+      c2: { x: mid, y: y2 },
+      p3: { x: x2, y: y2 },
+    };
+  }
+  const bend = Math.max(x1, x2) + 26;
+  return {
+    p0: { x: x1, y: y1 },
+    c1: { x: bend, y: y1 },
+    c2: { x: bend, y: y2 },
+    p3: { x: x2, y: y2 },
+  };
+}
+
+function directBezierPath(spec) {
+  return `M ${spec.p0.x} ${spec.p0.y} C ${spec.c1.x} ${spec.c1.y}, ${spec.c2.x} ${spec.c2.y}, ${spec.p3.x} ${spec.p3.y}`;
+}
+
+function directBezierClear(spec, from, to, obstacles) {
+  const samples = sampleBezier(spec, 48);
+  for (const node of obstacles || []) {
+    if (!node || !Number.isFinite(node.x) || !Number.isFinite(node.y)) continue;
+    const pad = node === from || node === to ? 0 : 4;
+    const left = node.x - pad;
+    const right = node.x + NODE_WIDTH + pad;
+    const top = node.y - pad;
+    const bottom = node.y + NODE_HEIGHT + pad;
+    for (const point of samples) {
+      if (
+        point.x > left + 0.5 &&
+        point.x < right - 0.5 &&
+        point.y > top + 0.5 &&
+        point.y < bottom - 0.5
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function svgPathFromPoints(points, radius = 14) {
   if (!Array.isArray(points) || points.length === 0) return "";
   if (points.length === 1) {
     return `M ${points[0].x} ${points[0].y}`;
   }
+  const kappa = 0.5522847498;
   let d = `M ${points[0].x} ${points[0].y}`;
   for (let index = 1; index < points.length - 1; index += 1) {
     const prev = points[index - 1];
@@ -586,20 +657,54 @@ function svgPathFromPoints(points, radius = 7) {
     const len1 = Math.hypot(current.x - prev.x, current.y - prev.y);
     const len2 = Math.hypot(next.x - current.x, next.y - current.y);
     if (len1 < 0.01 || len2 < 0.01) continue;
+    const ux = (current.x - prev.x) / len1;
+    const uy = (current.y - prev.y) / len1;
+    const vx = (next.x - current.x) / len2;
+    const vy = (next.y - current.y) / len2;
     const r = Math.min(radius, len1 / 2, len2 / 2);
-    const before = {
-      x: current.x - ((current.x - prev.x) / len1) * r,
-      y: current.y - ((current.y - prev.y) / len1) * r,
+    const before = { x: current.x - ux * r, y: current.y - uy * r };
+    const after = { x: current.x + vx * r, y: current.y + vy * r };
+    const c1 = {
+      x: before.x + ux * r * kappa,
+      y: before.y + uy * r * kappa,
     };
-    const after = {
-      x: current.x + ((next.x - current.x) / len2) * r,
-      y: current.y + ((next.y - current.y) / len2) * r,
+    const c2 = {
+      x: after.x - vx * r * kappa,
+      y: after.y - vy * r * kappa,
     };
-    d += ` L ${before.x} ${before.y} Q ${current.x} ${current.y} ${after.x} ${after.y}`;
+    d += ` L ${before.x} ${before.y} C ${c1.x} ${c1.y}, ${c2.x} ${c2.y}, ${after.x} ${after.y}`;
   }
   const last = points[points.length - 1];
   d += ` L ${last.x} ${last.y}`;
   return d;
+}
+
+// Returns both the SVG path and a polyline representation for hit testing /
+// labels. Forward/adjacent connections use a direct cubic Bezier when it stays
+// clear of all node boxes; otherwise the A* route is drawn as rounded cubic
+// Bezier segments around obstacles.
+export function edgeGeometry(from, to, obstacles = []) {
+  if (
+    !from ||
+    !to ||
+    !Number.isFinite(from.x) ||
+    !Number.isFinite(from.y) ||
+    !Number.isFinite(to.x) ||
+    !Number.isFinite(to.y)
+  ) {
+    return { points: [], path: "" };
+  }
+  if (from !== to) {
+    const direct = directBezierSpec(from, to);
+    if (directBezierClear(direct, from, to, obstacles)) {
+      return {
+        points: sampleBezier(direct, 32),
+        path: directBezierPath(direct),
+      };
+    }
+  }
+  const points = routeEdgePoints(from, to, obstacles);
+  return { points, path: svgPathFromPoints(points) };
 }
 
 function pointOnPolyline(points, fraction = 0.5) {
@@ -943,8 +1048,9 @@ export class GraphView {
     for (const edge of group.edges) {
       const editable = edge.kind === "port" && Boolean(this.onDisconnect);
       const tooltip = edgeTooltip(edge, { editable });
-      const points = routeEdgePoints(edge.from, edge.to, group.nodes);
-      const d = svgPathFromPoints(points);
+      const geometry = edgeGeometry(edge.from, edge.to, group.nodes);
+      const points = geometry.points;
+      const d = geometry.path;
       const path = svg("path", {
         d,
         class: `graph-edge ${edge.kind}${edge.broken ? " broken" : ""}`,
@@ -1135,9 +1241,10 @@ export class GraphView {
       // Re-route every edge because the dragged box can block or unblock any of
       // the group's orthogonal paths.
       for (const view of edgeViews) {
-        const points = routeEdgePoints(view.edge.from, view.edge.to, obstacles);
+        const geometry = edgeGeometry(view.edge.from, view.edge.to, obstacles);
+        const points = geometry.points;
         view.points = points;
-        const d = svgPathFromPoints(points);
+        const d = geometry.path;
         for (const path of view.paths) path.setAttribute("d", d);
         if (view.label) {
           const point = pointOnPolyline(points, 0.5);

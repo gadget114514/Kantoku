@@ -59,7 +59,10 @@ import {
   visibleProviderEntries,
 } from "./js/catalog.js";
 
-const CONTEXT_WINDOW_TOKENS = 200000;
+const DEFAULT_CONTEXT_WINDOW_TOKENS = 200000;
+const CONTEXT_WINDOW_MIN_TOKENS = 1024;
+const CONTEXT_WINDOW_MAX_TOKENS = 10000000;
+const CONTEXT_WINDOW_STORAGE_KEY = "kantoku.context.windowTokens.v1";
 const WORKSPACE_STORAGE_KEY = "kantoku.workspaces.v1";
 const COLLAPSE_STORAGE_KEY = "kantoku.collapse.v1";
 const THEME_STORAGE_KEY = "kantoku.theme.v1";
@@ -1816,6 +1819,32 @@ function formatContextMax(value) {
   return formatTokens(value).replace(/\.0(?=[kMB]?$)/, "");
 }
 
+function currentContextWindowTokens() {
+  const configured = Number(state.providerConfig?.contextWindow);
+  if (Number.isFinite(configured) && configured > 0) {
+    return Math.floor(
+      Math.min(
+        CONTEXT_WINDOW_MAX_TOKENS,
+        Math.max(CONTEXT_WINDOW_MIN_TOKENS, configured),
+      ),
+    );
+  }
+  try {
+    const stored = Number(localStorage.getItem(CONTEXT_WINDOW_STORAGE_KEY));
+    if (Number.isFinite(stored) && stored > 0) {
+      return Math.floor(
+        Math.min(
+          CONTEXT_WINDOW_MAX_TOKENS,
+          Math.max(CONTEXT_WINDOW_MIN_TOKENS, stored),
+        ),
+      );
+    }
+  } catch {
+    // Storage unavailable; use the default window.
+  }
+  return DEFAULT_CONTEXT_WINDOW_TOKENS;
+}
+
 function currentContextUsage() {
   const activeUsage = state.activeSession?.usage || null;
   const trackedContext =
@@ -1829,7 +1858,7 @@ function currentContextUsage() {
       : activeUsage
         ? Number(activeUsage.totalTokens) || 0
         : contextUsed(totals);
-  const max = CONTEXT_WINDOW_TOKENS;
+  const max = currentContextWindowTokens();
   return {
     used,
     max,
@@ -4656,7 +4685,19 @@ async function loadProviderConfig() {
   const res = await attempt("gui.config.get", {});
   if (res.ok && res.value) {
     state.providerConfig = res.value;
+    const configured = Number(res.value.contextWindow);
+    if (Number.isFinite(configured) && configured > 0) {
+      try {
+        localStorage.setItem(
+          CONTEXT_WINDOW_STORAGE_KEY,
+          String(Math.floor(configured)),
+        );
+      } catch {
+        // Storage unavailable; state.providerConfig still applies.
+      }
+    }
     renderHeader();
+    renderResources();
     renderBadges();
   }
   await loadProviderEntries();
@@ -5503,6 +5544,13 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     "aria-selected": "false",
     text: t("settings.tab.display", "Display"),
   });
+  const contextTabBtn = h("button", {
+    type: "button",
+    class: "modal-tab",
+    role: "tab",
+    "aria-selected": "false",
+    text: t("settings.tab.context", "Context"),
+  });
   const versionTabBtn = h("button", {
     type: "button",
     class: "modal-tab",
@@ -5517,6 +5565,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     catalogTabBtn,
     proxyTabBtn,
     displayTabBtn,
+    contextTabBtn,
     versionTabBtn,
   );
 
@@ -7538,6 +7587,74 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     chkHideRepeatedHeaders.node,
   );
 
+  const initialContextWindow = (() => {
+    const configured = Number(current.contextWindow);
+    if (Number.isFinite(configured) && configured > 0) {
+      return Math.floor(
+        Math.min(
+          CONTEXT_WINDOW_MAX_TOKENS,
+          Math.max(CONTEXT_WINDOW_MIN_TOKENS, configured),
+        ),
+      );
+    }
+    return currentContextWindowTokens();
+  })();
+  const contextWindowInput = h("input", {
+    type: "number",
+    class: "text-input",
+    min: String(CONTEXT_WINDOW_MIN_TOKENS),
+    max: String(CONTEXT_WINDOW_MAX_TOKENS),
+    step: "1024",
+    value: String(initialContextWindow),
+  });
+  const contextWindowValue = h("div", { class: "field-hint" });
+  const syncContextWindowHint = () => {
+    const value = clampNumber(
+      contextWindowInput.value,
+      CONTEXT_WINDOW_MIN_TOKENS,
+      CONTEXT_WINDOW_MAX_TOKENS,
+      DEFAULT_CONTEXT_WINDOW_TOKENS,
+    );
+    contextWindowValue.textContent = t(
+      "settings.context.current",
+      "Current limit: {tokens} tokens ({value}) · used for the top bar, Resources panel, and automatic context compaction.",
+    )
+      .replace("{tokens}", formatTokens(value).replace(/\.0(?=[kMB]?$)/, ""))
+      .replace("{value}", String(Math.floor(value)));
+  };
+  contextWindowInput.addEventListener("input", syncContextWindowHint);
+  syncContextWindowHint();
+  const resetContextWindowBtn = h("button", {
+    type: "button",
+    class: "ghost small",
+    text: t("settings.context.reset", "Reset to default (200k)"),
+    onClick: () => {
+      contextWindowInput.value = String(DEFAULT_CONTEXT_WINDOW_TOKENS);
+      syncContextWindowHint();
+    },
+  });
+  const contextPanel = h(
+    "div",
+    { class: "modal-form", hidden: true },
+    h(
+      "div",
+      { class: "field" },
+      h("label", {
+        class: "field-label",
+        text: t("settings.context.window", "Context window size (tokens)"),
+      }),
+      h("div", { class: "field-row" }, contextWindowInput, resetContextWindowBtn),
+      contextWindowValue,
+    ),
+    h("div", {
+      class: "field-hint",
+      text: t(
+        "settings.context.hint",
+        "Set this to the active model's context window. It controls the used / max display in the top bar and Resources panel as well as when the agent automatically compacts context.",
+      ),
+    }),
+  );
+
   const appVersion = String(state.serverInfo?.version || "").trim();
   const protocolVersion = String(
     state.serverInfo?.protocolVersion || state.workspace?.protocolVersion || "",
@@ -7631,6 +7748,8 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     proxyTabBtn.setAttribute("aria-selected", String(which === "proxy"));
     displayTabBtn.classList.toggle("active", which === "display");
     displayTabBtn.setAttribute("aria-selected", String(which === "display"));
+    contextTabBtn.classList.toggle("active", which === "context");
+    contextTabBtn.setAttribute("aria-selected", String(which === "context"));
     versionTabBtn.classList.toggle("active", which === "version");
     versionTabBtn.setAttribute("aria-selected", String(which === "version"));
     providerPanel.hidden = which !== "provider";
@@ -7639,6 +7758,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     catalogPanel.hidden = which !== "catalog";
     proxyPanel.hidden = which !== "proxy";
     displayPanel.hidden = which !== "display";
+    contextPanel.hidden = which !== "context";
     versionPanel.hidden = which !== "version";
     if (which === "provider") {
       providerLoaderMount.append(loaderSection);
@@ -7668,6 +7788,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     refreshProxyStatus();
   });
   displayTabBtn.addEventListener("click", () => setActiveTab("display"));
+  contextTabBtn.addEventListener("click", () => setActiveTab("context"));
   versionTabBtn.addEventListener("click", () => setActiveTab("version"));
 
   const body = h(
@@ -7680,6 +7801,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     catalogPanel,
     proxyPanel,
     displayPanel,
+    contextPanel,
     versionPanel,
   );
   const modal = openModal({
@@ -7729,6 +7851,14 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
                 fallbackFree: proxyFallbackChk.input.checked,
               });
             }
+            const contextWindow = Math.floor(
+              clampNumber(
+                contextWindowInput.value,
+                CONTEXT_WINDOW_MIN_TOKENS,
+                CONTEXT_WINDOW_MAX_TOKENS,
+                DEFAULT_CONTEXT_WINDOW_TOKENS,
+              ),
+            );
             const saved = await call("gui.config.save", {
               providerKind: providerSelect.value,
               baseUrl: baseUrlInput.value.trim(),
@@ -7736,13 +7866,25 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
               apiKeyInput: keyInput.value.trim(),
               autoTitle: chkAutoTitle.input.checked,
               comfyuiEnabled: chkComfyui.input.checked,
+              contextWindow,
             });
             state.providerConfig = saved;
+            if (Number.isFinite(Number(saved?.contextWindow))) {
+              try {
+                localStorage.setItem(
+                  CONTEXT_WINDOW_STORAGE_KEY,
+                  String(Math.floor(Number(saved.contextWindow))),
+                );
+              } catch {
+                // Storage unavailable; state.providerConfig still applies.
+              }
+            }
             if (state.workspace) {
               state.workspace.model = saved.model || state.workspace.model;
             }
             await loadProviderEntries();
             renderHeader();
+            renderResources();
             modal.close("save");
             showToast(
               saved.apiKeyResolved

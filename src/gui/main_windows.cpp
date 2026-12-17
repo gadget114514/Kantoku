@@ -392,6 +392,7 @@ std::optional<std::string> handle_gui_async_message(
           {"apiKeySpec", cfg.provider.provider.api_key_spec},
           {"autoTitle", cfg.auto_title},
           {"comfyuiEnabled", cfg.comfyui_enabled},
+          {"contextWindow", cfg.compaction.context_window},
           {"apiKeyResolved", resolved.has_value() && !resolved->empty()}}}};
     host.post_message(dump_json_safe(response));
     return reply;
@@ -463,6 +464,20 @@ std::optional<std::string> handle_gui_async_message(
           params["comfyuiEnabled"].is_boolean()) {
         doc["comfyuiEnabled"] = params["comfyuiEnabled"].get<bool>();
       }
+      if (params.contains("contextWindow") &&
+          params["contextWindow"].is_number()) {
+        const double requested = params["contextWindow"].get<double>();
+        if (requested > 0.0) {
+          const std::int64_t clamped = std::clamp<std::int64_t>(
+              static_cast<std::int64_t>(requested), 1024, 10000000);
+          nlohmann::json compaction =
+              doc.contains("compaction") && doc["compaction"].is_object()
+                  ? doc["compaction"]
+                  : nlohmann::json::object();
+          compaction["contextWindow"] = clamped;
+          doc["compaction"] = std::move(compaction);
+        }
+      }
 
       std::string write_err;
       if (!kantoku::platform::write_file_atomic(cfg_path, doc.dump(2) + "\n",
@@ -499,6 +514,7 @@ std::optional<std::string> handle_gui_async_message(
         {"apiKeySpec", reloaded.config.provider.provider.api_key_spec},
         {"autoTitle", reloaded.config.auto_title},
         {"comfyuiEnabled", reloaded.config.comfyui_enabled},
+        {"contextWindow", reloaded.config.compaction.context_window},
         {"apiKeyResolved", resolved.has_value() && !resolved->empty()}};
     host.post_message(dump_json_safe(response));
     return reply;

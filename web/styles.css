@@ -3689,7 +3689,6 @@ button.solid.danger:hover:not(:disabled) {
 
 .graph-edge.parent {
   stroke: var(--faint);
-  stroke-dasharray: 4 3;
 }
 
 .graph-edge.port {
@@ -3743,7 +3742,6 @@ button.solid.danger:hover:not(:disabled) {
 .graph-drag-line {
   stroke: var(--accent);
   stroke-width: 1.6;
-  stroke-dasharray: 5 3;
   pointer-events: none;
 }
 
@@ -4631,6 +4629,7 @@ button.solid.danger:hover:not(:disabled) {
 
 .modal-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   border-bottom: 1px solid var(--border);
   margin-bottom: 12px;

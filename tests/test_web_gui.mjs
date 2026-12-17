@@ -8,6 +8,7 @@ import {
   applyPositionOverrides,
   buildConnectParams,
   connectionPortOptions,
+  edgeGeometry,
   edgeTooltip,
   isDescendantSession,
   latestOutput,
@@ -381,6 +382,19 @@ test("graph edges route around node boxes instead of crossing them", () => {
   const sameColumn = routeEdgePoints(source, lower, [source, lower]);
   for (const node of [source, lower]) {
     assert.equal(segmentsCrossNodeInterior(sameColumn, node), false);
+  }
+
+  // Normal forward connections render as cubic Bezier curves.
+  const directTarget = { id: "d", x: 220, y: 150 };
+  const direct = edgeGeometry(source, directTarget, [source, directTarget]);
+  assert.match(direct.path, /\bC\b/);
+  assert.equal(direct.path.startsWith("M "), true);
+
+  // Obstacle-avoiding geometry still never crosses a node box.
+  const detour = edgeGeometry(source, target, nodes);
+  assert.match(detour.path, /\bC\b/);
+  for (const node of nodes) {
+    assert.equal(segmentsCrossNodeInterior(detour.points, node), false);
   }
 });
 

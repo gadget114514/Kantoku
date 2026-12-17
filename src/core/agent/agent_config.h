@@ -34,8 +34,10 @@ struct ProviderSettings {
   std::string model;
 };
 
+constexpr std::int64_t kDefaultContextWindowTokens = 200000;
+
 struct CompactionSettings {
-  std::int64_t context_window = 128000;
+  std::int64_t context_window = kDefaultContextWindowTokens;
   double trigger_ratio = 0.75;
   bool enable_llm = true;
   std::size_t keep_recent_messages = 4;

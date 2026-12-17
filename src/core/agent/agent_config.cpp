@@ -577,7 +577,7 @@ AgentConfig parse_agent_config(const nlohmann::json& document,
   }
 
   if (config.compaction.context_window <= 0) {
-    config.compaction.context_window = 128000;
+    config.compaction.context_window = kDefaultContextWindowTokens;
   }
   if (!(config.compaction.trigger_ratio > 0.0) ||
       config.compaction.trigger_ratio >= 1.0) {
