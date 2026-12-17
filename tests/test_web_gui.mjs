@@ -390,23 +390,23 @@ test("graph edges route around node boxes instead of crossing them", () => {
   assert.match(direct.path, /\bC\b/);
   assert.equal(direct.path.startsWith("M "), true);
 
-  // When the routed detour is long relative to the straight port-to-port
-  // distance, fall back to the original direct cubic Bezier algorithm.
-  const longTarget = { id: "c", x: 14, y: 150 };
-  const longDetour = edgeGeometry(source, longTarget, [source, longTarget]);
-  assert.equal(longDetour.path, "M 186 58 C 212 58, 212 174, 14 174");
+  // Routed detours under 3x the straight port-to-port distance keep the
+  // obstacle-avoiding route.
+  const nearTarget = { id: "c", x: 14, y: 150 };
+  const nearDetour = edgeGeometry(source, nearTarget, [source, nearTarget]);
+  assert.match(nearDetour.path, /\bC\b/);
+  assert.equal(nearDetour.path.includes(" L "), true);
+  for (const node of [source, nearTarget]) {
+    assert.equal(segmentsCrossNodeInterior(nearDetour.points, node), false);
+  }
+
+  // When the routed detour exceeds 3x the straight distance, fall back to the
+  // original direct cubic Bezier algorithm.
+  const veryClose = { id: "e", x: 190, y: 34 };
+  const longDetour = edgeGeometry(source, veryClose, [source, veryClose]);
+  assert.equal(longDetour.path, "M 186 58 C 216 58, 216 58, 190 58");
   assert.equal((longDetour.path.match(/\bC\b/g) || []).length, 1);
   assert.equal(longDetour.path.includes(" L "), false);
-
-  // Short obstructed connections with an acceptable detour ratio still route
-  // around node boxes instead of crossing them.
-  const shortTarget = { id: "d", x: 14, y: 98 };
-  const shortDetour = edgeGeometry(source, shortTarget, [source, shortTarget]);
-  assert.match(shortDetour.path, /\bC\b/);
-  assert.equal(shortDetour.path.includes(" L "), true);
-  for (const node of [source, shortTarget]) {
-    assert.equal(segmentsCrossNodeInterior(shortDetour.points, node), false);
-  }
 
   // A two-column gap has a low detour ratio and stays on the obstacle-avoiding
   // route.

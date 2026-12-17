@@ -344,7 +344,10 @@ function simplifyPolyline(points) {
     const b = out[index];
     const c = out[index + 1];
     const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
-    if (Math.abs(cross) < 0.01) {
+    const dot = (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y);
+    // Keep backtracking middle points (for example a detour that bends out
+    // and returns) even though they are collinear.
+    if (Math.abs(cross) < 0.01 && dot >= 0) {
       out.splice(index, 1);
     } else {
       index += 1;
@@ -679,7 +682,7 @@ function svgPathFromPoints(points, radius = 14) {
   return d;
 }
 
-const MAX_ROUTE_DETOUR_RATIO = 1.5;
+const MAX_ROUTE_DETOUR_RATIO = 3.0;
 
 function polylineLength(points) {
   let total = 0;
