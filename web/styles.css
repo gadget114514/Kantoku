@@ -2731,17 +2731,6 @@ pre.json {
   color: var(--bad);
 }
 
-.pty-spawn {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-}
-
-.pty-command {
-  flex: 1;
-  min-width: 0;
-}
-
 .pty-screen-wrap {
   display: flex;
   flex: 1;

@@ -104,8 +104,6 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
   let status = null;
   let killButton = null;
   let newButton = null;
-  let commandInput = null;
-  let spawnButton = null;
   let screenWrap = null;
   let xtermHost = null;
   let hint = null;
@@ -147,8 +145,6 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
     }
     if (killButton) killButton.disabled = !activeId;
     if (newButton) newButton.disabled = !rpc?.available || available === false;
-    if (spawnButton) spawnButton.disabled = !rpc?.available || available === false;
-    if (commandInput) commandInput.disabled = !rpc?.available || available === false;
     if (active && !active.running && activeId && !attaching) {
       setStatus(`exited (${active.exitCode})`, active.exitCode === 0 ? "" : "bad");
     }
@@ -328,7 +324,7 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
     }
   };
 
-  const spawnPty = async ({ command = "" } = {}) => {
+  const spawnPty = async () => {
     if (!rpc?.available || available === false) {
       showToast("PTY is not available in this host", { kind: "error" });
       return "";
@@ -340,7 +336,6 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
     const shellSetting = loadPtyShell();
     const presetCommand =
       shellSetting === "custom" ? loadPtyShellCommand().trim() : "";
-    const launchCommand = command || presetCommand;
     const shellParam =
       shellSetting === "custom"
         ? presetCommand
@@ -349,7 +344,7 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
         : shellSetting;
     try {
       const result = await rpc.request("pty.spawn", {
-        command: launchCommand,
+        command: presetCommand,
         shell: shellParam,
         cols: size.cols,
         rows: size.rows,
@@ -386,7 +381,7 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
         return target.ptyId;
       }
       if (available !== false) {
-        return await spawnPty({});
+        return await spawnPty();
       }
       return "";
     })().finally(() => {
@@ -466,33 +461,9 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
       text: "+",
       title: "Start a new shell",
     });
-    newButton.addEventListener("click", () => spawnPty({}));
+    newButton.addEventListener("click", () => spawnPty());
     // Workspace PTY: '+' restarts only when the current shell exited; a
     // running shell is reused by the backend.
-
-    commandInput = h("input", {
-      type: "text",
-      class: "text-input small-input pty-command",
-      placeholder: "Command (default: PTY shell from Settings)",
-      "aria-label": "PTY command",
-    });
-    spawnButton = h("button", {
-      type: "submit",
-      class: "small primary pty-start",
-      text: "Start",
-    });
-    const spawnForm = h(
-      "form",
-      { class: "pty-spawn" },
-      commandInput,
-      spawnButton,
-    );
-    spawnForm.addEventListener("submit", (event) => {
-      event.preventDefault();
-      const command = commandInput.value.trim();
-      commandInput.value = "";
-      spawnPty({ command });
-    });
 
     xtermHost = h("div", { class: "pty-xterm" });
     screenWrap = h(
@@ -520,7 +491,7 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
 
     hint = h("div", {
       class: "pty-note",
-      text: "Workspace terminal (one PTY per workspace) rendered by xterm.js. The backend only streams raw PTY bytes; ANSI/VT parsing, colors, scrollback, IME and terminal replies happen in the browser.",
+      text: "Workspace terminal (one PTY per workspace) rendered by xterm.js. The shell is configured in Settings → PTY; Kill and reopen this tab to start a new shell.",
     });
 
     container.replaceChildren(
@@ -536,7 +507,6 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
           killButton,
         ),
         h("div", { class: "pty-status-line" }, status),
-        spawnForm,
         screenWrap,
         hint,
       ),
