@@ -11,17 +11,22 @@ function toSet(value) {
 }
 
 export function sessionStatusKind(session) {
+  // A pending approval outranks the in-flight run that is blocked on it.
+  if (session.approval) return "approval";
   if (session.attention) return "attention";
+  if (session.running) return "running";
   if (session.unread) return "unread";
   const status = String(session.status || "idle");
-  if (status === "active") return "running";
   if (status === "archived") return "archived";
   if (status === "dormant") return "dormant";
+  // "active" is the default persisted session status, not an LLM run; runs
+  // are reported explicitly through agent.status / activeRuns.
   return "idle";
 }
 
 export function statusSymbolFor(kind) {
   switch (kind) {
+    case "approval":
     case "attention":
       return "!";
     case "unread":
@@ -47,16 +52,28 @@ function decorate(node, depth, collapsedSessions) {
   node.depth = depth;
   node.children.sort(compareSessions);
   let attention = Boolean(node.attention);
+  let approval = Boolean(node.approval);
+  let running = Boolean(node.running);
   let unread = Boolean(node.unread);
   for (const child of node.children) {
     decorate(child, depth + 1, collapsedSessions);
     attention = attention || child.subtreeAttention;
+    approval = approval || child.subtreeApproval;
+    running = running || child.subtreeRunning;
     unread = unread || child.subtreeUnread;
   }
   node.subtreeAttention = attention;
+  node.subtreeApproval = approval;
+  node.subtreeRunning = running;
   node.subtreeUnread = unread;
   node.collapsed = collapsedSessions.has(node.id);
-  const base = sessionStatusKind({ ...node, attention, unread });
+  const base = sessionStatusKind({
+    ...node,
+    attention,
+    approval,
+    running,
+    unread,
+  });
   node.kind = base;
   node.symbol = statusSymbolFor(base);
   node.childCount = node.children.length;
@@ -82,9 +99,16 @@ export function buildSessionTree({
   tasks = [],
   collapsedProjects = [],
   collapsedSessions = [],
+  activeSessionId = "",
+  runningSessionIds = [],
+  approvalSessionIds = [],
+  unreadSessionIds = [],
 } = {}) {
   const collapsedProjectSet = toSet(collapsedProjects);
   const collapsedSessionSet = toSet(collapsedSessions);
+  const runningSet = toSet(runningSessionIds);
+  const approvalSet = toSet(approvalSessionIds);
+  const unreadSet = toSet(unreadSessionIds);
   const tasksById = new Map(tasks.map((task) => [task.id, task]));
   const graphById = new Map(graphNodes.map((node) => [node.sessionId, node]));
 
@@ -102,7 +126,12 @@ export function buildSessionTree({
       pinned: Boolean(node.pinned),
       pinOrder: Number(node.pinOrder) || 0,
       attention: Boolean(item.attention ?? node.attention),
-      unread: Boolean(item.unread ?? outputVersion > lastSeen),
+      approval: approvalSet.has(item.sessionId),
+      running: runningSet.has(item.sessionId),
+      unread:
+        item.sessionId !== activeSessionId &&
+        (Boolean(item.unread ?? outputVersion > lastSeen) ||
+          unreadSet.has(item.sessionId)),
       updatedAt: node.updatedAt || "",
       taskIds: item.taskIds || [],
       path: item.path || node.path || "",
@@ -137,7 +166,7 @@ export function buildSessionTree({
       count += 1;
       // Counts report real sessions in each state; the aggregated subtree
       // flags are only used for the status dot shown on ancestors.
-      if (node.attention) attention += 1;
+      if (node.attention || node.approval) attention += 1;
       if (node.unread) unread += 1;
       node.children.forEach(walk);
     };

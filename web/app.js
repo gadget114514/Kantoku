@@ -26,7 +26,7 @@ import { SessionsView } from "./js/sessions.js";
 import { TasksView } from "./js/tasks.js";
 import { ResourcesView } from "./js/resources.js";
 import { GraphView, buildConnectParams } from "./js/graph-view.js";
-import { createPtyPanel } from "./js/pty.js";
+import { createPtyPanel, loadPtyShell, savePtyShell } from "./js/pty.js";
 import { createFilesPanel } from "./js/files.js";
 import { createViewerPanel } from "./js/viewer.js";
 import { createPaneController } from "./js/splitters.js";
@@ -293,6 +293,9 @@ let rightTabs = null;
 let panes = null;
 const shortcuts = new ShortcutRegistry();
 const seenApprovalIds = new Set();
+// Sessions whose background run/reply finished while they were not open.
+// Cleared when the user opens the session, like Claude Code's unread dot.
+const completionNoticeSessions = new Set();
 let autoOpenNextApproval = false;
 
 // ---------------------------------------------------------------------------
@@ -1409,6 +1412,11 @@ async function selectSession(id, { seen = true } = {}) {
   }
   state.activeSessionId = id;
   saveLastActiveSession(id);
+  if (seen) {
+    completionNoticeSessions.delete(id);
+    const entry = state.sessions.find((item) => item.sessionId === id);
+    if (entry) entry.unread = false;
+  }
   if (changed) {
     state.activeSession = null;
     state.activeHarness = null;
@@ -1565,7 +1573,12 @@ const refreshUsageDebounced = debounce(async () => {
 // Rendering
 // ---------------------------------------------------------------------------
 
-function renderAll() {
+function rebuildSessionTree() {
+  const approvalSessionIds = new Set(
+    (state.approvals || [])
+      .map((request) => request?.sessionId)
+      .filter(Boolean),
+  );
   state.leftTree = buildSessionTree({
     projects: state.projects,
     sessions: state.sessions,
@@ -1573,7 +1586,15 @@ function renderAll() {
     tasks: state.tasks,
     collapsedProjects: state.collapsedProjects,
     collapsedSessions: state.collapsedSessions,
+    activeSessionId: state.activeSessionId,
+    runningSessionIds: activeRunningSessionIds(),
+    approvalSessionIds,
+    unreadSessionIds: completionNoticeSessions,
   });
+}
+
+function renderAll() {
+  rebuildSessionTree();
   state.taskForest = buildTaskForest(state.tasks);
   renderHeader();
   renderSessions();
@@ -7498,6 +7519,24 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     saveThemeSetting(themeSelect.value);
   });
 
+  const ptyShellSelect = h(
+    "select",
+    { class: "select" },
+    [
+      { value: "powershell", label: t("settings.pty.powershell", "PowerShell") },
+      { value: "bash", label: t("settings.pty.bash", "bash") },
+    ].map((option) =>
+      h("option", {
+        value: option.value,
+        text: option.label,
+        selected: option.value === loadPtyShell(),
+      }),
+    ),
+  );
+  ptyShellSelect.addEventListener("change", () => {
+    savePtyShell(ptyShellSelect.value);
+  });
+
   const displayPanel = h(
     "div",
     { class: "modal-form", hidden: true },
@@ -7508,6 +7547,22 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       themeSelect,
     ),
     h("div", { class: "field" }, h("label", { class: "field-label", text: t("settings.language", "UI Language") }), langSelect),
+    h(
+      "div",
+      { class: "field" },
+      h("label", {
+        class: "field-label",
+        text: t("settings.pty.shell", "PTY shell"),
+      }),
+      ptyShellSelect,
+      h("div", {
+        class: "field-hint",
+        text: t(
+          "settings.pty.hint",
+          "Shell used when starting the workspace PTY. Kill the running PTY and reopen it to apply.",
+        ),
+      }),
+    ),
     chkComfyui.node,
     h(
       "div",
@@ -7709,6 +7764,12 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
           t(
             "settings.version.thirdParty.json",
             "nlohmann/json — MIT License — Copyright (c) 2013-2023 Niels Lohmann",
+          ),
+        ),
+        versionNotice(
+          t(
+            "settings.version.thirdParty.xterm",
+            "xterm.js / @xterm/addon-fit — MIT License — Copyright (c) 2014-2024 The xterm.js authors",
           ),
         ),
         versionNotice(
@@ -9588,6 +9649,12 @@ function handleAgentEvent(params) {
     if (sessionId && sessionId === state.activeSessionId) {
       void reloadActiveSessionEntries(sessionId);
     } else {
+      if (sessionId) {
+        completionNoticeSessions.add(sessionId);
+        rebuildSessionTree();
+        renderSessions();
+        renderBadges();
+      }
       refreshSessionsDebounced();
     }
     scheduleResourcesRender();
@@ -9608,7 +9675,22 @@ function handleAgentEvent(params) {
     interruptRequestedSessions.delete(sessionId);
   }
   if (type === "agent.done" || type.startsWith("agent.")) {
+    const runSessionId = sessionId || state.activeSessionId;
+    const hadRun = Boolean(activeRunForSession(runSessionId));
     updateAgentRunFromEvent(type, sessionId, params);
+    const hasRun = Boolean(activeRunForSession(runSessionId));
+    if (
+      type === "agent.done" &&
+      sessionId &&
+      sessionId !== state.activeSessionId
+    ) {
+      completionNoticeSessions.add(sessionId);
+    }
+    if (hadRun !== hasRun || type === "agent.done") {
+      rebuildSessionTree();
+      renderSessions();
+      renderBadges();
+    }
     scheduleResourcesRender();
   }
   if (type === "agent.progress") {

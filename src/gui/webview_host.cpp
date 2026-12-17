@@ -25,7 +25,8 @@ namespace {
 
 constexpr wchar_t kHostPrefix[] = L"https://kantoku.local";
 constexpr wchar_t kContentSecurityPolicy[] =
-    L"default-src 'none'; script-src 'self'; style-src 'self'; "
+    L"default-src 'none'; script-src 'self'; "
+    L"style-src 'self' 'unsafe-inline'; "
     L"img-src 'self' data:; font-src 'self'; connect-src 'none'; "
     L"base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 

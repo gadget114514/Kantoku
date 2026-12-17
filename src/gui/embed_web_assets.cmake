@@ -52,13 +52,9 @@ foreach(_file IN LISTS _files)
     set(_mime "application/octet-stream")
   endif()
 
-  set(_bytes "")
-  set(_offset 0)
-  while(_offset LESS _hex_length)
-    string(SUBSTRING "${_hex}" ${_offset} 2 _byte)
-    string(APPEND _bytes "0x${_byte},")
-    math(EXPR _offset "${_offset} + 2")
-  endwhile()
+  # Convert the hex dump to a C initializer in one regex pass.  A per-byte
+  # CMake loop is quadratic and makes large assets (xterm.js) appear to hang.
+  string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _bytes "${_hex}")
   # A trailing sentinel keeps the array valid for empty files.
   string(APPEND _bytes "0x00")
 

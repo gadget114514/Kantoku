@@ -19,6 +19,8 @@ struct PtySize {
 struct PtyLaunchOptions {
   // Full command line.  Empty means "the platform's interactive shell".
   std::string command;
+  // Preferred default shell when `command` is empty: "powershell" or "bash".
+  std::string shell;
   std::string working_directory;
   PtySize size;
   std::size_t scrollback_limit = 1000;

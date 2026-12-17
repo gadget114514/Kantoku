@@ -11,8 +11,10 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <deque>
 #include <fstream>
 #include <map>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -213,63 +215,6 @@ std::int64_t pty_now_ms() {
       .count();
 }
 
-nlohmann::json pty_strings_json(const std::vector<std::string>& values) {
-  nlohmann::json result = nlohmann::json::array();
-  for (const auto& value : values) {
-    result.push_back(value);
-  }
-  return result;
-}
-
-std::string pty_color_hex(std::uint8_t r, std::uint8_t g, std::uint8_t b) {
-  char buffer[8];
-  std::snprintf(buffer, sizeof(buffer), "#%02x%02x%02x",
-                static_cast<unsigned int>(r), static_cast<unsigned int>(g),
-                static_cast<unsigned int>(b));
-  return buffer;
-}
-
-nlohmann::json pty_styled_rows_json(
-    const std::vector<std::vector<PtyStyledRun>>& rows) {
-  nlohmann::json result = nlohmann::json::array();
-  for (const auto& row : rows) {
-    nlohmann::json line = nlohmann::json::array();
-    for (const auto& run : row) {
-      nlohmann::json item = {{"text", run.text}};
-      if (!run.style.fg_default) {
-        item["fg"] = pty_color_hex(run.style.fg_r, run.style.fg_g,
-                                   run.style.fg_b);
-      }
-      if (!run.style.bg_default) {
-        item["bg"] = pty_color_hex(run.style.bg_r, run.style.bg_g,
-                                   run.style.bg_b);
-      }
-      if (run.style.bold) item["bold"] = true;
-      if (run.style.dim) item["dim"] = true;
-      if (run.style.italic) item["italic"] = true;
-      if (run.style.underline) item["underline"] = true;
-      if (run.style.blink) item["blink"] = true;
-      if (run.style.strikethrough) item["strike"] = true;
-      if (run.cursor) item["cursor"] = true;
-      line.push_back(std::move(item));
-    }
-    result.push_back(std::move(line));
-  }
-  return result;
-}
-
-nlohmann::json pty_screen_json(const PtyScreen& screen) {
-  return {{"columns", screen.columns},
-          {"rows", screen.rows},
-          {"cursorRow", screen.cursor_row},
-          {"cursorColumn", screen.cursor_column},
-          {"cursorVisible", screen.cursor_visible},
-          {"scrollbackCount", screen.scrollback_count},
-          {"visible", pty_strings_json(screen.visible)},
-          {"scrollback", pty_strings_json(screen.scrollback)},
-          {"styledVisible", pty_styled_rows_json(screen.styled_visible)}};
-}
-
 nlohmann::json pty_info_json(const RpcPtyInfo& info) {
   return {{"ptyId", info.id},
           {"command", info.command},
@@ -284,38 +229,41 @@ nlohmann::json pty_info_json(const RpcPtyInfo& info) {
           {"exitCode", info.exit_code}};
 }
 
-// Returns the scrollback lines that have not been streamed yet.  The VT ring
-// drops old lines once it is full, so when the recorded index no longer moves
-// we look for the last line we sent and resume after it.
-std::vector<std::string> take_new_scrollback(
-    std::size_t* sent, std::string* last_sent,
-    const std::vector<std::string>& lines) {
-  if (lines.empty()) {
-    return {};
+std::string pty_base64_encode(std::string_view bytes) {
+  static constexpr char kTable[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((bytes.size() + 2) / 3) * 4);
+  std::size_t i = 0;
+  while (i + 3 <= bytes.size()) {
+    const unsigned int value =
+        (static_cast<unsigned int>(static_cast<unsigned char>(bytes[i])) << 16) |
+        (static_cast<unsigned int>(static_cast<unsigned char>(bytes[i + 1])) << 8) |
+        static_cast<unsigned int>(static_cast<unsigned char>(bytes[i + 2]));
+    out.push_back(kTable[(value >> 18) & 0x3F]);
+    out.push_back(kTable[(value >> 12) & 0x3F]);
+    out.push_back(kTable[(value >> 6) & 0x3F]);
+    out.push_back(kTable[value & 0x3F]);
+    i += 3;
   }
-  std::size_t start = *sent;
-  if (start > lines.size()) {
-    start = 0;
+  const std::size_t remaining = bytes.size() - i;
+  if (remaining == 1) {
+    const unsigned int value =
+        static_cast<unsigned int>(static_cast<unsigned char>(bytes[i])) << 16;
+    out.push_back(kTable[(value >> 18) & 0x3F]);
+    out.push_back(kTable[(value >> 12) & 0x3F]);
+    out.push_back('=');
+    out.push_back('=');
+  } else if (remaining == 2) {
+    const unsigned int value =
+        (static_cast<unsigned int>(static_cast<unsigned char>(bytes[i])) << 16) |
+        (static_cast<unsigned int>(static_cast<unsigned char>(bytes[i + 1])) << 8);
+    out.push_back(kTable[(value >> 18) & 0x3F]);
+    out.push_back(kTable[(value >> 12) & 0x3F]);
+    out.push_back(kTable[(value >> 6) & 0x3F]);
+    out.push_back('=');
   }
-  if (start == lines.size()) {
-    if (last_sent->empty() || lines.back() == *last_sent) {
-      return {};
-    }
-    start = 0;
-    for (std::size_t i = lines.size(); i-- > 0;) {
-      if (lines[i] == *last_sent) {
-        start = i + 1;
-        break;
-      }
-    }
-    if (start == 0) {
-      // The overlap was lost; resend a bounded tail rather than nothing.
-      start = lines.size() > 50 ? lines.size() - 50 : 0;
-    }
-  }
-  *sent = lines.size();
-  *last_sent = lines.back();
-  return {lines.begin() + start, lines.end()};
+  return out;
 }
 
 }  // namespace
@@ -466,32 +414,36 @@ class RpcPtyService {
     return true;
   }
 
-  bool attach(const std::string& id, PtyScreen* screen, std::uint64_t* seq,
-              std::string* error) {
+  bool attach(const std::string& id, std::string* replay,
+              std::uint64_t* seq, int* columns, int* rows, bool* running,
+              bool* history_truncated, std::string* error) {
     const auto entry = find(id, error);
     if (!entry) {
       return false;
     }
     entry->host->attach();
-    PtyScreen snapshot = entry->host->snapshot();
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (seq != nullptr) {
-        *seq = entry->seq;
-      }
-      entry->scrollback_sent = snapshot.scrollback.size();
-      entry->last_scrollback_line =
-          snapshot.scrollback.empty() ? std::string()
-                                      : snapshot.scrollback.back();
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (seq != nullptr) {
+      *seq = entry->seq;
     }
-    if (screen != nullptr) {
-      constexpr std::size_t kReplayLines = 400;
-      if (snapshot.scrollback.size() > kReplayLines) {
-        snapshot.scrollback.erase(
-            snapshot.scrollback.begin(),
-            snapshot.scrollback.end() - kReplayLines);
+    if (columns != nullptr) {
+      *columns = entry->columns;
+    }
+    if (rows != nullptr) {
+      *rows = entry->rows;
+    }
+    if (running != nullptr) {
+      *running = entry->host->running();
+    }
+    if (history_truncated != nullptr) {
+      *history_truncated = entry->history_truncated;
+    }
+    if (replay != nullptr) {
+      replay->clear();
+      replay->reserve(entry->history_bytes);
+      for (const auto& chunk : entry->history_chunks) {
+        replay->append(chunk);
       }
-      *screen = std::move(snapshot);
     }
     return true;
   }
@@ -582,13 +534,37 @@ class RpcPtyService {
     std::uint64_t seq = 0;
     int columns = 80;
     int rows = 24;
-    // Scrollback lines already streamed for this entry.
-    std::size_t scrollback_sent = 0;
-    std::string last_scrollback_line;
+    // Raw PTY byte stream kept for re-attaching a fresh xterm.js frontend.
+    // Chunks are dropped oldest-first once the cap is exceeded.
+    std::deque<std::string> history_chunks;
+    std::size_t history_bytes = 0;
+    bool history_truncated = false;
     bool exit_emitted = false;
     int exit_code = -1;
     std::unique_ptr<IPtyHost> host;
   };
+
+  static constexpr std::size_t kHistoryLimit = 1024 * 1024;
+
+  static void append_history(Entry& entry, const std::string& data) {
+    if (data.empty()) {
+      return;
+    }
+    entry.history_chunks.push_back(data);
+    entry.history_bytes += data.size();
+    while (entry.history_bytes > kHistoryLimit && !entry.history_chunks.empty()) {
+      const std::size_t excess = entry.history_bytes - kHistoryLimit;
+      std::string& front = entry.history_chunks.front();
+      if (front.size() <= excess) {
+        entry.history_bytes -= front.size();
+        entry.history_chunks.pop_front();
+      } else {
+        front.erase(0, excess);
+        entry.history_bytes -= excess;
+      }
+      entry.history_truncated = true;
+    }
+  }
 
   void run() {
     std::unique_lock<std::mutex> lock(mutex_);
@@ -635,33 +611,27 @@ class RpcPtyService {
         }
         continue;
       }
-      if (event->data.empty() || !entry.host->attached()) {
+      if (event->data.empty()) {
         continue;
       }
-      emit_output(entry, event->data);
+      std::uint64_t seq = 0;
+      bool emit = false;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        append_history(entry, event->data);
+        if (entry.host->attached()) {
+          seq = ++entry.seq;
+          emit = true;
+        }
+      }
+      if (emit && sink_) {
+        sink_("pty.output", {{"ptyId", entry.id},
+                             {"sessionId", entry.session_id},
+                             {"seq", seq},
+                             {"bytes", event->data.size()},
+                             {"dataBase64", pty_base64_encode(event->data)}});
+      }
     }
-  }
-
-  void emit_output(Entry& entry, const std::string& data) {
-    PtyScreen screen = entry.host->snapshot();
-    std::vector<std::string> fresh;
-    std::uint64_t seq = 0;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      seq = ++entry.seq;
-      fresh = take_new_scrollback(&entry.scrollback_sent,
-                                  &entry.last_scrollback_line,
-                                  screen.scrollback);
-    }
-    if (!sink_) {
-      return;
-    }
-    screen.scrollback = std::move(fresh);
-    sink_("pty.output", {{"ptyId", entry.id},
-                         {"sessionId", entry.session_id},
-                         {"seq", seq},
-                         {"data", data},
-                         {"screen", pty_screen_json(screen)}});
   }
 
   std::shared_ptr<Entry> find(const std::string& id,
@@ -3975,6 +3945,7 @@ nlohmann::json RpcDispatcher::pty_spawn(const nlohmann::json& params) {
 
   PtyLaunchOptions options;
   options.command = std::move(command_line);
+  options.shell = param_string(params, "shell");
   const std::string session_id = param_string(params, "sessionId");
   std::string cwd = param_string(params, "cwd");
   if (cwd.empty() && !session_id.empty()) {
@@ -4059,16 +4030,26 @@ nlohmann::json RpcDispatcher::pty_resize(const nlohmann::json& params) {
 nlohmann::json RpcDispatcher::pty_attach(const nlohmann::json& params) {
   require_pty_backend(pty_);
   const std::string id = require_string(params, "ptyId");
-  PtyScreen screen;
+  std::string replay;
   std::uint64_t seq = 0;
+  int columns = 0;
+  int rows = 0;
+  bool running = false;
+  bool truncated = false;
   std::string error;
-  if (!pty_->attach(id, &screen, &seq, &error)) {
+  if (!pty_->attach(id, &replay, &seq, &columns, &rows, &running, &truncated,
+                    &error)) {
     fail_pty(error);
   }
   return {{"ptyId", id},
           {"attached", true},
           {"seq", seq},
-          {"screen", pty_screen_json(screen)}};
+          {"columns", columns},
+          {"rows", rows},
+          {"running", running},
+          {"truncated", truncated},
+          {"bytes", replay.size()},
+          {"dataBase64", pty_base64_encode(replay)}};
 }
 
 nlohmann::json RpcDispatcher::pty_detach(const nlohmann::json& params) {

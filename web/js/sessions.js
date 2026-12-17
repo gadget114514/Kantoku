@@ -9,12 +9,14 @@ let draggingSessionId = null;
 let draggingSession = null;
 let draggingProjectId = null;
 
-function sessionStatusTitle(session) {
-  if (session.kind === "attention") return t("sessions.status.attention", "Needs attention");
-  if (session.kind === "unread") return t("sessions.status.unread", "Unread output");
-  if (session.kind === "running") return t("sessions.status.running", "Running");
-  if (session.kind === "dormant") return t("sessions.status.dormant", "Dormant");
-  if (session.kind === "archived") return t("sessions.status.archived", "Archived");
+function sessionStatusTitle(session, kind = session.kind) {
+  if (kind === "approval")
+    return t("sessions.status.approval", "Waiting for approval");
+  if (kind === "attention") return t("sessions.status.attention", "Needs attention");
+  if (kind === "unread") return t("sessions.status.unread", "Unread output");
+  if (kind === "running") return t("sessions.status.running", "Running");
+  if (kind === "dormant") return t("sessions.status.dormant", "Dormant");
+  if (kind === "archived") return t("sessions.status.archived", "Archived");
   return t("sessions.status.idle", "Idle");
 }
 
@@ -301,16 +303,26 @@ export class SessionsView {
       });
     }
 
+    let statusKind = session.kind;
+    if (
+      isRunning &&
+      statusKind !== "approval" &&
+      statusKind !== "attention"
+    ) {
+      statusKind = "running";
+    }
+    const statusTitle =
+      isRunning && statusKind === "running"
+        ? t("sessions.session.agentRunning", "Agent is running in this session")
+        : sessionStatusTitle(session, statusKind);
+
     const rowItems = [
       caret,
       h("span", {
-        class: `status-dot ${session.kind}${
-          isRunning ? " agent-running" : ""
-        }`,
-        title: isRunning
-          ? t("sessions.session.agentRunning", "Agent is running in this session")
-          : sessionStatusTitle(session),
-        text: session.symbol,
+        class: `session-status-dot ${statusKind}`,
+        title: statusTitle,
+        role: "img",
+        "aria-label": statusTitle,
       }),
       h("span", { class: "session-title", text: session.title }),
       h("button", {
@@ -427,7 +439,7 @@ export class SessionsView {
 
     if (!session.collapsed) {
       for (const child of session.children) {
-        this.appendSessionNode(section, child, activeSessionId);
+        this.appendSessionNode(section, child, activeSessionId, runningSessionIds);
       }
     }
   }

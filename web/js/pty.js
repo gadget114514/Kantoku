@@ -1,72 +1,69 @@
-// Right pane, PTY tab: a lightweight terminal view over the pty.* RPC
-// methods.  The C++ VT buffer renders the screen; this module only paints the
-// snapshot and forwards keystrokes, so full-screen TUI escape sequences do not
-// have to be parsed in JavaScript.
+// Right pane, PTY tab: a workspace-scoped shell rendered with xterm.js.
+//
+// The backend only owns the PTY process and streams raw output bytes (base64
+// over JSON-RPC); xterm.js performs VT parsing, UTF-8 decoding, scrollback,
+// colors, alternate screen, keyboard encoding, IME and terminal replies.
 
+import { Terminal } from "../vendor/xterm/xterm.mjs";
+import { FitAddon } from "../vendor/xterm/addon-fit.mjs";
 import { h, showToast } from "./dom.js";
 import { RPC_ERROR_CODES } from "./bridge.js";
 
 const DEFAULT_COLS = 80;
 const DEFAULT_ROWS = 24;
-const MAX_SCROLLBACK_LINES = 2000;
+const MIN_COLS = 20;
+const MAX_COLS = 500;
+const MIN_ROWS = 5;
+const MAX_ROWS = 200;
+const SCROLLBACK_LINES = 5000;
+const PTY_SHELL_STORAGE_KEY = "kantoku.pty.shell.v1";
+
+export function loadPtyShell() {
+  try {
+    const value = localStorage.getItem(PTY_SHELL_STORAGE_KEY);
+    return value === "bash" ? "bash" : "powershell";
+  } catch {
+    return "powershell";
+  }
+}
+
+export function savePtyShell(shell) {
+  try {
+    localStorage.setItem(
+      PTY_SHELL_STORAGE_KEY,
+      shell === "bash" ? "bash" : "powershell",
+    );
+  } catch {
+    // Storage unavailable; the selection still applies until restart.
+  }
+}
 
 function describeError(error) {
   return error?.message || String(error);
 }
 
-function keyToBytes(event) {
-  const key = event.key;
-  if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && key.length === 1) {
-    // Ctrl+V stays with the browser so the paste event can forward the
-    // clipboard; every other control key is sent as its 0x01..0x1f byte.
-    if (key.toLowerCase() !== "v") {
-      const code = key.toUpperCase().charCodeAt(0);
-      if (code >= 64 && code <= 95) {
-        return String.fromCharCode(code & 0x1f);
-      }
-    }
+// xterm.js accepts Uint8Array writes and keeps the UTF-8 decoder state across
+// chunks, so raw PTY bytes can be handed over without lossy JSON strings.
+function decodeBase64(base64) {
+  if (!base64 || typeof base64 !== "string") return new Uint8Array(0);
+  let binary;
+  try {
+    binary = window.atob(base64);
+  } catch {
+    return new Uint8Array(0);
   }
-  if (event.altKey && key.length === 1) {
-    return `\x1b${key}`;
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
   }
-  switch (key) {
-    case "Enter":
-      return "\r";
-    case "Backspace":
-      return "\x7f";
-    case "Tab":
-      return "\t";
-    case "Escape":
-      return "\x1b";
-    case "ArrowUp":
-      return "\x1b[A";
-    case "ArrowDown":
-      return "\x1b[B";
-    case "ArrowRight":
-      return "\x1b[C";
-    case "ArrowLeft":
-      return "\x1b[D";
-    case "Home":
-      return "\x1b[H";
-    case "End":
-      return "\x1b[F";
-    case "PageUp":
-      return "\x1b[5~";
-    case "PageDown":
-      return "\x1b[6~";
-    case "Insert":
-      return "\x1b[2~";
-    case "Delete":
-      return "\x1b[3~";
-    default:
-      break;
-  }
-  if (key.length === 1 && !event.metaKey) {
-    // Printable text goes through the textarea input event so IME
-    // composition works; only control and special keys are mapped here.
-    return null;
-  }
-  return null;
+  return bytes;
+}
+
+function clampSize(cols, rows) {
+  return {
+    cols: Math.max(MIN_COLS, Math.min(MAX_COLS, Number(cols) || DEFAULT_COLS)),
+    rows: Math.max(MIN_ROWS, Math.min(MAX_ROWS, Number(rows) || DEFAULT_ROWS)),
+  };
 }
 
 export function createPtyPanel(container, { rpc = null, onRequestTab = null } = {}) {
@@ -75,14 +72,16 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
   let activeId = "";
   let ptys = [];
   let available = null;
-  let scrollback = [];
-  let screen = null;
-  let writeChain = Promise.resolve();
-  let renderQueued = false;
-  let resizeTimer = 0;
-  let lastSize = { cols: 0, rows: 0 };
-  let charWidthCache = { font: "", width: 8 };
+  let term = null;
+  let fitAddon = null;
+  let attaching = false;
+  let pendingOutputs = [];
   let attachToken = 0;
+  let lastSeq = 0;
+  let lastSize = { cols: 0, rows: 0 };
+  let writeChain = Promise.resolve();
+  let fitTimer = 0;
+  let startPromise = null;
 
   let select = null;
   let status = null;
@@ -90,9 +89,8 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
   let newButton = null;
   let commandInput = null;
   let spawnButton = null;
-  let screenEl = null;
   let screenWrap = null;
-  let keys = null;
+  let xtermHost = null;
   let hint = null;
 
   const setStatus = (text, kind = "") => {
@@ -123,9 +121,10 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
             }),
           );
         }
-        select.value = activeId && ptys.some((item) => item.ptyId === activeId)
-          ? activeId
-          : ptys[0].ptyId;
+        select.value =
+          activeId && ptys.some((item) => item.ptyId === activeId)
+            ? activeId
+            : ptys[0].ptyId;
       }
       select.disabled = ptys.length === 0;
     }
@@ -133,91 +132,76 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
     if (newButton) newButton.disabled = !rpc?.available || available === false;
     if (spawnButton) spawnButton.disabled = !rpc?.available || available === false;
     if (commandInput) commandInput.disabled = !rpc?.available || available === false;
-    if (active && !active.running && activeId) {
+    if (active && !active.running && activeId && !attaching) {
       setStatus(`exited (${active.exitCode})`, active.exitCode === 0 ? "" : "bad");
     }
   };
 
-  const appendStyledRun = (fragment, run) => {
-    if (!run || !run.text) return;
-    const classes = ["pty-run"];
-    if (run.bold) classes.push("pty-bold");
-    if (run.dim) classes.push("pty-dim");
-    if (run.italic) classes.push("pty-italic");
-    if (run.underline) classes.push("pty-underline");
-    if (run.strike) classes.push("pty-strike");
-    if (run.cursor) classes.push("pty-cursor");
-    const span = h("span", { class: classes.join(" "), text: String(run.text) });
-    if (run.fg) span.style.color = String(run.fg);
-    if (run.bg) span.style.backgroundColor = String(run.bg);
-    fragment.append(span);
-  };
-
-  const renderScreen = () => {
-    if (!screenEl) return;
-    if (!screen) {
-      screenEl.replaceChildren(
-        h("span", {
-          class: "pty-empty",
-          text: "No terminal attached. Starting the workspace shell…",
-        }),
-      );
-      return;
-    }
-    const styledRows = Array.isArray(screen.styledVisible)
-      ? screen.styledVisible
-      : null;
-    const visibleLines = screen.visible || [];
-    const fragment = document.createDocumentFragment();
-    let lineCount = 0;
-    if (styledRows && styledRows.length > 0 && styledRows.some((row) => row.length > 0)) {
-      const total = scrollback.length + styledRows.length;
-      scrollback.forEach((line) => {
-        fragment.append(document.createTextNode(String(line ?? "")));
-        lineCount += 1;
-        if (lineCount < total) fragment.append(document.createTextNode("\n"));
-      });
-      styledRows.forEach((row) => {
-        for (const run of row || []) appendStyledRun(fragment, run);
-        lineCount += 1;
-        if (lineCount < total) fragment.append(document.createTextNode("\n"));
-      });
-    } else {
-      const lines = [...scrollback, ...visibleLines];
-      const cursorRow =
-        scrollback.length + Math.max(0, Number(screen.cursorRow) || 0);
-      const cursorColumn = Math.max(0, Number(screen.cursorColumn) || 0);
-      lines.forEach((line, index) => {
-        const text = String(line ?? "");
-        if (index === cursorRow) {
-          const column = Math.min(text.length, cursorColumn);
-          fragment.append(document.createTextNode(text.slice(0, column)));
-          fragment.append(
-            h("span", {
-              class: "pty-cursor",
-              text: text.slice(column, column + 1) || " ",
-            }),
-          );
-          fragment.append(document.createTextNode(text.slice(column + 1)));
-        } else {
-          fragment.append(document.createTextNode(text));
-        }
-        if (index < lines.length - 1) fragment.append(document.createTextNode("\n"));
-      });
-    }
-    const pinned =
-      screenWrap.scrollHeight - screenWrap.scrollTop - screenWrap.clientHeight <= 80;
-    screenEl.replaceChildren(fragment);
-    if (pinned) screenWrap.scrollTop = screenWrap.scrollHeight;
-  };
-
-  const scheduleRender = () => {
-    if (renderQueued) return;
-    renderQueued = true;
-    window.requestAnimationFrame(() => {
-      renderQueued = false;
-      renderScreen();
+  const ensureTerminal = () => {
+    if (term) return;
+    term = new Terminal({
+      cursorBlink: true,
+      convertEol: false,
+      fontFamily:
+        '"Cascadia Mono", Consolas, "SFMono-Regular", Menlo, monospace',
+      fontSize: 13,
+      lineHeight: 1.15,
+      scrollback: SCROLLBACK_LINES,
+      theme: {
+        background: "#0a0c10",
+        foreground: "#e6e9ef",
+        cursor: "#3ddc97",
+        cursorAccent: "#05070a",
+        selectionBackground: "rgba(110, 168, 254, 0.35)",
+        black: "#0f1217",
+        red: "#ff6b6b",
+        green: "#3ddc97",
+        yellow: "#f5b74e",
+        blue: "#6ea8fe",
+        magenta: "#c792ea",
+        cyan: "#4dd0e1",
+        white: "#e6e9ef",
+        brightBlack: "#5b6675",
+        brightRed: "#ff8a8a",
+        brightGreen: "#6ee7b7",
+        brightYellow: "#ffd166",
+        brightBlue: "#90c2ff",
+        brightMagenta: "#d8a8f5",
+        brightCyan: "#7de2ef",
+        brightWhite: "#ffffff",
+      },
     });
+    fitAddon = new FitAddon();
+    term.loadAddon(fitAddon);
+    term.open(xtermHost);
+    // xterm.js emits both user input and protocol replies (DA/DSR/CPR etc.)
+    // through onData; everything goes back to the PTY as input.
+    term.onData((data) => {
+      if (activeId) sendInput(data);
+    });
+    term.onResize(({ cols, rows }) => {
+      if (activeId) sendResize(cols, rows);
+    });
+  };
+
+  const fitTerminal = () => {
+    if (!term || !visible) return;
+    const rect = screenWrap?.getBoundingClientRect();
+    if (!rect || rect.width < 60 || rect.height < 40) return;
+    try {
+      fitAddon.fit();
+    } catch {
+      // The pane may be transitioning between hidden and visible.
+    }
+  };
+
+  const scheduleFit = () => {
+    window.clearTimeout(fitTimer);
+    fitTimer = window.setTimeout(() => {
+      if (!visible) return;
+      fitTerminal();
+      if (activeId && term) sendResize(term.cols, term.rows);
+    }, 80);
   };
 
   const sendInput = (data) => {
@@ -226,64 +210,26 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
     writeChain = writeChain
       .then(() => rpc.request("pty.write", { ptyId, data }))
       .catch((error) => {
-        setStatus(`write failed: ${describeError(error)}`, "bad");
+        if (ptyId === activeId) {
+          setStatus(`write failed: ${describeError(error)}`, "bad");
+        }
       });
   };
 
-  const measureSize = () => {
-    if (!screenWrap || !screenEl) return null;
-    const rect = screenWrap.getBoundingClientRect();
-    if (rect.width < 60 || rect.height < 60) return null;
-    const style = window.getComputedStyle(screenEl);
-    const font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
-    if (charWidthCache.font !== font) {
-      const canvas = document.createElement("canvas");
-      const context = canvas.getContext("2d");
-      context.font = font;
-      charWidthCache = { font, width: context.measureText("M").width || 8 };
-    }
-    const lineHeight =
-      parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.4 || 18;
-    const wrapStyle = window.getComputedStyle(screenWrap);
-    const paddingX =
-      (parseFloat(wrapStyle.paddingLeft) || 0) +
-      (parseFloat(wrapStyle.paddingRight) || 0);
-    const paddingY =
-      (parseFloat(wrapStyle.paddingTop) || 0) +
-      (parseFloat(wrapStyle.paddingBottom) || 0);
-    const cols = Math.max(
-      20,
-      Math.floor((rect.width - paddingX - 2) / charWidthCache.width),
-    );
-    const rows = Math.max(
-      5,
-      Math.floor((rect.height - paddingY - 2) / lineHeight),
-    );
-    return { cols, rows };
-  };
-
-  const measureAndResize = async () => {
-    const size = measureSize();
-    if (!size) return;
+  const sendResize = (cols, rows) => {
+    if (!activeId || !rpc?.available) return;
+    const size = clampSize(cols, rows);
     if (size.cols === lastSize.cols && size.rows === lastSize.rows) return;
     lastSize = size;
-    if (!activeId || !rpc?.available) return;
-    try {
-      await rpc.request("pty.resize", {
+    rpc
+      .request("pty.resize", {
         ptyId: activeId,
         cols: size.cols,
         rows: size.rows,
+      })
+      .catch(() => {
+        // The terminal may have exited between the measurement and the call.
       });
-    } catch {
-      // The terminal may have exited between the measurement and the call.
-    }
-  };
-
-  const scheduleResize = () => {
-    window.clearTimeout(resizeTimer);
-    resizeTimer = window.setTimeout(() => {
-      measureAndResize();
-    }, 150);
   };
 
   const refresh = async () => {
@@ -299,9 +245,12 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
       ptys = result.ptys || [];
       if (activeId && !ptys.some((item) => item.ptyId === activeId)) {
         activeId = "";
-        screen = null;
-        scrollback = [];
-        renderScreen();
+        attaching = false;
+        pendingOutputs = [];
+        lastSeq = 0;
+        lastSize = { cols: 0, rows: 0 };
+        term?.reset();
+        setStatus("no PTY");
       }
       if (available === false) setStatus("PTY backend is not available in this build");
       syncControls();
@@ -318,24 +267,46 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
 
   const attachTo = async (id) => {
     if (!id || !rpc?.available) return;
+    build();
+    ensureTerminal();
     const token = ++attachToken;
     if (activeId && activeId !== id) {
       rpc.request("pty.detach", { ptyId: activeId }).catch(() => {});
     }
     activeId = id;
+    lastSeq = 0;
+    lastSize = { cols: 0, rows: 0 };
+    attaching = true;
+    pendingOutputs = [];
     syncControls();
     setStatus("attaching…");
     try {
       const result = await rpc.request("pty.attach", { ptyId: id });
       if (token !== attachToken) return;
-      scrollback = (result.screen?.scrollback || []).slice(-MAX_SCROLLBACK_LINES);
-      screen = result.screen || null;
-      setStatus(`attached · seq ${result.seq ?? 0}`);
-      scheduleRender();
-      scheduleResize();
-      keys?.focus({ preventScroll: true });
+      term.reset();
+      if (result.dataBase64) {
+        term.write(decodeBase64(result.dataBase64));
+      }
+      lastSeq = Number(result.seq) || 0;
+      const pending = pendingOutputs;
+      pendingOutputs = [];
+      attaching = false;
+      pending.sort((a, b) => a.seq - b.seq);
+      for (const item of pending) {
+        if (item.seq && item.seq <= lastSeq) continue;
+        if (item.dataBase64) term.write(decodeBase64(item.dataBase64));
+        lastSeq = Math.max(lastSeq, item.seq || 0);
+      }
+      const suffix = result.truncated ? " · history truncated" : "";
+      setStatus(`attached · seq ${lastSeq}${suffix}`);
+      fitTerminal();
+      lastSize = { cols: 0, rows: 0 };
+      sendResize(term.cols, term.rows);
+      term.focus();
     } catch (error) {
       if (token !== attachToken) return;
+      attaching = false;
+      pendingOutputs = [];
       setStatus(describeError(error), "bad");
     }
   };
@@ -345,11 +316,17 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
       showToast("PTY is not available in this host", { kind: "error" });
       return "";
     }
+    build();
+    ensureTerminal();
+    fitTerminal();
+    const size = clampSize(term?.cols || DEFAULT_COLS, term?.rows || DEFAULT_ROWS);
     try {
       const result = await rpc.request("pty.spawn", {
         command,
-        cols: lastSize.cols || DEFAULT_COLS,
-        rows: lastSize.rows || DEFAULT_ROWS,
+        shell: loadPtyShell(),
+        cols: size.cols,
+        rows: size.rows,
+        scrollback: SCROLLBACK_LINES,
       });
       await refresh();
       await attachTo(result.ptyId);
@@ -361,18 +338,43 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
     }
   };
 
+  const startWorkspace = () => {
+    if (startPromise) return startPromise;
+    startPromise = (async () => {
+      if (!rpc?.available) {
+        available = false;
+        setStatus("Native bridge unavailable", "bad");
+        syncControls();
+        return "";
+      }
+      await refresh();
+      if (!visible) return activeId;
+      if (activeId && ptys.some((item) => item.ptyId === activeId)) {
+        await attachTo(activeId);
+        return activeId;
+      }
+      if (ptys.length > 0) {
+        const target = ptys.find((item) => item.running) || ptys[0];
+        await attachTo(target.ptyId);
+        return target.ptyId;
+      }
+      if (available !== false) {
+        return await spawnPty({});
+      }
+      return "";
+    })().finally(() => {
+      startPromise = null;
+    });
+    return startPromise;
+  };
+
   // The workspace has one shared PTY; opening it attaches to or starts that
   // terminal instead of creating a per-session shell.
   const openForSession = async () => {
     build();
     if (onRequestTab) onRequestTab();
-    await refresh();
-    if (ptys.length > 0) {
-      const target = ptys.find((item) => item.running) || ptys[0];
-      await attachTo(target.ptyId);
-      return target.ptyId;
-    }
-    return spawnPty({});
+    else setVisible(true);
+    return activeId;
   };
 
   const killActive = async () => {
@@ -380,9 +382,15 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
     const id = activeId;
     try {
       await rpc.request("pty.kill", { ptyId: id, exitCode: 0 });
-      setStatus("killed");
+      ++attachToken;
+      attaching = false;
+      pendingOutputs = [];
+      activeId = "";
+      lastSeq = 0;
+      term?.reset();
       await refresh();
-      if (ptys.length > 0) await attachTo(ptys[0].ptyId);
+      setStatus("killed");
+      syncControls();
     } catch (error) {
       setStatus(describeError(error), "bad");
     }
@@ -390,24 +398,20 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
 
   const setVisible = (next) => {
     build();
-    if (visible === Boolean(next)) {
-      if (next) scheduleResize();
+    const want = Boolean(next);
+    if (visible === want) {
+      if (want) scheduleFit();
       return;
     }
-    visible = Boolean(next);
+    visible = want;
     if (visible) {
-      refresh().then(async () => {
+      ensureTerminal();
+      window.requestAnimationFrame(() => {
         if (!visible) return;
-        if (activeId) {
-          await attachTo(activeId);
-        } else if (ptys.length > 0) {
-          const target = ptys.find((item) => item.running) || ptys[0];
-          await attachTo(target.ptyId);
-        } else if (available !== false) {
-          await spawnPty({});
-        }
-        scheduleResize();
+        fitTerminal();
+        startWorkspace();
       });
+      scheduleFit();
     } else if (activeId && rpc?.available) {
       rpc.request("pty.detach", { ptyId: activeId }).catch(() => {});
     }
@@ -426,7 +430,7 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
       type: "button",
       class: "small ghost pty-kill",
       text: "Kill",
-      title: "Terminate the selected PTY",
+      title: "Terminate the workspace PTY",
     });
     killButton.addEventListener("click", () => killActive());
     newButton = h("button", {
@@ -442,7 +446,7 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
     commandInput = h("input", {
       type: "text",
       class: "text-input small-input pty-command",
-      placeholder: "Command (default: PowerShell)",
+      placeholder: "Command (default: PTY shell from Settings)",
       "aria-label": "PTY command",
     });
     spawnButton = h("button", {
@@ -463,73 +467,33 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
       spawnPty({ command });
     });
 
-    screenEl = h("pre", { class: "pty-screen" });
-    keys = h("textarea", {
-      class: "pty-keys",
-      "aria-hidden": "true",
-      autocomplete: "off",
-      autocapitalize: "off",
-      spellcheck: "false",
-    });
-    keys.addEventListener("keydown", (event) => {
-      if (!activeId) return;
-      const data = keyToBytes(event);
-      if (data == null) return;
-      event.preventDefault();
-      sendInput(data);
-    });
-    let composing = false;
-    const flushKeys = () => {
-      const text = keys.value;
-      keys.value = "";
-      if (text) sendInput(text);
-    };
-    keys.addEventListener("compositionstart", () => {
-      composing = true;
-    });
-    keys.addEventListener("compositionend", () => {
-      composing = false;
-      // The committed text may already have produced an input event while
-      // isComposing was true, so flush once more after it settles.
-      window.queueMicrotask(flushKeys);
-    });
-    keys.addEventListener("input", (event) => {
-      if (composing || event.isComposing) return;
-      flushKeys();
-    });
-    keys.addEventListener("paste", (event) => {
-      const text = event.clipboardData?.getData("text/plain") || "";
-      if (!text) return;
-      event.preventDefault();
-      sendInput(text.replace(/\r?\n/g, "\r"));
-    });
+    xtermHost = h("div", { class: "pty-xterm" });
     screenWrap = h(
       "div",
       {
         class: "pty-screen-wrap",
-        tabindex: "0",
         role: "application",
         "aria-label": "PTY terminal",
       },
-      screenEl,
+      xtermHost,
     );
     screenWrap.addEventListener("mousedown", () => {
-      keys.focus({ preventScroll: true });
+      term?.focus();
     });
 
     if (typeof ResizeObserver !== "undefined") {
       const observer = new ResizeObserver(() => {
-        if (visible) scheduleResize();
+        if (visible) scheduleFit();
       });
       observer.observe(screenWrap);
     }
     window.addEventListener("resize", () => {
-      if (visible) scheduleResize();
+      if (visible) scheduleFit();
     });
 
     hint = h("div", {
       class: "pty-note",
-      text: "Workspace terminal (one PTY per workspace). Keys are sent to the attached PTY. Ctrl+C / arrows / paste are forwarded; switching tabs detaches and reattaches with the current screen.",
+      text: "Workspace terminal (one PTY per workspace) rendered by xterm.js. The backend only streams raw PTY bytes; ANSI/VT parsing, colors, scrollback, IME and terminal replies happen in the browser.",
     });
 
     container.replaceChildren(
@@ -546,7 +510,6 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
         ),
         h("div", { class: "pty-status-line" }, status),
         spawnForm,
-        keys,
         screenWrap,
         hint,
       ),
@@ -554,26 +517,27 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
 
     if (rpc) {
       rpc.on("pty.output", (params) => {
-        if (params.ptyId !== activeId || !params.screen) return;
-        for (const line of params.screen.scrollback || []) {
-          scrollback.push(line);
+        if (!params || params.ptyId !== activeId) return;
+        const seq = Number(params.seq) || 0;
+        if (attaching) {
+          pendingOutputs.push({ seq, dataBase64: params.dataBase64 || "" });
+          return;
         }
-        if (scrollback.length > MAX_SCROLLBACK_LINES) {
-          scrollback.splice(0, scrollback.length - MAX_SCROLLBACK_LINES);
-        }
-        screen = params.screen;
-        scheduleRender();
+        if (seq && seq <= lastSeq) return;
+        if (params.dataBase64) term.write(decodeBase64(params.dataBase64));
+        lastSeq = Math.max(lastSeq, seq);
       });
       rpc.on("pty.exit", (params) => {
         if (params.ptyId === activeId) {
           const code = Number(params.exitCode);
-          setStatus(`exited (${Number.isFinite(code) ? code : "?"})`, code === 0 ? "" : "bad");
+          setStatus(
+            `exited (${Number.isFinite(code) ? code : "?"})`,
+            code === 0 ? "" : "bad",
+          );
         }
         refresh();
       });
     }
-
-    renderScreen();
   };
 
   return {

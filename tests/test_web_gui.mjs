@@ -58,6 +58,7 @@ import {
   visibleProviderEntries,
 } from "../web/js/catalog.js";
 import { setLocale } from "../web/js/i18n.js";
+import { buildSessionTree, sessionStatusKind } from "../web/js/session-tree.js";
 
 // Keep assertions stable regardless of the host OS language.
 setLocale("en", { persist: false });
@@ -1142,4 +1143,48 @@ test("harness_change entries become separators in the chat timeline", () => {
   assert.equal(model.previous, "design");
   assert.equal(model.harness, "coding");
   assert.equal(model.reason, "user");
+});
+
+test("session status dots follow Claude Code semantics", () => {
+  assert.equal(sessionStatusKind({ status: "active", running: true }), "running");
+  assert.equal(sessionStatusKind({ status: "active" }), "idle");
+  assert.equal(sessionStatusKind({ status: "idle", unread: true }), "unread");
+  assert.equal(
+    sessionStatusKind({ status: "active", running: true, unread: true }),
+    "running",
+  );
+  assert.equal(
+    sessionStatusKind({
+      status: "active",
+      running: true,
+      approval: true,
+    }),
+    "approval",
+  );
+
+  const tree = buildSessionTree({
+    projects: [{ id: "P-1", title: "Group", updatedAt: "" }],
+    sessions: [
+      { sessionId: "run", projectId: "P-1", purpose: "Running", status: "active" },
+      { sessionId: "wait", projectId: "P-1", purpose: "Approval", status: "active" },
+      { sessionId: "unread", projectId: "P-1", purpose: "Unread", status: "idle" },
+      { sessionId: "open", projectId: "P-1", purpose: "Open", status: "idle" },
+    ],
+    runningSessionIds: ["run"],
+    approvalSessionIds: ["wait"],
+    unreadSessionIds: ["unread", "open"],
+    activeSessionId: "open",
+  });
+  const group = tree.groups[0];
+  const kinds = Object.fromEntries(
+    group.sessions.map((session) => [session.id, session.kind]),
+  );
+  assert.deepEqual(kinds, {
+    run: "running",
+    wait: "approval",
+    unread: "unread",
+    open: "idle",
+  });
+  assert.equal(group.attentionCount, 1);
+  assert.equal(group.unreadCount, 1);
 });

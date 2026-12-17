@@ -19,6 +19,7 @@
   --warn: #f5b74e;
   --attention: #ff9f43;
   --unread: #58a6ff;
+  --run-dot: #9aa4b2;
   --bad: #ff6b6b;
   --mono: "Cascadia Mono", Consolas, "SFMono-Regular", monospace;
   --chat-font-size: 13px;
@@ -733,6 +734,55 @@ button.tiny:hover {
   50% {
     opacity: 0.35;
     transform: scale(0.78);
+  }
+}
+
+.session-status-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin: 0 2px;
+  flex: none;
+  border: 1.5px solid var(--faint);
+  border-radius: 50%;
+  background: transparent;
+  box-sizing: border-box;
+}
+
+.session-status-dot.idle,
+.session-status-dot.dormant,
+.session-status-dot.archived {
+  border-color: var(--faint);
+  background: transparent;
+  opacity: 0.65;
+}
+
+.session-status-dot.unread {
+  border-color: var(--unread);
+  background: var(--unread);
+}
+
+.session-status-dot.approval,
+.session-status-dot.attention {
+  border-color: var(--attention);
+  background: var(--attention);
+}
+
+.session-status-dot.running {
+  border-color: var(--run-dot);
+  background: var(--run-dot);
+  animation: session-dot-blink 1.15s ease-in-out infinite;
+}
+
+@keyframes session-dot-blink {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.25;
+    transform: scale(0.72);
   }
 }
 
@@ -2693,62 +2743,36 @@ pre.json {
 }
 
 .pty-screen-wrap {
+  display: flex;
   flex: 1;
   min-height: 160px;
-  padding: 8px 10px;
-  overflow: auto;
+  min-width: 0;
+  padding: 6px;
+  overflow: hidden;
   border: 1px solid var(--border);
   border-radius: 6px;
   outline: none;
   background: #0a0c10;
 }
 
-.pty-screen-wrap:focus {
+.pty-screen-wrap:focus-within {
   border-color: var(--accent);
 }
 
-.pty-screen {
-  margin: 0;
-  color: var(--text);
-  font-family: var(--mono);
-  font-size: 12px;
-  line-height: 1.4;
-  white-space: pre;
-  tab-size: 4;
+.pty-xterm {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
 }
 
-.pty-run {
-  white-space: pre;
+.pty-xterm .xterm {
+  height: 100%;
 }
 
-.pty-bold {
-  font-weight: 700;
-}
-
-.pty-dim {
-  opacity: 0.6;
-}
-
-.pty-italic {
-  font-style: italic;
-}
-
-.pty-underline {
-  text-decoration: underline;
-}
-
-.pty-strike {
-  text-decoration: line-through;
-}
-
-.pty-cursor {
-  background: var(--ok);
-  color: #05070a;
-  text-decoration: none;
-}
-
-.pty-empty {
-  color: var(--muted);
+.pty-xterm .xterm-viewport {
+  background-color: transparent !important;
 }
 
 .pty-jump {
@@ -4408,6 +4432,7 @@ button.solid.danger:hover:not(:disabled) {
   --warn: #b06a00;
   --attention: #b45309;
   --unread: #1d5fbf;
+  --run-dot: #7c8798;
   --bad: #c53030;
 }
 

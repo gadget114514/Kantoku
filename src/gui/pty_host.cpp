@@ -3,11 +3,15 @@
 
 #include "gui/pty_host.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #include "platform/platform.h"
 #include "pty/terminal_host.h"
@@ -20,6 +24,48 @@ std::string trim_trailing(std::string value) {
     value.pop_back();
   }
   return value;
+}
+
+std::string lowercase(std::string value) {
+  std::transform(value.begin(), value.end(), value.begin(),
+                 [](unsigned char ch) {
+                   return static_cast<char>(std::tolower(ch));
+                 });
+  return value;
+}
+
+std::string env_value(const char* name);
+
+bool regular_file(const std::string& path) {
+  if (path.empty()) return false;
+  std::error_code code;
+  return std::filesystem::is_regular_file(
+      kantoku::platform::path_from_utf8(path), code);
+}
+
+std::string windows_bash_command() {
+  const std::string program_files = env_value("ProgramFiles");
+  const std::string program_files_x86 = env_value("ProgramFiles(x86)");
+  const std::string local_app_data = env_value("LOCALAPPDATA");
+  std::vector<std::string> candidates;
+  if (!program_files.empty()) {
+    candidates.push_back(program_files + "\\Git\\bin\\bash.exe");
+    candidates.push_back(program_files + "\\Git\\usr\\bin\\bash.exe");
+  }
+  if (!program_files_x86.empty()) {
+    candidates.push_back(program_files_x86 + "\\Git\\bin\\bash.exe");
+    candidates.push_back(program_files_x86 + "\\Git\\usr\\bin\\bash.exe");
+  }
+  if (!local_app_data.empty()) {
+    candidates.push_back(local_app_data + "\\Programs\\Git\\bin\\bash.exe");
+    candidates.push_back(local_app_data + "\\Programs\\Git\\usr\\bin\\bash.exe");
+  }
+  for (const auto& candidate : candidates) {
+    if (regular_file(candidate)) {
+      return '"' + candidate + "\" --login -i";
+    }
+  }
+  return "bash.exe";
 }
 
 std::string env_value(const char* name) {
@@ -38,23 +84,44 @@ std::string env_value(const char* name) {
 #endif
 }
 
-std::string default_shell() {
+std::string default_shell(std::string_view preferred) {
+  const std::string requested = lowercase(std::string(preferred));
 #ifdef _WIN32
+  if (requested == "bash") {
+    return windows_bash_command();
+  }
   // CreateProcess does not search the PowerShell directory, so prefer the
   // absolute Windows PowerShell path and fall back to ComSpec.
   const std::string system_root = env_value("SystemRoot");
   if (!system_root.empty()) {
     const std::string powershell =
         system_root + "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
-    std::error_code code;
-    if (std::filesystem::is_regular_file(
-            kantoku::platform::path_from_utf8(powershell), code)) {
+    if (regular_file(powershell)) {
       return '"' + powershell + "\" -NoLogo";
     }
   }
   const std::string comspec = env_value("ComSpec");
   return comspec.empty() ? std::string("cmd.exe") : comspec;
 #else
+  if (requested == "bash") {
+    for (const char* candidate :
+         {"/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"}) {
+      std::error_code code;
+      if (std::filesystem::exists(candidate, code)) {
+        return candidate;
+      }
+    }
+    return "bash";
+  }
+  if (requested == "powershell" || requested == "pwsh") {
+    for (const char* candidate :
+         {"/usr/bin/pwsh", "/usr/local/bin/pwsh"}) {
+      std::error_code code;
+      if (std::filesystem::exists(candidate, code)) {
+        return candidate;
+      }
+    }
+  }
   const std::string shell = env_value("SHELL");
   return shell.empty() ? std::string("/bin/sh") : shell;
 #endif
@@ -67,8 +134,8 @@ class TerminalHostAdapter final : public rpc::IPtyHost {
   bool start(const rpc::PtyLaunchOptions& options,
              std::string* error) override {
     pty::TerminalLaunchOptions launch;
-    launch.command =
-        options.command.empty() ? default_shell() : options.command;
+    launch.command = options.command.empty() ? default_shell(options.shell)
+                                              : options.command;
     launch.working_directory = options.working_directory;
     launch.size = pty::TerminalSize{options.size.columns, options.size.rows};
     launch.scrollback_limit = options.scrollback_limit;

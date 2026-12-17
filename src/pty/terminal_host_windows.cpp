@@ -251,11 +251,8 @@ class ConPtyHost final : public ITerminalHost {
       std::lock_guard<std::mutex> lock(buffer_mutex_);
       vt_.resize(columns, rows);
       vt_.set_scrollback_limit(options.scrollback_limit);
-      vt_.set_response_callback([this](std::string response) {
-        if (!response.empty()) {
-          write(response);
-        }
-      });
+      // The browser-side xterm.js emulator owns terminal replies (DA/DSR/CPR)
+      // so the backend must not answer the same queries a second time.
     }
 
     if (!conpty_.load(err)) {
