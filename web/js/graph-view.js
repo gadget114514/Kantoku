@@ -679,10 +679,13 @@ function svgPathFromPoints(points, radius = 14) {
   return d;
 }
 
+const LONG_EDGE_DISTANCE = 300;
+
 // Returns both the SVG path and a polyline representation for hit testing /
 // labels. Forward/adjacent connections use a direct cubic Bezier when it stays
-// clear of all node boxes; otherwise the A* route is drawn as rounded cubic
-// Bezier segments around obstacles.
+// clear of all node boxes. Long-distance connections always use the original
+// direct cubic Bezier algorithm; short obstructed connections fall back to an
+// A* route drawn as rounded cubic Bezier segments around obstacles.
 export function edgeGeometry(from, to, obstacles = []) {
   if (
     !from ||
@@ -696,7 +699,11 @@ export function edgeGeometry(from, to, obstacles = []) {
   }
   if (from !== to) {
     const direct = directBezierSpec(from, to);
-    if (directBezierClear(direct, from, to, obstacles)) {
+    const distance = Math.hypot(to.x - from.x, to.y - from.y);
+    if (
+      distance > LONG_EDGE_DISTANCE ||
+      directBezierClear(direct, from, to, obstacles)
+    ) {
       return {
         points: sampleBezier(direct, 32),
         path: directBezierPath(direct),
