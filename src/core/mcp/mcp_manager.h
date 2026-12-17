@@ -87,6 +87,11 @@ class McpManager {
   const std::vector<std::string>& warnings() const { return warnings_; }
   const std::vector<std::string>& errors() const { return errors_; }
 
+  // Re-reads user and workspace mcp.json using the current trust state.
+  // Existing connections are kept when their server config is unchanged.
+  void reload_config();
+  bool workspace_trusted() const;
+
   bool enable(std::string_view server, std::string* error = nullptr);
   bool disable(std::string_view server);
   bool is_enabled(std::string_view server) const;

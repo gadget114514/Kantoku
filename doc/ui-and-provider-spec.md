@@ -63,7 +63,8 @@
 - **Display タブ**
   - UI 言語、チャット表示、ComfyUI ツールの有効化を設定する。
 - **ワークスペース単位の信頼**
-  - トップバーのワークスペースメニューから、ワークスペースごとに「このワークスペースを信頼」／「信頼を解除」を切り替える。信頼状態はユーザー設定ディレクトリの `workspace-trust.json` に保存され、信頼したワークスペースのみ `.kantoku/mcp.json` と `.kantoku/harnesses/*.json` を読み込む。反映にはワークスペース切替または再起動が必要。
+  - トップバーに現在のワークスペースの信頼状態バッジ（🔓 信頼済み / 🔒 未信頼）を常時表示する。ワークスペースボタンまたはバッジを右クリックすると信頼メニューが開き、「このワークスペースを信頼」／「信頼を解除」を切り替えられる（左クリックのワークスペース一覧メニュー先頭にも切替項目を表示）。
+  - 信頼状態はユーザー設定ディレクトリの `workspace-trust.json` に保存され、信頼したワークスペースのみ `.kantoku/mcp.json` と `.kantoku/harnesses/*.json` を読み込む。MCP 設定は信頼変更時に即時再読込され、ハーネス設定はワークスペース切替または再起動で反映される。`mcp_register` でサーバーを登録したワークスペースは信頼済みとして保存される。
 - **プロジェクト設定（Project Settings…）**
   - 左ペインのプロジェクトメニューから `Project Settings…` を開き、プロジェクト単位のタイトルとフォルダ単位 Read/Write/Deny 権限を `gui-state.json`（`projectSettings`）へ保存する。
 
@@ -143,4 +144,4 @@
      - `comfyui`：`action: "config"` で接続先 URL の取得／変更（`config.json` の `comfyuiBaseUrl`）、`action: "workflows"` で `misc/comfyui-workflows/` の workflow 一覧、`action: "generate"` で native ComfyUI API（`POST /prompt` → `/history/{id}` → `/view`）を実行し、生成画像を `out/comfyui/` に保存する（loopback URL のみ）
      - `mcp`：`action`（`list` / `enable` / `disable` / `register`）で MCP サーバーの登録・有効化・無効化・一覧取得を行う
 2. **MCP ツール登録（`src/gui/main_windows.cpp`）**
-   - GUI 起動時に `McpManager`（`workspace_trusted = true`）を初期化し、`kantoku::mcp::register_mcp_tools(tool_registry, mcp_manager)` により `mcp` ツールおよび設定済み MCP サーバーの展開ツール群をエージェントへ登録する。
+   - GUI 起動時に `McpManager` を初期化し、`kantoku::mcp::register_mcp_tools(tool_registry, mcp_manager)` により `mcp` ツールおよび設定済み MCP サーバーの展開ツール群をエージェントへ登録する。`McpManager` は `WorkspaceTrustStore` を動的に参照し、`reload_config()` でユーザー設定と信頼済みワークスペースの `.kantoku/mcp.json` を再読込する。

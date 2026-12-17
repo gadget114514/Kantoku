@@ -71,6 +71,7 @@ const CHAT_SUPERVISOR_INDENT_KEY = "kantoku.chat.supervisorIndent.v1";
 const CHAT_TOOL_INDENT_KEY = "kantoku.chat.toolIndent.v1";
 const CHAT_HIDE_REPEATED_HEADERS_KEY = "kantoku.chat.hideRepeatedHeaders.v1";
 const CHAT_TRANSLATION_LANGUAGE_KEY = "kantoku.chat.translationLanguage.v1";
+const CHAT_APPROVAL_DISPLAY_KEY = "kantoku.chat.approvalDisplay.v1";
 const DEFAULT_CHAT_FONT_SIZE = 13;
 const DEFAULT_CHAT_LINE_HEIGHT = 1.3;
 const DEFAULT_CHAT_USER_INDENT = 0;
@@ -78,6 +79,7 @@ const DEFAULT_CHAT_SUPERVISOR_INDENT = 10;
 const DEFAULT_CHAT_TOOL_INDENT = 10;
 const DEFAULT_CHAT_HIDE_REPEATED_HEADERS = true;
 const DEFAULT_CHAT_TRANSLATION_LANGUAGE = "ja";
+const DEFAULT_CHAT_APPROVAL_DISPLAY = "inline";
 const TRANSLATION_LANGUAGE_OPTIONS = [
   { value: "ja", label: "日本語" },
   { value: "en", label: "English" },
@@ -105,6 +107,7 @@ function loadChatDisplaySettings() {
   let toolIndent = DEFAULT_CHAT_TOOL_INDENT;
   let hideRepeatedHeaders = DEFAULT_CHAT_HIDE_REPEATED_HEADERS;
   let translationLanguage = DEFAULT_CHAT_TRANSLATION_LANGUAGE;
+  let approvalDisplay = DEFAULT_CHAT_APPROVAL_DISPLAY;
   const loadIndent = (key, fallback) => {
     const raw = localStorage.getItem(key);
     if (raw === null || raw.trim() === "") return fallback;
@@ -144,6 +147,12 @@ function loadChatDisplaySettings() {
     ) {
       translationLanguage = storedTranslationLanguage;
     }
+    const storedApprovalDisplay = localStorage.getItem(
+      CHAT_APPROVAL_DISPLAY_KEY,
+    );
+    if (storedApprovalDisplay === "dialog" || storedApprovalDisplay === "inline") {
+      approvalDisplay = storedApprovalDisplay;
+    }
   } catch {
     // Storage unavailable; keep defaults.
   }
@@ -155,6 +164,7 @@ function loadChatDisplaySettings() {
     toolIndent,
     hideRepeatedHeaders,
     translationLanguage,
+    approvalDisplay,
   };
 }
 
@@ -187,6 +197,10 @@ function saveChatDisplaySettings(settings) {
     localStorage.setItem(
       CHAT_TRANSLATION_LANGUAGE_KEY,
       String(settings.translationLanguage || DEFAULT_CHAT_TRANSLATION_LANGUAGE),
+    );
+    localStorage.setItem(
+      CHAT_APPROVAL_DISPLAY_KEY,
+      String(settings.approvalDisplay || DEFAULT_CHAT_APPROVAL_DISPLAY),
     );
   } catch {
     // Storage unavailable; the setting still applies for this session.
@@ -919,6 +933,7 @@ function syncWorkspacePin() {
 }
 
 let workspaceTrustedPaths = new Set();
+let workspaceTrustLoaded = false;
 
 function workspacePathKey(path) {
   return String(path || "")
@@ -931,13 +946,56 @@ function isWorkspaceTrusted(path) {
   return workspaceTrustedPaths.has(workspacePathKey(path));
 }
 
+function applyWorkspaceTrustList(paths) {
+  workspaceTrustedPaths = new Set(
+    (paths || []).map((item) => workspacePathKey(item)),
+  );
+  workspaceTrustLoaded = true;
+  syncWorkspaceTrustIndicator();
+}
+
+function syncWorkspaceTrustIndicator() {
+  const badge = $("workspace-trust");
+  if (!badge) return;
+  const path = state.workspace?.workspace || "";
+  const icon = $("workspace-trust-icon");
+  const label = $("workspace-trust-label");
+  const trusted = Boolean(path) && isWorkspaceTrusted(path);
+  badge.classList.toggle("loading", !workspaceTrustLoaded);
+  badge.classList.toggle("trusted", workspaceTrustLoaded && trusted);
+  badge.classList.toggle("untrusted", workspaceTrustLoaded && !trusted);
+  if (icon) icon.textContent = trusted ? "🔓" : "🔒";
+  if (label) {
+    label.textContent = !workspaceTrustLoaded
+      ? "…"
+      : trusted
+        ? t("workspace.trusted.badge", "Trusted")
+        : t("workspace.untrusted.badge", "Untrusted");
+  }
+  const stateLabel = trusted
+    ? t("workspace.trusted.badge", "Trusted")
+    : t("workspace.untrusted.badge", "Untrusted");
+  badge.title = path
+    ? t(
+        trusted
+          ? "workspace.trust.badge.title.trusted"
+          : "workspace.trust.badge.title.untrusted",
+        trusted
+          ? "Trusted workspace ({path}). Right-click to change trust."
+          : "Untrusted workspace ({path}). Right-click to trust.",
+      ).replace("{path}", path)
+    : t("workspace.trust.badge.title.none", "No workspace selected");
+  badge.setAttribute(
+    "aria-label",
+    `${t("workspace.trust.heading", "Workspace trust")}: ${stateLabel}`,
+  );
+}
+
 async function refreshWorkspaceTrust() {
   if (!rpc.available) return;
   const res = await attempt("workspace.trust.list");
   if (res.ok && Array.isArray(res.value?.trustedWorkspaces)) {
-    workspaceTrustedPaths = new Set(
-      res.value.trustedWorkspaces.map((item) => workspacePathKey(item)),
-    );
+    applyWorkspaceTrustList(res.value.trustedWorkspaces);
   }
 }
 
@@ -949,10 +1007,14 @@ async function setWorkspaceTrust(path, trusted) {
       return;
     }
     await refreshWorkspaceTrust();
+    renderHeader();
+    if (path === (state.workspace?.workspace || "")) {
+      await refreshMcpNow();
+    }
     showToast(
       t(
         "workspace.trust.updated",
-        "Workspace trust updated. Switch workspace or restart to apply.",
+        "Workspace trust updated. MCP settings reload immediately; restart or switch workspaces for harnesses.",
       ),
       { kind: "info", timeout: 6500 },
     );
@@ -961,11 +1023,76 @@ async function setWorkspaceTrust(path, trusted) {
   }
 }
 
+async function openWorkspaceTrustMenu(anchor) {
+  await refreshWorkspaceTrust();
+  const path = state.workspace?.workspace || "";
+  const trusted = Boolean(path) && isWorkspaceTrusted(path);
+  const stateLabel = !workspaceTrustLoaded
+    ? "…"
+    : trusted
+      ? t("workspace.trusted.badge", "Trusted")
+      : t("workspace.untrusted.badge", "Untrusted");
+  const items = [
+    { heading: t("workspace.trust.heading", "Workspace trust") },
+    {
+      icon: trusted ? "🔓" : "🔒",
+      label: path ? basename(path) || path : "No workspace",
+      detail: path,
+      hint: stateLabel,
+      disabled: true,
+    },
+    "separator",
+    ...(path
+      ? [
+          {
+            icon: trusted ? "🔒" : "🔓",
+            label: trusted
+              ? t("workspace.untrust", "Stop trusting this workspace")
+              : t("workspace.trust", "Trust this workspace"),
+            detail: path,
+            danger: trusted,
+            onSelect: async () => {
+              await setWorkspaceTrust(path, !trusted);
+            },
+          },
+        ]
+      : []),
+    {
+      icon: "☰",
+      label: t("workspace.openMenu", "Workspace menu…"),
+      onSelect: () => openWorkspaceMenu(anchor),
+    },
+  ];
+  openMenu(anchor, items);
+}
+
 async function openWorkspaceMenu(anchor) {
   await refreshWorkspaceTrust();
   const { current, entries } = orderedWorkspaces();
+  const currentTrusted = Boolean(current) && isWorkspaceTrusted(current);
   const items = [
     { heading: t("workspace.heading", "Workspace") },
+    ...(current
+      ? [
+          {
+            icon: currentTrusted ? "🔓" : "🔒",
+            label: currentTrusted
+              ? t("workspace.untrust", "Stop trusting this workspace")
+              : t("workspace.trust", "Trust this workspace"),
+            detail: `${basename(current) || current} · ${
+              currentTrusted
+                ? t("workspace.trusted.badge", "Trusted")
+                : t("workspace.untrusted.badge", "Untrusted")
+            }`,
+            hint: t("workspace.trust.menuHint", "right-click to change"),
+            onSelect: async () => {
+              await setWorkspaceTrust(current, !currentTrusted);
+              openWorkspaceMenu(anchor);
+            },
+          },
+          "separator",
+        ]
+      : []),
     ...entries.map((entry) => {
       const trusted = isWorkspaceTrusted(entry.path);
       const hintParts = [
@@ -1113,7 +1240,7 @@ function applyWorkspaceStatus(value) {
 }
 
 async function refreshWorkspaceData({ reloadActive = false } = {}) {
-  const [status, projects, sessions, graph, tasks, escalations, triage, mcp, usage, approvals, agent, memory, skills, harnesses] =
+  const [status, projects, sessions, graph, tasks, escalations, triage, mcp, usage, approvals, agent, memory, skills, harnesses, trust] =
     await Promise.all([
       attempt("workspace.status"),
       attempt("project.list"),
@@ -1129,6 +1256,7 @@ async function refreshWorkspaceData({ reloadActive = false } = {}) {
       attempt("memory.query", { limit: 12 }),
       attempt("skill.list"),
       attempt("harness.list"),
+      attempt("workspace.trust.list"),
     ]);
 
   if (status.ok) applyWorkspaceStatus(status.value);
@@ -1144,8 +1272,17 @@ async function refreshWorkspaceData({ reloadActive = false } = {}) {
   }
   if (escalations.ok) state.escalations = escalations.value.escalations || [];
   if (triage.ok) state.triage = triage.value.triage || [];
-  if (mcp.ok) state.mcp = { available: true, servers: mcp.value.servers || [], error: "" };
-  else state.mcp = { available: false, servers: [], error: describeError(mcp.error) };
+  if (mcp.ok) {
+    state.mcp = {
+      available: true,
+      servers: mcp.value.servers || [],
+      warnings: mcp.value.warnings || [],
+      errors: mcp.value.errors || [],
+      error: "",
+    };
+  } else {
+    state.mcp = { available: false, servers: [], warnings: [], errors: [], error: describeError(mcp.error) };
+  }
   if (usage.ok) state.usage = usage.value;
   if (approvals.ok) state.approvals = approvals.value.pending || [];
   if (agent.ok) applyAgentStatus(agent.value);
@@ -1154,6 +1291,9 @@ async function refreshWorkspaceData({ reloadActive = false } = {}) {
   if (harnesses.ok) {
     state.harnesses = harnesses.value.harnesses || [];
     state.harnessErrors = harnesses.value.errors || [];
+  }
+  if (trust.ok && Array.isArray(trust.value?.trustedWorkspaces)) {
+    applyWorkspaceTrustList(trust.value.trustedWorkspaces);
   }
 
   if (!state.activeSessionId || !state.sessions.some((item) => item.sessionId === state.activeSessionId)) {
@@ -1380,7 +1520,11 @@ const refreshEscalationsNow = async () => {
   renderAll();
   if (autoOpenNextApproval) {
     autoOpenNextApproval = false;
-    maybeOpenApproval();
+    if (getApprovalDisplayMode() === "inline") {
+      maybeShowInlineApproval();
+    } else {
+      maybeOpenApproval();
+    }
   }
 };
 const refreshEscalationsDebounced = debounce(refreshEscalationsNow, 150);
@@ -1394,7 +1538,15 @@ const refreshTriageDebounced = debounce(refreshTriageNow, 150);
 
 const refreshMcpNow = async () => {
   const mcp = await attempt("mcp.list");
-  if (mcp.ok) state.mcp = { available: true, servers: mcp.value.servers || [], error: "" };
+  if (mcp.ok) {
+    state.mcp = {
+      available: true,
+      servers: mcp.value.servers || [],
+      warnings: mcp.value.warnings || [],
+      errors: mcp.value.errors || [],
+      error: "",
+    };
+  }
   renderAll();
 };
 const refreshMcpDebounced = debounce(refreshMcpNow, 150);
@@ -1734,6 +1886,7 @@ function renderHeader() {
     "aria-label",
     workspacePath ? `${workspaceTitle}: ${workspacePath}` : workspaceTitle,
   );
+  syncWorkspaceTrustIndicator();
   const copyIdButton = $("chat-copy-id");
   if (copyIdButton) {
     copyIdButton.hidden = !state.activeSessionId;
@@ -7176,6 +7329,26 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       }),
     ),
   );
+  const approvalDisplaySelect = h(
+    "select",
+    { class: "select" },
+    [
+      {
+        value: "inline",
+        label: t("settings.approval.inline", "Inline in chat"),
+      },
+      {
+        value: "dialog",
+        label: t("settings.approval.dialog", "Dialog window"),
+      },
+    ].map((option) =>
+      h("option", {
+        value: option.value,
+        text: option.label,
+        selected: option.value === chatDisplay.approvalDisplay,
+      }),
+    ),
+  );
   const applyChatDisplayFromInputs = () => {
     const fontSize = clampNumber(
       chatFontSizeInput.value,
@@ -7216,6 +7389,8 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       hideRepeatedHeaders: Boolean(chkHideRepeatedHeaders.input.checked),
       translationLanguage:
         translationLanguageSelect.value || DEFAULT_CHAT_TRANSLATION_LANGUAGE,
+      approvalDisplay:
+        approvalDisplaySelect.value === "dialog" ? "dialog" : "inline",
     };
     applyChatDisplaySettings(settings);
     saveChatDisplaySettings(settings);
@@ -7234,6 +7409,10 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     "change",
     applyChatDisplayFromInputs,
   );
+  approvalDisplaySelect.addEventListener(
+    "change",
+    applyChatDisplayFromInputs,
+  );
   const resetChatDisplay = () => {
     chatFontSizeInput.value = String(DEFAULT_CHAT_FONT_SIZE);
     chatLineHeightInput.value = String(DEFAULT_CHAT_LINE_HEIGHT);
@@ -7242,6 +7421,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     chatToolIndentInput.value = String(DEFAULT_CHAT_TOOL_INDENT);
     chkHideRepeatedHeaders.input.checked = DEFAULT_CHAT_HIDE_REPEATED_HEADERS;
     translationLanguageSelect.value = DEFAULT_CHAT_TRANSLATION_LANGUAGE;
+    approvalDisplaySelect.value = DEFAULT_CHAT_APPROVAL_DISPLAY;
     applyChatDisplayFromInputs();
   };
   const resetChatDisplayBtn = h("button", {
@@ -7342,6 +7522,18 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
         ),
       }),
       translationLanguageSelect,
+    ),
+    h(
+      "div",
+      { class: "field" },
+      h("label", {
+        class: "field-label",
+        text: t(
+          "settings.approval.display",
+          "Approval request display",
+        ),
+      }),
+      approvalDisplaySelect,
     ),
     chkHideRepeatedHeaders.node,
   );
@@ -8094,6 +8286,35 @@ async function decideApproval(approvalId, decision) {
   await refreshEscalationsNow();
 }
 
+async function allowApprovalFolder({ approvalId, request, folder }) {
+  const sid = request.sessionId || state.activeSessionId;
+  if (sid && folder) {
+    const pref = (state.sessionPrefs && state.sessionPrefs[sid]) || {};
+    const baseFolders = Array.isArray(pref.folders) && pref.folders.length > 0
+      ? pref.folders
+      : sessionFoldersList();
+    const readDirs = [...new Set([...(pref.readDirs || baseFolders), folder])];
+    const isWrite = request.tool === "write" || request.tool === "edit";
+    const writeDirs = isWrite
+      ? [...new Set([...(pref.writeDirs || baseFolders), folder])]
+      : pref.writeDirs;
+    saveSessionPref(sid, {
+      ...pref,
+      readDirs,
+      ...(writeDirs ? { writeDirs } : {}),
+    });
+  }
+  await decideApproval(approvalId || request.id, "approved");
+  if (folder) {
+    showToast(
+      t("approval.folderAllowed", "Permanently allowed folder: {folder}").replace(
+        "{folder}",
+        folder,
+      ),
+    );
+  }
+}
+
 function openApprovalModal(request) {
   if (!request) return;
   const body = h("div", { class: "approval-body" });
@@ -8138,30 +8359,16 @@ function openApprovalModal(request) {
       ...(request.arguments?.folder
         ? [
             {
-              label: "Always Allow Folder",
+              label: t("approval.allowFolder", "Always Allow Folder"),
               className: "primary small",
               onSelect: async () => {
                 const folder = String(request.arguments.folder);
-                const sid = request.sessionId || state.activeSessionId;
-                if (sid && folder) {
-                  const pref = (state.sessionPrefs && state.sessionPrefs[sid]) || {};
-                  const baseFolders = Array.isArray(pref.folders) && pref.folders.length > 0
-                    ? pref.folders
-                    : sessionFoldersList();
-                  const readDirs = [...new Set([...(pref.readDirs || baseFolders), folder])];
-                  const isWrite = request.tool === "write" || request.tool === "edit";
-                  const writeDirs = isWrite
-                    ? [...new Set([...(pref.writeDirs || baseFolders), folder])]
-                    : pref.writeDirs;
-                  saveSessionPref(sid, {
-                    ...pref,
-                    readDirs,
-                    ...(writeDirs ? { writeDirs } : {}),
-                  });
-                }
-                await decideApproval(request.id, "approved");
+                await allowApprovalFolder({
+                  approvalId: request.id,
+                  request,
+                  folder,
+                });
                 modal.close();
-                showToast(`Permanently allowed folder: ${folder}`);
               },
             },
           ]
@@ -8169,6 +8376,32 @@ function openApprovalModal(request) {
       { label: "Later", className: "ghost small", onSelect: () => modal.close("later") },
     ],
   });
+}
+
+function getApprovalDisplayMode() {
+  return loadChatDisplaySettings().approvalDisplay === "dialog"
+    ? "dialog"
+    : "inline";
+}
+
+function maybeShowInlineApproval() {
+  const pending = state.approvals.filter(
+    (request) => !seenApprovalIds.has(request.id),
+  );
+  for (const request of pending) {
+    seenApprovalIds.add(request.id);
+    if (!request.sessionId || request.sessionId === state.activeSessionId) {
+      chat.addApproval(request);
+    } else {
+      showToast(
+        t(
+          "approval.otherSession",
+          "Approval requested in another session ({id})",
+        ).replace("{id}", String(request.sessionId)),
+        { kind: "info" },
+      );
+    }
+  }
 }
 
 function maybeOpenApproval() {
@@ -8586,6 +8819,7 @@ async function runSlashCommand(rawText) {
       const res = await attempt("mcp.register", params);
       if (res.ok) {
         showToast(`Registered & enabled MCP: ${name}`);
+        await refreshWorkspaceTrust();
         await refreshWorkspaceData();
       } else {
         showToast(describeError(res.error), { kind: "error" });
@@ -9173,8 +9407,11 @@ function subscribeEvents() {
   rpc.on("escalation.*", () => refreshEscalationsDebounced());
   rpc.on("triage.*", () => refreshTriageDebounced());
   rpc.on("mcp.*", () => refreshMcpDebounced());
-  rpc.on("approval.*", () => {
-    autoOpenNextApproval = true;
+  rpc.on("approval.*", (params) => {
+    const type = String(params?.type || "");
+    if (!type || type === "approval.requested") {
+      autoOpenNextApproval = true;
+    }
     refreshEscalationsDebounced();
   });
   rpc.on("agent.*", handleAgentEvent);
@@ -9369,6 +9606,9 @@ const chat = new ChatView({
   onApprovalDecide: async (params) => {
     await call("approval.decide", params);
     await refreshEscalationsNow();
+  },
+  onApprovalAllowFolder: async ({ approvalId, request, folder }) => {
+    await allowApprovalFolder({ approvalId, request, folder });
   },
   onTopicShiftResolve: async ({ proposalId, accept }) => {
     await resolveTopicShiftProposal(proposalId, accept);
@@ -9701,7 +9941,14 @@ async function boot() {
   );
   $("workspace-button").addEventListener("contextmenu", (event) => {
     event.preventDefault();
-    openWorkspaceMenu(event.currentTarget);
+    openWorkspaceTrustMenu(event.currentTarget);
+  });
+  $("workspace-trust")?.addEventListener("click", (event) =>
+    openWorkspaceTrustMenu(event.currentTarget),
+  );
+  $("workspace-trust")?.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    openWorkspaceTrustMenu(event.currentTarget);
   });
   $("workspace-pin").addEventListener("click", () => {
     const path = state.workspace?.workspace || "";
@@ -9846,6 +10093,7 @@ async function boot() {
 
   await loadGuiStateFromDisk();
   await syncWorkspaceRegistryFromDisk();
+  await refreshWorkspaceTrust();
   await refreshWorkspaceData();
   await resumeLiveStream();
   await loadProviderConfig();

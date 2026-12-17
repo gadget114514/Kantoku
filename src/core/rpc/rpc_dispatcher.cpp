@@ -1328,6 +1328,10 @@ nlohmann::json RpcDispatcher::workspace_status(const nlohmann::json& params) {
       {"triage", tasks_.list_triage(&error).size()},
       {"pendingApprovals", approvals_->pending().size()},
       {"mcpServers", mcp_ == nullptr ? 0 : mcp_->servers().size()},
+      {"workspaceTrusted",
+       options_.workspace_trusted ||
+           mcp::WorkspaceTrustStore(platform::resolve_config_dir())
+               .is_trusted(options_.workspace)},
       {"agentConfigured", agent_ != nullptr},
   };
   if (agent_ != nullptr) {
@@ -3339,6 +3343,7 @@ nlohmann::json RpcDispatcher::mcp_list(const nlohmann::json& params) {
   if (mcp_ == nullptr) {
     fail(ErrorCode::Unsupported, "MCP manager is not configured");
   }
+  mcp_->reload_config();
   nlohmann::json servers = nlohmann::json::array();
   {
     std::lock_guard<std::mutex> guard(state_mutex_);
@@ -3353,7 +3358,9 @@ nlohmann::json RpcDispatcher::mcp_list(const nlohmann::json& params) {
                          {"error", status.error}});
     }
   }
-  return {{"servers", std::move(servers)}};
+  return {{"servers", std::move(servers)},
+          {"warnings", mcp_->warnings()},
+          {"errors", mcp_->errors()}};
 }
 
 nlohmann::json RpcDispatcher::mcp_enable(const nlohmann::json& params,
@@ -3364,6 +3371,7 @@ nlohmann::json RpcDispatcher::mcp_enable(const nlohmann::json& params,
   const std::string server = require_string(params, "server");
   std::string error;
   if (enable) {
+    mcp_->reload_config();
     if (!mcp_->enable(server, &error)) {
       fail(ErrorCode::ApplicationError,
            error.empty() ? "failed to enable MCP server" : error);
@@ -3409,6 +3417,7 @@ nlohmann::json RpcDispatcher::mcp_tools(const nlohmann::json& params) {
   if (mcp_ == nullptr) {
     fail(ErrorCode::Unsupported, "MCP manager is not configured");
   }
+  mcp_->reload_config();
   nlohmann::json tools = nlohmann::json::array();
   {
     std::lock_guard<std::mutex> guard(state_mutex_);
@@ -4182,6 +4191,9 @@ nlohmann::json RpcDispatcher::workspace_trust_set(
   mcp::WorkspaceTrustStore store(platform::resolve_config_dir());
   if (!store.set_trusted(path, trusted)) {
     fail(ErrorCode::InternalError, "failed to update the workspace trust list");
+  }
+  if (mcp_ != nullptr) {
+    mcp_->reload_config();
   }
   return {{"ok", true},
           {"path", platform::path_to_utf8(path)},

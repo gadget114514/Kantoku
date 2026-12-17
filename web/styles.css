@@ -189,6 +189,47 @@ button:disabled {
   unicode-bidi: plaintext;
 }
 
+.workspace-trust {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--text-2);
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.workspace-trust:hover {
+  border-color: var(--border-strong);
+  background: var(--panel-2);
+}
+
+.workspace-trust.trusted {
+  color: var(--good);
+  border-color: rgb(94 201 138 / 45%);
+  background: rgb(94 201 138 / 10%);
+}
+
+.workspace-trust.untrusted {
+  color: var(--warn);
+  border-color: rgb(245 183 78 / 45%);
+  background: rgb(245 183 78 / 10%);
+}
+
+.workspace-trust.loading {
+  color: var(--muted);
+}
+
+.workspace-trust-icon {
+  font-size: 11px;
+  line-height: 1;
+}
+
 .chevron {
   color: var(--muted);
   font-size: 10px;

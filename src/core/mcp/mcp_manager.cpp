@@ -30,15 +30,77 @@ McpManager::McpManager(McpManagerOptions options)
   if (!options_.data_dir.empty()) {
     log_store_ = std::make_unique<exec::ExecutionLogStore>(options_.data_dir);
   }
+  reload_config();
+}
+
+bool McpManager::workspace_trusted() const {
+  if (options_.workspace_trusted) {
+    return true;
+  }
+  if (options_.workspace.empty()) {
+    return false;
+  }
   WorkspaceTrustStore trust_store(options_.user_config_dir);
-  const bool trusted =
-      options_.workspace_trusted ||
-      (!options_.workspace.empty() && trust_store.is_trusted(options_.workspace));
+  return trust_store.is_trusted(options_.workspace);
+}
+
+void McpManager::reload_config() {
+  const bool trusted = workspace_trusted();
   McpConfigLoadResult loaded = load_mcp_config(
       options_.user_config_dir, options_.workspace, trusted);
-  servers_ = std::move(loaded.servers);
-  warnings_ = std::move(loaded.warnings);
-  errors_ = std::move(loaded.errors);
+  std::vector<std::shared_ptr<McpClient>> to_close;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::map<std::string, std::string> old_raw;
+    for (const auto& server : servers_) {
+      old_raw[server.name] = server.raw.dump();
+    }
+    std::map<std::string, std::string> new_raw;
+    for (const auto& server : loaded.servers) {
+      new_raw[server.name] = server.raw.dump();
+    }
+    for (auto it = enabled_.begin(); it != enabled_.end();) {
+      const auto found = new_raw.find(it->first);
+      if (found == new_raw.end()) {
+        auto client = clients_.find(it->first);
+        if (client != clients_.end()) {
+          to_close.push_back(std::move(client->second));
+          clients_.erase(client);
+        }
+        server_errors_.erase(it->first);
+        it = enabled_.erase(it);
+        continue;
+      }
+      const auto old = old_raw.find(it->first);
+      if (old != old_raw.end() && old->second != found->second) {
+        // A changed config needs a fresh connection; re-enable explicitly.
+        it->second = false;
+        auto client = clients_.find(it->first);
+        if (client != clients_.end()) {
+          to_close.push_back(std::move(client->second));
+          clients_.erase(client);
+        }
+        server_errors_.erase(it->first);
+      }
+      ++it;
+    }
+    for (auto it = clients_.begin(); it != clients_.end();) {
+      if (new_raw.find(it->first) == new_raw.end()) {
+        to_close.push_back(std::move(it->second));
+        it = clients_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    servers_ = std::move(loaded.servers);
+    warnings_ = std::move(loaded.warnings);
+    errors_ = std::move(loaded.errors);
+  }
+  for (auto& client : to_close) {
+    if (client) {
+      client->close();
+    }
+  }
 }
 
 McpManager::~McpManager() {
@@ -56,6 +118,7 @@ McpManager::~McpManager() {
 }
 
 bool McpManager::enable(std::string_view server, std::string* error) {
+  const bool trusted = workspace_trusted();
   McpServerConfig config;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -67,6 +130,15 @@ bool McpManager::enable(std::string_view server, std::string* error) {
     if (found == servers_.end()) {
       if (error != nullptr) {
         *error = "unknown MCP server: " + std::string(server);
+        if (!trusted && !options_.workspace.empty()) {
+          std::error_code code;
+          if (std::filesystem::is_regular_file(
+                  options_.workspace / ".kantoku" / "mcp.json", code)) {
+            *error +=
+                " (workspace .kantoku/mcp.json is ignored because this "
+                "workspace is not trusted; trust the workspace and retry)";
+          }
+        }
       }
       return false;
     }
@@ -187,6 +259,14 @@ bool McpManager::register_server(const std::string& name,
     }
     out << doc.dump(2) << "\n";
     out.close();
+    if (!options_.user_config_dir.empty() && !options_.workspace.empty()) {
+      // Registering a server is an explicit user action; persist workspace
+      // trust too so the entry still loads on the next launch.
+      WorkspaceTrustStore trust_store(options_.user_config_dir);
+      if (!trust_store.is_trusted(options_.workspace)) {
+        trust_store.set_trusted(options_.workspace, true);
+      }
+    }
   }
 
   std::shared_ptr<McpClient> old_client;

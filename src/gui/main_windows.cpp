@@ -1105,7 +1105,9 @@ std::unique_ptr<GuiRuntime> build_gui_runtime(
   mcp_options.user_config_dir = kantoku::platform::resolve_config_dir();
   mcp_options.workspace = workspace;
   mcp_options.data_dir = data_dir;
-  mcp_options.workspace_trusted = workspace_trusted;
+  // McpManager consults WorkspaceTrustStore dynamically so trust changes take
+  // effect immediately without restarting the GUI.
+  mcp_options.workspace_trusted = false;
   runtime->mcp_manager =
       std::make_unique<kantoku::mcp::McpManager>(mcp_options);
   kantoku::mcp::register_mcp_tools(runtime->tool_registry,

@@ -11,6 +11,8 @@ import {
 import { escapeHtml, renderMarkdown, markdownToText } from "./markdown.js";
 import {
   entryToModel,
+  splitAssistantReasoning,
+  streamDisplayText,
   summarizeToolInput,
   usageSummary,
 } from "./chat-model.js";
@@ -169,6 +171,7 @@ export class ChatView {
     onPrune = null,
     onEscalateAnswer = null,
     onApprovalDecide = null,
+    onApprovalAllowFolder = null,
     onTopicShiftResolve = null,
     harnessLabel = null,
     providerLabel = null,
@@ -183,6 +186,7 @@ export class ChatView {
     this.onPrune = onPrune;
     this.onEscalateAnswer = onEscalateAnswer;
     this.onApprovalDecide = onApprovalDecide;
+    this.onApprovalAllowFolder = onApprovalAllowFolder;
     this.onTopicShiftResolve = onTopicShiftResolve;
     this.harnessLabel = harnessLabel;
     this.providerLabel = providerLabel;
@@ -268,7 +272,9 @@ export class ChatView {
     const copyMessage = event.target.closest("button[data-copy-message]");
     if (copyMessage) {
       const article = copyMessage.closest(".message");
-      const text = article ? article.innerText : "";
+      const text = article
+        ? this.translatableTextByArticle.get(article) || article.innerText
+        : "";
       copyText(text).then((ok) => {
         if (ok) showToast(t("chat.messageCopied", "Message copied"));
       });
@@ -441,7 +447,11 @@ export class ChatView {
     }
     this.decorateEntries(entries);
     for (const escalation of escalations) this.addEscalation(escalation);
-    for (const approval of approvals) this.addApproval(approval);
+    for (const approval of approvals) {
+      if (!approval.sessionId || approval.sessionId === this.sessionId) {
+        this.addApproval(approval);
+      }
+    }
     this.applyRepeatedHeaderVisibility();
     scrollToBottom(this.timeline);
   }
@@ -1681,10 +1691,11 @@ export class ChatView {
       if (this.stream !== stream) return;
       // Only the tail message is repainted; the rest of the timeline is
       // untouched while tokens stream in.
+      const displayText = streamDisplayText(stream.buffer);
       stream.body.innerHTML =
-        (looksLikeDiff(stream.buffer)
-          ? `<pre class="json diff"><code>${escapeHtml(stream.buffer)}</code></pre>`
-          : renderMarkdown(stream.buffer)) +
+        (looksLikeDiff(displayText)
+          ? `<pre class="json diff"><code>${escapeHtml(displayText)}</code></pre>`
+          : renderMarkdown(displayText)) +
         '<span class="stream-caret" aria-hidden="true"></span>';
       this.follow();
     });
@@ -1698,12 +1709,31 @@ export class ChatView {
     }
     if (stream.frame) window.cancelAnimationFrame(stream.frame);
     stream.frame = 0;
+    const displayBuffer = streamDisplayText(stream.buffer);
+    const split = splitAssistantReasoning(stream.buffer);
     stream.body.replaceChildren(
-      looksLikeDiff(stream.buffer)
-        ? diffBlock(stream.buffer)
-        : h("div", { class: "md reply-body", html: renderMarkdown(stream.buffer) }),
+      ...(split.reasoning
+        ? [
+            fold({
+              className: "thinking",
+              title: "🧠",
+              tooltip: t("chat.reasoning", "Reasoning"),
+              hint: markdownToText(split.reasoning, 90),
+              body: h("div", {
+                class: "md",
+                html: renderMarkdown(split.reasoning),
+              }),
+            }),
+          ]
+        : []),
+      looksLikeDiff(displayBuffer)
+        ? diffBlock(displayBuffer)
+        : h("div", {
+            class: "md reply-body",
+            html: renderMarkdown(displayBuffer),
+          }),
     );
-    const urlFold = renderUrlFold(stream.buffer);
+    const urlFold = renderUrlFold(displayBuffer);
     if (urlFold) stream.extras.append(urlFold);
     stream.setCollapsed(false);
     stream.article.classList.remove("streaming");
@@ -1713,7 +1743,7 @@ export class ChatView {
       chip.textContent = t(`chat.streamStatus.${status}`, status);
       chip.className = `chip status-${status}`;
     }
-    const streamedText = String(stream.buffer || "").trim();
+    const streamedText = String(displayBuffer || "").trim();
     if (streamedText) {
       this.translatableTextByArticle.set(stream.article, streamedText);
     }
@@ -2022,17 +2052,31 @@ export class ChatView {
     const id = String(request.id || "");
     if (!id || this.approvalIds.has(id)) return;
     this.approvalIds.add(id);
-    const decide = async (decision, buttons) => {
+    const decide = async (action, buttons) => {
       buttons.forEach((button) => {
         button.disabled = true;
       });
       try {
-        if (this.onApprovalDecide) {
-          await this.onApprovalDecide({ approvalId: id, decision });
+        if (action === "allowFolder") {
+          if (this.onApprovalAllowFolder) {
+            await this.onApprovalAllowFolder({
+              approvalId: id,
+              request,
+              folder: String(request.arguments?.folder || ""),
+            });
+          }
+        } else if (this.onApprovalDecide) {
+          await this.onApprovalDecide({ approvalId: id, decision: action });
         }
         card.classList.add("resolved");
+        const approved = action === "approved" || action === "allowFolder";
         card.querySelector(".card-actions").replaceChildren(
-          h("span", { class: "resolved-note", text: decision === "approved" ? "Approved" : "Denied" }),
+          h("span", {
+            class: "resolved-note",
+            text: approved
+              ? t("approval.approved", "Approved")
+              : t("approval.denied", "Denied"),
+          }),
         );
       } catch (error) {
         const errorBox = card.querySelector(".card-error");
@@ -2043,17 +2087,42 @@ export class ChatView {
         });
       }
     };
-    const approve = h("button", { type: "button", class: "primary small", text: "Approve" });
-    const deny = h("button", { type: "button", class: "ghost small", text: "Deny" });
-    approve.addEventListener("click", () => decide("approved", [approve, deny]));
-    deny.addEventListener("click", () => decide("denied", [approve, deny]));
+    const approve = h("button", {
+      type: "button",
+      class: "primary small",
+      text: t("approval.approve", "Approve"),
+    });
+    const deny = h("button", {
+      type: "button",
+      class: "ghost small",
+      text: t("approval.deny", "Deny"),
+    });
+    const allowFolder =
+      request.arguments?.folder && this.onApprovalAllowFolder
+        ? h("button", {
+            type: "button",
+            class: "primary small",
+            text: t("approval.allowFolder", "Always Allow Folder"),
+          })
+        : null;
+    const buttons = [approve, deny, ...(allowFolder ? [allowFolder] : [])];
+    approve.addEventListener("click", () => decide("approved", buttons));
+    deny.addEventListener("click", () => decide("denied", buttons));
+    if (allowFolder) {
+      allowFolder.addEventListener("click", () =>
+        decide("allowFolder", buttons),
+      );
+    }
     const card = h(
       "article",
       { class: "card approval", dataset: { approvalId: id } },
       h(
         "header",
         { class: "card-head" },
-        h("span", { class: "card-title", text: "APPROVAL REQUIRED" }),
+        h("span", {
+          class: "card-title",
+          text: t("approval.required", "APPROVAL REQUIRED"),
+        }),
         request.tool ? h("span", { class: "chip", text: request.tool }) : null,
       ),
       request.reason ? h("div", { class: "card-question", text: request.reason }) : null,
@@ -2061,11 +2130,11 @@ export class ChatView {
         ? fold({
             className: "raw",
             title: "🧾",
-            tooltip: "Arguments",
+            tooltip: t("approval.arguments", "Arguments"),
             body: jsonBlock(request.arguments),
           })
         : null,
-      h("div", { class: "card-actions" }, approve, deny),
+      h("div", { class: "card-actions" }, approve, allowFolder, deny),
       h("div", { class: "card-error", hidden: true }),
     );
     this.timeline.append(card);

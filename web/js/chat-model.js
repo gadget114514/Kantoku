@@ -100,6 +100,65 @@ export function roleLabel(role) {
   }
 }
 
+const THINK_TAG_RE = /<\/?(?:think|thinking)(?::[A-Za-z0-9_.-]+)?\s*>/gi;
+const CLOSING_THINK_TAG_RE = /<\/think(?:ing)?(?::[^>\s]+)?\s*>/gi;
+const OPENING_THINK_TAG_RE = /^<think(?:ing)?(?::[^>\s]+)?\s*>/i;
+
+// Reasoning models occasionally leak a closing marker such as
+// "</think:6124c78e>" (or full <think>...</think> blocks) into message text.
+// Strip the markers from answer text and recover the leading reasoning.
+export function stripThinkTags(text) {
+  return String(text ?? "").replace(THINK_TAG_RE, "");
+}
+
+export function splitAssistantReasoning(text) {
+  const raw = String(text ?? "");
+  let lastClosing = null;
+  const closing = new RegExp(CLOSING_THINK_TAG_RE.source, "gi");
+  for (let match; (match = closing.exec(raw));) {
+    lastClosing = match;
+  }
+  if (!lastClosing) {
+    return { reasoning: "", text: stripThinkTags(raw) };
+  }
+  return {
+    reasoning: stripThinkTags(
+      raw.slice(0, lastClosing.index),
+    ).trim(),
+    text: stripThinkTags(
+      raw.slice(lastClosing.index + lastClosing[0].length),
+    ).trim(),
+  };
+}
+
+// Text shown while a response is streaming: once a reasoning block closes,
+// only the final answer is rendered.
+export function streamDisplayText(text) {
+  const raw = String(text ?? "");
+  if (!/<\/think(?:ing)?(?::[^>\s]+)?\s*>/i.test(raw)) {
+    if (OPENING_THINK_TAG_RE.test(raw.trimStart())) return "";
+    return stripThinkTags(raw);
+  }
+  return splitAssistantReasoning(raw).text;
+}
+
+function assistantBlocks(rawBlocks) {
+  const blocks = [];
+  for (const block of rawBlocks) {
+    if (
+      block.type !== "text" ||
+      !/<\/?think(?:ing)?(?::|\s|>)/i.test(String(block.text || ""))
+    ) {
+      blocks.push(block);
+      continue;
+    }
+    const { reasoning, text } = splitAssistantReasoning(block.text);
+    if (reasoning) blocks.push({ type: "thinking", text: reasoning });
+    if (text || !reasoning) blocks.push({ type: "text", text });
+  }
+  return blocks;
+}
+
 function isToolMarkerText(text) {
   const value = String(text || "").trimStart();
   return (
@@ -111,7 +170,11 @@ function isToolMarkerText(text) {
 
 function messageModel(entry) {
   const role = String(entry.role || "assistant");
-  const blocks = normalizeContent(entry.content);
+  const normalized = normalizeContent(entry.content);
+  const blocks =
+    role === "assistant" || role === "worker"
+      ? assistantBlocks(normalized)
+      : normalized;
   const rawModel = entry.model || "";
   const formattedModel =
     rawModel && entry.provider && !String(rawModel).includes("/")

@@ -238,6 +238,29 @@ void test_config_loading() {
   CHECK(trust_store.set_trusted(workspace, false));
   CHECK(!trust_store.is_trusted(workspace));
 
+  // McpManager reloads the workspace config immediately when trust changes.
+  {
+    McpManagerOptions manager_options;
+    manager_options.user_config_dir = user;
+    manager_options.workspace = workspace;
+    McpManager manager(manager_options);
+    CHECK_EQ(manager.servers().size(), std::size_t{2});
+    std::string enable_error;
+    CHECK(!manager.enable("ws", &enable_error));
+    CHECK(enable_error.find("not trusted") != std::string::npos);
+    CHECK(!manager.workspace_trusted());
+
+    CHECK(trust_store.set_trusted(workspace, true));
+    manager.reload_config();
+    CHECK_EQ(manager.servers().size(), std::size_t{3});
+    CHECK(manager.workspace_trusted());
+
+    CHECK(trust_store.set_trusted(workspace, false));
+    manager.reload_config();
+    CHECK_EQ(manager.servers().size(), std::size_t{2});
+    CHECK(!manager.workspace_trusted());
+  }
+
   // Trust must not overwrite the workspace pin/recent registry, which shares
   // the config directory.
   {

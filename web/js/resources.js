@@ -314,6 +314,15 @@ export class ResourcesView {
     } else if (servers.length === 0) {
       body.push(empty(t("resources.mcp.empty", "No MCP servers configured.")));
     }
+    const warnings = Array.isArray(mcp.warnings) ? mcp.warnings : [];
+    for (const warning of warnings) {
+      body.push(
+        h("div", {
+          class: "field-hint mcp-warning",
+          text: `⚠ ${warning}`,
+        }),
+      );
+    }
     const tools = servers.reduce((sum, server) => sum + (Number(server.toolCount) || 0), 0);
     if (servers.length > 0) {
       body.push(

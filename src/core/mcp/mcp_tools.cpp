@@ -108,6 +108,7 @@ tools::ToolDefinition make_mcp_enable_tool(McpManager& manager,
           {"pass {\"server\":\"<name>\"}"});
     }
     std::string error;
+    manager.reload_config();
     if (!manager.enable(server, &error)) {
       return tools::ToolResult::failure(
           error.empty() ? "failed to enable MCP server" : error, "mcp_error",
@@ -260,6 +261,7 @@ tools::ToolDefinition make_mcp_unified_tool(McpManager& manager,
                            const tools::ToolContext& ctx) -> tools::ToolResult {
     const std::string action = arguments.value("action", std::string());
     if (action == "list") {
+      manager.reload_config();
       json items = json::array();
       for (const auto& s : manager.statuses()) {
         items.push_back({{"name", s.name},

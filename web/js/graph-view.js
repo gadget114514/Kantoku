@@ -304,28 +304,333 @@ export function edgeTooltip(edge, { editable = false } = {}) {
   return edge.broken || editable ? lines.join("\n") : "";
 }
 
-function edgePath(from, to) {
-  const x1 = from.x + NODE_WIDTH;
-  const y1 = from.y + NODE_HEIGHT / 2;
-  const x2 = to.x;
-  const y2 = to.y + NODE_HEIGHT / 2;
-  if (x2 >= x1 + 8) {
-    const mid = (x1 + x2) / 2;
-    return `M ${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2} ${y2}`;
+const EDGE_CLEARANCE = 8;
+const EDGE_EPS = 0.5;
+
+function dedupeSorted(values) {
+  const sorted = [...values].filter(Number.isFinite).sort((a, b) => a - b);
+  const out = [];
+  for (const value of sorted) {
+    if (!out.length || Math.abs(value - out[out.length - 1]) > 0.01) {
+      out.push(value);
+    }
   }
-  // Same column (or backwards): route around the right side.
-  const bend = Math.max(x1, x2) + 26;
-  return `M ${x1} ${y1} C ${bend} ${y1}, ${bend} ${y2}, ${x2} ${y2}`;
+  return out;
+}
+
+function nearestIndex(values, target) {
+  let best = 0;
+  let bestDelta = Infinity;
+  for (let index = 0; index < values.length; index += 1) {
+    const delta = Math.abs(values[index] - target);
+    if (delta < bestDelta) {
+      best = index;
+      bestDelta = delta;
+    }
+  }
+  return best;
+}
+
+function simplifyPolyline(points) {
+  const out = [];
+  for (const point of points) {
+    const last = out[out.length - 1];
+    if (!last || Math.hypot(point.x - last.x, point.y - last.y) > 0.01) {
+      out.push({ x: point.x, y: point.y });
+    }
+  }
+  for (let index = 1; index < out.length - 1;) {
+    const a = out[index - 1];
+    const b = out[index];
+    const c = out[index + 1];
+    const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+    if (Math.abs(cross) < 0.01) {
+      out.splice(index, 1);
+    } else {
+      index += 1;
+    }
+  }
+  return out;
+}
+
+function fallbackRoute(sx, sy, tx, ty) {
+  const bend = Math.max(sx, tx) + 26;
+  return simplifyPolyline([
+    { x: sx, y: sy },
+    { x: bend, y: sy },
+    { x: bend, y: ty },
+    { x: tx, y: ty },
+  ]);
+}
+
+function routeFallback(from, to) {
+  const sx = from.x + NODE_WIDTH;
+  const sy = from.y + NODE_HEIGHT / 2;
+  const tx = to.x;
+  const ty = to.y + NODE_HEIGHT / 2;
+  return fallbackRoute(sx, sy, tx, ty);
+}
+
+// Orthogonal A* router over obstacle-edge grid lines. The path leaves the
+// source's right port and enters the target's left port while staying clear of
+// every node box (with EDGE_CLEARANCE padding).
+export function routeEdgePoints(from, to, obstacles = []) {
+  if (
+    !from ||
+    !to ||
+    !Number.isFinite(from.x) ||
+    !Number.isFinite(from.y) ||
+    !Number.isFinite(to.x) ||
+    !Number.isFinite(to.y)
+  ) {
+    return [];
+  }
+  if (from === to) return routeFallback(from, to);
+
+  const sx = from.x + NODE_WIDTH;
+  const sy = from.y + NODE_HEIGHT / 2;
+  const tx = to.x;
+  const ty = to.y + NODE_HEIGHT / 2;
+  const rects = [];
+  for (const node of obstacles || []) {
+    if (!node || !Number.isFinite(node.x) || !Number.isFinite(node.y)) continue;
+    rects.push({
+      left: node.x - EDGE_CLEARANCE,
+      right: node.x + NODE_WIDTH + EDGE_CLEARANCE,
+      top: node.y - EDGE_CLEARANCE,
+      bottom: node.y + NODE_HEIGHT + EDGE_CLEARANCE,
+    });
+  }
+  const start = { x: sx + EDGE_CLEARANCE, y: sy };
+  const goal = { x: tx - EDGE_CLEARANCE, y: ty };
+  const insideRect = (rect, x, y) =>
+    x > rect.left + EDGE_EPS &&
+    x < rect.right - EDGE_EPS &&
+    y > rect.top + EDGE_EPS &&
+    y < rect.bottom - EDGE_EPS;
+  const pointFree = (point) =>
+    !rects.some((rect) => insideRect(rect, point.x, point.y));
+  if (!pointFree(start) || !pointFree(goal)) {
+    return fallbackRoute(sx, sy, tx, ty);
+  }
+
+  const xsRaw = [start.x, goal.x];
+  const ysRaw = [start.y, goal.y];
+  for (const rect of rects) {
+    xsRaw.push(rect.left, rect.right);
+    ysRaw.push(rect.top, rect.bottom);
+  }
+  let minX = Math.min(start.x, goal.x, ...xsRaw);
+  let maxX = Math.max(start.x, goal.x, ...xsRaw);
+  let minY = Math.min(start.y, goal.y, ...ysRaw);
+  let maxY = Math.max(start.y, goal.y, ...ysRaw);
+  xsRaw.push(minX - 16, maxX + 16);
+  ysRaw.push(minY - 16, maxY + 16);
+  const xs = dedupeSorted(xsRaw);
+  const ys = dedupeSorted(ysRaw);
+  const cols = xs.length;
+  const rows = ys.length;
+  const total = cols * rows;
+
+  const pointFreeAt = (ix, iy) => {
+    const x = xs[ix];
+    const y = ys[iy];
+    return !rects.some((rect) => insideRect(rect, x, y));
+  };
+  const blockedH = new Uint8Array((cols - 1) * rows);
+  for (let iy = 0; iy < rows; iy += 1) {
+    const y = ys[iy];
+    for (let ix = 0; ix < cols - 1; ix += 1) {
+      const x1 = xs[ix];
+      const x2 = xs[ix + 1];
+      blockedH[iy * (cols - 1) + ix] = rects.some(
+        (rect) =>
+          y > rect.top + EDGE_EPS &&
+          y < rect.bottom - EDGE_EPS &&
+          x2 > rect.left + EDGE_EPS &&
+          x1 < rect.right - EDGE_EPS,
+      )
+        ? 1
+        : 0;
+    }
+  }
+  const blockedV = new Uint8Array(cols * Math.max(0, rows - 1));
+  for (let ix = 0; ix < cols; ix += 1) {
+    const x = xs[ix];
+    for (let iy = 0; iy < rows - 1; iy += 1) {
+      const y1 = ys[iy];
+      const y2 = ys[iy + 1];
+      blockedV[ix * (rows - 1) + iy] = rects.some(
+        (rect) =>
+          x > rect.left + EDGE_EPS &&
+          x < rect.right - EDGE_EPS &&
+          y2 > rect.top + EDGE_EPS &&
+          y1 < rect.bottom - EDGE_EPS,
+      )
+        ? 1
+        : 0;
+    }
+  }
+
+  const startX = nearestIndex(xs, start.x);
+  const startY = nearestIndex(ys, start.y);
+  const goalX = nearestIndex(xs, goal.x);
+  const goalY = nearestIndex(ys, goal.y);
+  const startKey = startY * cols + startX;
+  const goalKey = goalY * cols + goalX;
+
+  const gScore = new Float64Array(total).fill(Infinity);
+  const cameFrom = new Int32Array(total).fill(-1);
+  const closed = new Uint8Array(total);
+  const heap = [];
+  const heapPush = (key, f) => {
+    heap.push([f, key]);
+    let index = heap.length - 1;
+    while (index > 0) {
+      const parent = (index - 1) >> 1;
+      if (heap[parent][0] <= heap[index][0]) break;
+      [heap[parent], heap[index]] = [heap[index], heap[parent]];
+      index = parent;
+    }
+  };
+  const heapPop = () => {
+    const top = heap[0];
+    const last = heap.pop();
+    if (heap.length > 0) {
+      heap[0] = last;
+      let index = 0;
+      for (;;) {
+        const left = index * 2 + 1;
+        const right = left + 1;
+        let smallest = index;
+        if (left < heap.length && heap[left][0] < heap[smallest][0]) {
+          smallest = left;
+        }
+        if (right < heap.length && heap[right][0] < heap[smallest][0]) {
+          smallest = right;
+        }
+        if (smallest === index) break;
+        [heap[smallest], heap[index]] = [heap[index], heap[smallest]];
+        index = smallest;
+      }
+    }
+    return top;
+  };
+  const heuristic = (ix, iy) =>
+    Math.abs(xs[ix] - xs[goalX]) + Math.abs(ys[iy] - ys[goalY]);
+
+  gScore[startKey] = 0;
+  heapPush(startKey, heuristic(startX, startY));
+  let found = false;
+  while (heap.length > 0) {
+    const [, key] = heapPop();
+    if (closed[key]) continue;
+    closed[key] = 1;
+    if (key === goalKey) {
+      found = true;
+      break;
+    }
+    const ix = key % cols;
+    const iy = Math.floor(key / cols);
+    const candidates = [];
+    if (ix > 0 && !blockedH[iy * (cols - 1) + (ix - 1)]) {
+      candidates.push([ix - 1, iy]);
+    }
+    if (ix < cols - 1 && !blockedH[iy * (cols - 1) + ix]) {
+      candidates.push([ix + 1, iy]);
+    }
+    if (iy > 0 && !blockedV[ix * (rows - 1) + (iy - 1)]) {
+      candidates.push([ix, iy - 1]);
+    }
+    if (iy < rows - 1 && !blockedV[ix * (rows - 1) + iy]) {
+      candidates.push([ix, iy + 1]);
+    }
+    for (const [nx, ny] of candidates) {
+      const nextKey = ny * cols + nx;
+      if (closed[nextKey] || !pointFreeAt(nx, ny)) continue;
+      const cost =
+        Math.abs(xs[nx] - xs[ix]) + Math.abs(ys[ny] - ys[iy]);
+      const tentative = gScore[key] + cost;
+      if (tentative < gScore[nextKey]) {
+        gScore[nextKey] = tentative;
+        cameFrom[nextKey] = key;
+        heapPush(nextKey, tentative + heuristic(nx, ny));
+      }
+    }
+  }
+  if (!found) return fallbackRoute(sx, sy, tx, ty);
+
+  const route = [];
+  for (let key = goalKey; key !== -1; key = cameFrom[key]) {
+    route.push({ x: xs[key % cols], y: ys[Math.floor(key / cols)] });
+    if (key === startKey) break;
+  }
+  route.reverse();
+  return simplifyPolyline([
+    { x: sx, y: sy },
+    ...route,
+    { x: tx, y: ty },
+  ]);
+}
+
+function svgPathFromPoints(points, radius = 7) {
+  if (!Array.isArray(points) || points.length === 0) return "";
+  if (points.length === 1) {
+    return `M ${points[0].x} ${points[0].y}`;
+  }
+  let d = `M ${points[0].x} ${points[0].y}`;
+  for (let index = 1; index < points.length - 1; index += 1) {
+    const prev = points[index - 1];
+    const current = points[index];
+    const next = points[index + 1];
+    const len1 = Math.hypot(current.x - prev.x, current.y - prev.y);
+    const len2 = Math.hypot(next.x - current.x, next.y - current.y);
+    if (len1 < 0.01 || len2 < 0.01) continue;
+    const r = Math.min(radius, len1 / 2, len2 / 2);
+    const before = {
+      x: current.x - ((current.x - prev.x) / len1) * r,
+      y: current.y - ((current.y - prev.y) / len1) * r,
+    };
+    const after = {
+      x: current.x + ((next.x - current.x) / len2) * r,
+      y: current.y + ((next.y - current.y) / len2) * r,
+    };
+    d += ` L ${before.x} ${before.y} Q ${current.x} ${current.y} ${after.x} ${after.y}`;
+  }
+  const last = points[points.length - 1];
+  d += ` L ${last.x} ${last.y}`;
+  return d;
+}
+
+function pointOnPolyline(points, fraction = 0.5) {
+  if (!Array.isArray(points) || points.length === 0) return { x: 0, y: 0 };
+  if (points.length === 1) return { ...points[0] };
+  let total = 0;
+  const lengths = [];
+  for (let index = 1; index < points.length; index += 1) {
+    const length = Math.hypot(
+      points[index].x - points[index - 1].x,
+      points[index].y - points[index - 1].y,
+    );
+    lengths.push(length);
+    total += length;
+  }
+  let remaining = total * Math.max(0, Math.min(1, fraction));
+  for (let index = 0; index < lengths.length; index += 1) {
+    const length = lengths[index];
+    if (remaining <= length || index === lengths.length - 1) {
+      const ratio = length > 0 ? Math.min(1, remaining / length) : 0;
+      return {
+        x: points[index].x + (points[index + 1].x - points[index].x) * ratio,
+        y: points[index].y + (points[index + 1].y - points[index].y) * ratio,
+      };
+    }
+    remaining -= length;
+  }
+  return { ...points[points.length - 1] };
 }
 
 let markerCounter = 0;
-
-function labelPoint(edge) {
-  return {
-    x: (edge.from.x + NODE_WIDTH + edge.to.x) / 2,
-    y: (edge.from.y + edge.to.y) / 2 + NODE_HEIGHT / 2 - 4,
-  };
-}
 
 const BUILTIN_OUT_PORTS = [
   { name: "summary", kind: "summary" },
@@ -638,8 +943,10 @@ export class GraphView {
     for (const edge of group.edges) {
       const editable = edge.kind === "port" && Boolean(this.onDisconnect);
       const tooltip = edgeTooltip(edge, { editable });
+      const points = routeEdgePoints(edge.from, edge.to, group.nodes);
+      const d = svgPathFromPoints(points);
       const path = svg("path", {
-        d: edgePath(edge.from, edge.to),
+        d,
         class: `graph-edge ${edge.kind}${edge.broken ? " broken" : ""}`,
         "marker-end": `url(#${edge.broken ? brokenMarkerId : markerId})`,
       });
@@ -647,11 +954,11 @@ export class GraphView {
         path.append(svg("title", {}, tooltip));
       }
       canvas.append(path);
-      const view = { edge, paths: [path], label: null };
+      const view = { edge, points, paths: [path], label: null };
       edgeViews.push(view);
       if (editable) {
         // A wide invisible stroke makes the thin edge easy to hit.
-        const hit = svg("path", { d: edgePath(edge.from, edge.to), class: "graph-edge-hit" });
+        const hit = svg("path", { d, class: "graph-edge-hit" });
         if (tooltip) hit.append(svg("title", {}, tooltip));
         hit.addEventListener("click", (event) => {
           event.stopPropagation();
@@ -672,7 +979,7 @@ export class GraphView {
         view.paths.push(hit);
       }
       if (edge.label) {
-        const point = labelPoint(edge);
+        const point = pointOnPolyline(points, 0.5);
         view.label = svg(
           "text",
           {
@@ -741,7 +1048,7 @@ export class GraphView {
         if (this.onSelectSession) this.onSelectSession(node.id);
       });
       element.addEventListener("pointerdown", (event) =>
-        this.startNodeDrag(event, canvas, element, node, edgeViews),
+        this.startNodeDrag(event, canvas, element, node, edgeViews, group.nodes),
       );
       if (this.onConnect) {
         const handle = svg("circle", {
@@ -808,7 +1115,7 @@ export class GraphView {
   // Dropping onto a project group header moves the session to that project;
   // Alt-dropping onto another node makes it a child of that node. Plain drag
   // elsewhere keeps move-position.
-  startNodeDrag(event, canvas, element, node, edgeViews) {
+  startNodeDrag(event, canvas, element, node, edgeViews, obstacles = []) {
     if (event.button !== 0) return;
     const startX = event.clientX;
     const startY = event.clientY;
@@ -822,15 +1129,18 @@ export class GraphView {
     let lastClientX = startX;
     let lastClientY = startY;
     let dropTargetEl = null;
-    const touching = edgeViews.filter((view) => view.edge.from === node || view.edge.to === node);
 
     const syncGeometry = () => {
       element.setAttribute("transform", `translate(${node.x}, ${node.y})`);
-      for (const view of touching) {
-        const d = edgePath(view.edge.from, view.edge.to);
+      // Re-route every edge because the dragged box can block or unblock any of
+      // the group's orthogonal paths.
+      for (const view of edgeViews) {
+        const points = routeEdgePoints(view.edge.from, view.edge.to, obstacles);
+        view.points = points;
+        const d = svgPathFromPoints(points);
         for (const path of view.paths) path.setAttribute("d", d);
         if (view.label) {
-          const point = labelPoint(view.edge);
+          const point = pointOnPolyline(points, 0.5);
           view.label.setAttribute("x", point.x);
           view.label.setAttribute("y", point.y);
         }

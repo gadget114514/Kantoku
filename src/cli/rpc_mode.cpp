@@ -164,7 +164,9 @@ int run_rpc_mode(const std::string& data_dir_arg,
   mcp_options.user_config_dir = platform::resolve_config_dir();
   mcp_options.workspace = workspace;
   mcp_options.data_dir = data_dir;
-  mcp_options.workspace_trusted = workspace_trusted;
+  // Only --trust-workspace forces trust; otherwise McpManager reads the
+  // WorkspaceTrustStore dynamically so trust toggles apply immediately.
+  mcp_options.workspace_trusted = trust_workspace;
   mcp::McpManager mcp_manager(mcp_options);
   mcp::register_mcp_tools(tool_registry, mcp_manager);
 

@@ -16,6 +16,7 @@ import {
   normalizePortName,
   parseGraphEndpoint,
   resolveNodeDropAction,
+  routeEdgePoints,
 } from "../web/js/graph-view.js";
 import {
   planBulkAction,
@@ -26,7 +27,13 @@ import { eventMatches, parseCombo } from "../web/js/shortcuts.js";
 import { codePointLength, shortenPath, sliceCodePoints, truncate } from "../web/js/format.js";
 import { markdownToText } from "../web/js/markdown.js";
 import { reorderIds } from "../web/js/order.js";
-import { entryToModel, summarizeToolInput } from "../web/js/chat-model.js";
+import {
+  entryToModel,
+  splitAssistantReasoning,
+  streamDisplayText,
+  stripThinkTags,
+  summarizeToolInput,
+} from "../web/js/chat-model.js";
 import {
   cycleHarnessId,
   formatHarnessChange,
@@ -323,6 +330,58 @@ test("buildConnectParams passes normalized fromPort and toPort", () => {
     toSession: "b",
     approved: true,
   });
+});
+
+function segmentsCrossNodeInterior(points, node, width = 172, height = 48) {
+  const inset = 0.5;
+  const left = node.x + inset;
+  const right = node.x + width - inset;
+  const top = node.y + inset;
+  const bottom = node.y + height - inset;
+  for (let index = 1; index < points.length; index += 1) {
+    const a = points[index - 1];
+    const b = points[index];
+    const minX = Math.min(a.x, b.x);
+    const maxX = Math.max(a.x, b.x);
+    const minY = Math.min(a.y, b.y);
+    const maxY = Math.max(a.y, b.y);
+    if (maxX > left && minX < right && maxY > top && minY < bottom) {
+      return true;
+    }
+  }
+  return false;
+}
+
+test("graph edges route around node boxes instead of crossing them", () => {
+  const source = { id: "a", x: 14, y: 34 };
+  const middle = { id: "m1", x: 220, y: 34 };
+  const middle2 = { id: "m2", x: 220, y: 98 };
+  const target = { id: "b", x: 426, y: 162 };
+  const nodes = [source, middle, middle2, target];
+  const points = routeEdgePoints(source, target, nodes);
+  assert.ok(points.length >= 4, "route should have waypoints");
+  assert.deepEqual(points[0], {
+    x: source.x + 172,
+    y: source.y + 48 / 2,
+  });
+  assert.deepEqual(points[points.length - 1], {
+    x: target.x,
+    y: target.y + 48 / 2,
+  });
+  for (const node of nodes) {
+    assert.equal(
+      segmentsCrossNodeInterior(points, node),
+      false,
+      `edge must not cross node ${node.id}`,
+    );
+  }
+
+  // Same-column / backward edge also detours around boxes.
+  const lower = { id: "c", x: 14, y: 300 };
+  const sameColumn = routeEdgePoints(source, lower, [source, lower]);
+  for (const node of [source, lower]) {
+    assert.equal(segmentsCrossNodeInterior(sameColumn, node), false);
+  }
 });
 
 test("GraphView right-click on a node invokes onSessionMenu with sessionMenu-compatible node and anchor", () => {
@@ -1004,6 +1063,37 @@ test("text truncation keeps surrogate pairs intact", () => {
   for (const value of [truncate(emoji, 2), shortenPath(emoji, 3), markdownToText(emoji, 2)]) {
     assert.equal(value.isWellFormed ? value.isWellFormed() : true, true);
   }
+});
+
+test("assistant messages strip leaked think tags and fold reasoning", () => {
+  assert.equal(
+    stripThinkTags("answer</think:6124c78e>done"),
+    "answerdone",
+  );
+  const split = splitAssistantReasoning(
+    "private reasoning</think:6124c78e>\n\nPublic answer",
+  );
+  assert.equal(split.reasoning, "private reasoning");
+  assert.equal(split.text, "Public answer");
+  assert.equal(
+    streamDisplayText("private reasoning</think:6124c78e>Public answer"),
+    "Public answer",
+  );
+  assert.equal(streamDisplayText("plain answer"), "plain answer");
+  assert.equal(streamDisplayText("<think>still reasoning"), "");
+
+  const model = entryToModel({
+    id: "e1",
+    type: "message",
+    role: "assistant",
+    content: "thought</think:6124c78e>final answer",
+  });
+  assert.deepEqual(
+    model.blocks.map((block) => block.type),
+    ["thinking", "text"],
+  );
+  assert.equal(model.blocks[1].text, "final answer");
+  assert.equal(model.text, "final answer");
 });
 
 test("harness_change entries become separators in the chat timeline", () => {
