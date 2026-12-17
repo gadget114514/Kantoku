@@ -26,7 +26,13 @@ import { SessionsView } from "./js/sessions.js";
 import { TasksView } from "./js/tasks.js";
 import { ResourcesView } from "./js/resources.js";
 import { GraphView, buildConnectParams } from "./js/graph-view.js";
-import { createPtyPanel, loadPtyShell, savePtyShell } from "./js/pty.js";
+import {
+  createPtyPanel,
+  loadPtyShell,
+  loadPtyShellCommand,
+  savePtyShell,
+  savePtyShellCommand,
+} from "./js/pty.js";
 import { createFilesPanel } from "./js/files.js";
 import { createViewerPanel } from "./js/viewer.js";
 import { createPaneController } from "./js/splitters.js";
@@ -5565,6 +5571,13 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     "aria-selected": "false",
     text: t("settings.tab.display", "Display"),
   });
+  const ptyTabBtn = h("button", {
+    type: "button",
+    class: "modal-tab",
+    role: "tab",
+    "aria-selected": "false",
+    text: t("settings.tab.pty", "PTY"),
+  });
   const contextTabBtn = h("button", {
     type: "button",
     class: "modal-tab",
@@ -5586,6 +5599,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     catalogTabBtn,
     proxyTabBtn,
     displayTabBtn,
+    ptyTabBtn,
     contextTabBtn,
     versionTabBtn,
   );
@@ -7525,6 +7539,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     [
       { value: "powershell", label: t("settings.pty.powershell", "PowerShell") },
       { value: "bash", label: t("settings.pty.bash", "bash") },
+      { value: "custom", label: t("settings.pty.custom", "Custom command") },
     ].map((option) =>
       h("option", {
         value: option.value,
@@ -7533,9 +7548,76 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       }),
     ),
   );
+  const ptyShellCommandInput = h("input", {
+    type: "text",
+    class: "text-input",
+    value: loadPtyShellCommand(),
+    placeholder: t(
+      "settings.pty.command.placeholder",
+      "e.g. pwsh.exe -NoLogo",
+    ),
+    spellcheck: "false",
+    autocomplete: "off",
+  });
+  const ptyShellCommandField = h(
+    "div",
+    { class: "field" },
+    h("label", {
+      class: "field-label",
+      text: t("settings.pty.command", "Shell command line"),
+    }),
+    ptyShellCommandInput,
+    h("div", {
+      class: "field-hint",
+      text: t(
+        "settings.pty.command.hint",
+        "Passed as the full command line to launch (Windows) / shell executable (POSIX).",
+      ),
+    }),
+  );
+  const syncPtySettingsControls = () => {
+    ptyShellCommandField.hidden = ptyShellSelect.value !== "custom";
+    ptyShellCommandInput.disabled = ptyShellSelect.value !== "custom";
+  };
   ptyShellSelect.addEventListener("change", () => {
     savePtyShell(ptyShellSelect.value);
+    syncPtySettingsControls();
   });
+  ptyShellCommandInput.addEventListener("input", () => {
+    savePtyShellCommand(ptyShellCommandInput.value);
+  });
+  ptyShellCommandInput.addEventListener("change", () => {
+    savePtyShellCommand(ptyShellCommandInput.value);
+  });
+  syncPtySettingsControls();
+  const ptyPanel = h(
+    "div",
+    { class: "modal-form", hidden: true },
+    h("div", {
+      class: "field-hint",
+      text: t(
+        "settings.pty.hint",
+        "Shell used when starting the workspace PTY. Kill the running PTY and reopen it to apply.",
+      ),
+    }),
+    h(
+      "div",
+      { class: "field" },
+      h("label", {
+        class: "field-label",
+        text: t("settings.pty.shell", "PTY shell"),
+      }),
+      ptyShellSelect,
+    ),
+    ptyShellCommandField,
+    h("div", {
+      class: "field-hint",
+      text: t(
+        "settings.pty.preset.hint",
+        "PowerShell and bash resolve the platform default (on Windows, Git Bash is auto-detected for bash). Choose Custom command to launch another shell or pass arguments.",
+      ),
+    }),
+  );
 
   const displayPanel = h(
     "div",
@@ -7547,22 +7629,6 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
       themeSelect,
     ),
     h("div", { class: "field" }, h("label", { class: "field-label", text: t("settings.language", "UI Language") }), langSelect),
-    h(
-      "div",
-      { class: "field" },
-      h("label", {
-        class: "field-label",
-        text: t("settings.pty.shell", "PTY shell"),
-      }),
-      ptyShellSelect,
-      h("div", {
-        class: "field-hint",
-        text: t(
-          "settings.pty.hint",
-          "Shell used when starting the workspace PTY. Kill the running PTY and reopen it to apply.",
-        ),
-      }),
-    ),
     chkComfyui.node,
     h(
       "div",
@@ -7809,6 +7875,8 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     proxyTabBtn.setAttribute("aria-selected", String(which === "proxy"));
     displayTabBtn.classList.toggle("active", which === "display");
     displayTabBtn.setAttribute("aria-selected", String(which === "display"));
+    ptyTabBtn.classList.toggle("active", which === "pty");
+    ptyTabBtn.setAttribute("aria-selected", String(which === "pty"));
     contextTabBtn.classList.toggle("active", which === "context");
     contextTabBtn.setAttribute("aria-selected", String(which === "context"));
     versionTabBtn.classList.toggle("active", which === "version");
@@ -7819,6 +7887,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     catalogPanel.hidden = which !== "catalog";
     proxyPanel.hidden = which !== "proxy";
     displayPanel.hidden = which !== "display";
+    ptyPanel.hidden = which !== "pty";
     contextPanel.hidden = which !== "context";
     versionPanel.hidden = which !== "version";
     if (which === "provider") {
@@ -7849,6 +7918,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     refreshProxyStatus();
   });
   displayTabBtn.addEventListener("click", () => setActiveTab("display"));
+  ptyTabBtn.addEventListener("click", () => setActiveTab("pty"));
   contextTabBtn.addEventListener("click", () => setActiveTab("context"));
   versionTabBtn.addEventListener("click", () => setActiveTab("version"));
 
@@ -7862,6 +7932,7 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
     catalogPanel,
     proxyPanel,
     displayPanel,
+    ptyPanel,
     contextPanel,
     versionPanel,
   );

@@ -17,11 +17,12 @@ const MIN_ROWS = 5;
 const MAX_ROWS = 200;
 const SCROLLBACK_LINES = 5000;
 const PTY_SHELL_STORAGE_KEY = "kantoku.pty.shell.v1";
+const PTY_SHELL_COMMAND_STORAGE_KEY = "kantoku.pty.shellCommand.v1";
 
 export function loadPtyShell() {
   try {
     const value = localStorage.getItem(PTY_SHELL_STORAGE_KEY);
-    return value === "bash" ? "bash" : "powershell";
+    return value === "bash" || value === "custom" ? value : "powershell";
   } catch {
     return "powershell";
   }
@@ -31,10 +32,26 @@ export function savePtyShell(shell) {
   try {
     localStorage.setItem(
       PTY_SHELL_STORAGE_KEY,
-      shell === "bash" ? "bash" : "powershell",
+      shell === "bash" || shell === "custom" ? shell : "powershell",
     );
   } catch {
     // Storage unavailable; the selection still applies until restart.
+  }
+}
+
+export function loadPtyShellCommand() {
+  try {
+    return localStorage.getItem(PTY_SHELL_COMMAND_STORAGE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function savePtyShellCommand(command) {
+  try {
+    localStorage.setItem(PTY_SHELL_COMMAND_STORAGE_KEY, String(command || ""));
+  } catch {
+    // Storage unavailable; the command still applies until restart.
   }
 }
 
@@ -320,10 +337,20 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
     ensureTerminal();
     fitTerminal();
     const size = clampSize(term?.cols || DEFAULT_COLS, term?.rows || DEFAULT_ROWS);
+    const shellSetting = loadPtyShell();
+    const presetCommand =
+      shellSetting === "custom" ? loadPtyShellCommand().trim() : "";
+    const launchCommand = command || presetCommand;
+    const shellParam =
+      shellSetting === "custom"
+        ? presetCommand
+          ? ""
+          : "powershell"
+        : shellSetting;
     try {
       const result = await rpc.request("pty.spawn", {
-        command,
-        shell: loadPtyShell(),
+        command: launchCommand,
+        shell: shellParam,
         cols: size.cols,
         rows: size.rows,
         scrollback: SCROLLBACK_LINES,

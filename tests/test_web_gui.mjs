@@ -59,6 +59,12 @@ import {
 } from "../web/js/catalog.js";
 import { setLocale } from "../web/js/i18n.js";
 import { buildSessionTree, sessionStatusKind } from "../web/js/session-tree.js";
+import {
+  loadPtyShell,
+  loadPtyShellCommand,
+  savePtyShell,
+  savePtyShellCommand,
+} from "../web/js/pty.js";
 
 // Keep assertions stable regardless of the host OS language.
 setLocale("en", { persist: false });
@@ -1143,6 +1149,28 @@ test("harness_change entries become separators in the chat timeline", () => {
   assert.equal(model.previous, "design");
   assert.equal(model.harness, "coding");
   assert.equal(model.reason, "user");
+});
+
+test("PTY shell settings persist presets and custom command lines", () => {
+  const previous = globalThis.localStorage;
+  const store = new Map();
+  globalThis.localStorage = {
+    getItem: (key) => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => store.set(key, String(value)),
+  };
+  try {
+    savePtyShell("bash");
+    assert.equal(loadPtyShell(), "bash");
+    savePtyShell("custom");
+    assert.equal(loadPtyShell(), "custom");
+    savePtyShellCommand("pwsh.exe -NoLogo");
+    assert.equal(loadPtyShellCommand(), "pwsh.exe -NoLogo");
+    savePtyShell("nonsense");
+    assert.equal(loadPtyShell(), "powershell");
+  } finally {
+    if (previous === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = previous;
+  }
 });
 
 test("session status dots follow Claude Code semantics", () => {
