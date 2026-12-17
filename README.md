@@ -8,7 +8,7 @@
 
 ## Features
 
-- **Native Desktop GUI & Embedded WebView2**: Single-binary desktop app (`kantoku.exe`) with a three-pane layout (**Providers / Sessions / Files**, **Chat**, **Resources / Graph / Docs / Viewer / PTY**), no local HTTP server required, and automatic window size/position save & restore.
+- **Native Desktop GUI & Embedded WebView2**: Single-binary desktop app (`kantoku.exe`) with a three-pane layout (**Providers / Sessions / Files**, **Chat**, **Resources / Graph / Docs / Viewer**), no local HTTP server required, and automatic window size/position save & restore.
 - **Session Groups**: Sessions are organized under groups (`+ New Group`) instead of projects. Sessions can be moved between groups by drag-and-drop or the session menu; group menus support pin, rename, merge, archive, and per-group file permissions.
 - **Session Naming & Context Summary**: The session context menu can name a session with its own LLM (using that session's selected provider/model and summarizing its opening message) or summarize the conversation context on demand, immediately updating the context usage display.
 - **Files, Viewer & Docs**: A lazy filesystem tree shows folder depth, supports Show in Explorer / Copy path, and previews text/images in the right-pane Viewer; the Docs tab lists Markdown files in compact rows with name, modified time, size, and full path.

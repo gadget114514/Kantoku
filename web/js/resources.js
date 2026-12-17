@@ -220,20 +220,6 @@ export class ResourcesView {
       if (phaseText && phaseText !== progressText) detailParts.push(phaseText);
       if (detailParts.length === 0 && sessionId) detailParts.push(sessionId);
       const detailText = detailParts.join(" · ");
-      const ptyJump = h("button", {
-        type: "button",
-        class: "small ghost pty-jump",
-        text: t("resources.pty", "PTY ↗"),
-        title: t("resources.pty.agent.title", "Open a PTY for this agent run"),
-      });
-      ptyJump.addEventListener("click", () => {
-        if (this.onOpenPty) {
-          this.onOpenPty({
-            sessionId: run.sessionId || "",
-            purpose: title || run.runId || "agent run",
-          });
-        }
-      });
       body.push(
         h(
           "div",
@@ -263,7 +249,6 @@ export class ResourcesView {
               title: detailText,
             }),
           ),
-          ptyJump,
         ),
       );
       workerCount += 1;
@@ -288,16 +273,7 @@ export class ResourcesView {
       open.addEventListener("click", () => {
         if (this.onSelectSession) this.onSelectSession(session.sessionId);
       });
-      const ptyJump = h("button", {
-        type: "button",
-        class: "small ghost pty-jump",
-        text: t("resources.pty", "PTY ↗"),
-        title: t("resources.pty.worker.title", "Open a PTY for this worker"),
-      });
-      ptyJump.addEventListener("click", () => {
-        if (this.onOpenPty) this.onOpenPty(session);
-      });
-      body.push(h("div", { class: "worker-row clickable" }, open, ptyJump));
+      body.push(h("div", { class: "worker-row clickable" }, open));
       workerCount += 1;
     }
     if (body.length === 0) body.push(empty(t("resources.workers.empty", "No workers running.")));
