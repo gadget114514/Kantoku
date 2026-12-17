@@ -84,7 +84,7 @@ export default {
   "docs.copied": "Markdown copiado",
   "docs.copyFailed": "No se pudo copiar el Markdown",
   "right.tab.pty": "PTY",
-  "right.tab.pty.title": "Mostrar terminal integrado (PTY)",
+  "right.tab.pty.title": "Mostrar el terminal integrado del espacio de trabajo (PTY)",
   "right.collapse.title": "Contraer panel derecho",
   "right.expand.title": "Expandir panel derecho",
 

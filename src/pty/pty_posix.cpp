@@ -203,6 +203,11 @@ class PosixPtyHost final : public ITerminalHost {
       std::lock_guard<std::mutex> lock(buffer_mutex_);
       vt_.resize(columns, rows);
       vt_.set_scrollback_limit(options.scrollback_limit);
+      vt_.set_response_callback([this](std::string response) {
+        if (!response.empty()) {
+          write(response);
+        }
+      });
     }
 
     int wake_pipe[2] = {-1, -1};

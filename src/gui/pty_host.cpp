@@ -110,6 +110,7 @@ class TerminalHostAdapter final : public rpc::IPtyHost {
     screen.rows = snapshot.rows;
     screen.cursor_row = snapshot.cursor_row;
     screen.cursor_column = snapshot.cursor_column;
+    screen.cursor_visible = snapshot.cursor_visible;
     screen.scrollback_count = snapshot.scrollback_count;
     screen.visible.reserve(snapshot.visible.size());
     for (const auto& line : snapshot.visible) {
@@ -118,6 +119,32 @@ class TerminalHostAdapter final : public rpc::IPtyHost {
     screen.scrollback.reserve(snapshot.scrollback.size());
     for (const auto& line : snapshot.scrollback) {
       screen.scrollback.push_back(trim_trailing(line));
+    }
+    screen.styled_visible.reserve(snapshot.styled_visible.size());
+    for (const auto& row : snapshot.styled_visible) {
+      std::vector<rpc::PtyStyledRun> converted_row;
+      converted_row.reserve(row.size());
+      for (const auto& run : row) {
+        rpc::PtyStyledRun converted;
+        converted.text = run.text;
+        converted.cursor = run.cursor;
+        converted.style.fg_default = run.style.fg_default;
+        converted.style.fg_r = run.style.fg_r;
+        converted.style.fg_g = run.style.fg_g;
+        converted.style.fg_b = run.style.fg_b;
+        converted.style.bg_default = run.style.bg_default;
+        converted.style.bg_r = run.style.bg_r;
+        converted.style.bg_g = run.style.bg_g;
+        converted.style.bg_b = run.style.bg_b;
+        converted.style.bold = run.style.bold;
+        converted.style.dim = run.style.dim;
+        converted.style.italic = run.style.italic;
+        converted.style.underline = run.style.underline;
+        converted.style.blink = run.style.blink;
+        converted.style.strikethrough = run.style.strikethrough;
+        converted_row.push_back(std::move(converted));
+      }
+      screen.styled_visible.push_back(std::move(converted_row));
     }
     return screen;
   }

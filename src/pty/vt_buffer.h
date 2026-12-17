@@ -2,9 +2,12 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
+#include <functional>
 #include <string>
 #include <vector>
+
+#include "pty/ecode/TerminalBuffer.h"
+#include "pty/ecode/TerminalEmulator.h"
 
 namespace kantoku::pty {
 
@@ -13,22 +16,44 @@ struct TerminalSize {
   int rows = 24;
 };
 
+struct TerminalStyle {
+  bool fg_default = true;
+  std::uint8_t fg_r = 204;
+  std::uint8_t fg_g = 204;
+  std::uint8_t fg_b = 204;
+  bool bg_default = true;
+  std::uint8_t bg_r = 12;
+  std::uint8_t bg_g = 12;
+  std::uint8_t bg_b = 12;
+  bool bold = false;
+  bool dim = false;
+  bool italic = false;
+  bool underline = false;
+  bool blink = false;
+  bool strikethrough = false;
+};
+
+struct TerminalStyledRun {
+  std::string text;
+  TerminalStyle style;
+  bool cursor = false;
+};
+
 struct TerminalSnapshot {
   int columns = 0;
   int rows = 0;
   int cursor_row = 0;
   int cursor_column = 0;
+  bool cursor_visible = true;
   std::size_t scrollback_count = 0;
   std::vector<std::string> visible;
   std::vector<std::string> scrollback;
+  std::vector<std::vector<TerminalStyledRun>> styled_visible;
 };
 
-// A small, dependency-free VT100/ANSI screen buffer with a scrollback ring.
-//
-// It intentionally implements the subset of escape sequences needed to render
-// interactive shells and TUI programs: cursor motion, erase, insert/delete,
-// scrolling, scroll regions, save/restore and UTF-8 text. SGR attributes are
-// parsed and ignored so that styled output does not corrupt the text grid.
+// Terminal screen buffer backed by the Ecode Terminal emulator sources
+// (TerminalBuffer / TerminalEmulator): full ANSI/VT parsing, colors, SGR
+// attributes, scrollback, alternate screen and cursor state.
 class VtBuffer {
  public:
   VtBuffer(int columns = 80, int rows = 24);
@@ -36,72 +61,28 @@ class VtBuffer {
   void feed(const std::string& data);
   void resize(int columns, int rows);
 
-  int columns() const { return columns_; }
-  int rows() const { return rows_; }
-  int cursor_row() const { return cursor_row_; }
-  int cursor_column() const { return cursor_column_; }
-  std::size_t scrollback_count() const { return scrollback_.size(); }
+  int columns() const;
+  int rows() const;
+  int cursor_row() const;
+  int cursor_column() const;
+  std::size_t scrollback_count() const;
 
   void set_scrollback_limit(std::size_t limit);
-  std::size_t scrollback_limit() const { return scrollback_limit_; }
+  void set_response_callback(std::function<void(std::string)> callback);
 
   std::vector<std::string> visible_lines() const;
   std::vector<std::string> scrollback_lines() const;
   TerminalSnapshot snapshot() const;
 
  private:
-  enum class ParserState { Ground, Escape, Csi, String, StringEscape };
+  std::vector<TerminalStyledRun> styled_row(int row,
+                                            bool cursor_visible) const;
+  static std::string row_text(const TerminalBuffer::Line& line);
 
-  void consume_ground(unsigned char byte);
-  void reset_grid();
-  void blank_row(int row);
-  void put_codepoint(std::uint32_t codepoint);
-  void linefeed();
-  void reverse_index();
-  void scroll_up(int count);
-  void scroll_down(int count);
-
-  void execute_csi(char final_byte);
-  void erase_display(int mode);
-  void erase_line(int mode);
-  void insert_lines(int count);
-  void delete_lines(int count);
-  void insert_chars(int count);
-  void delete_chars(int count);
-  void erase_chars(int count);
-  void save_cursor();
-  void restore_cursor();
-
-  void push_scrollback_row(int row);
-  std::string row_text(int row, bool trim) const;
-  std::string line_text(const std::vector<std::uint32_t>& line) const;
-
-  int index(int row, int column) const {
-    return row * columns_ + column;
-  }
-  int clamp(int value, int low, int high) const {
-    return value < low ? low : (value > high ? high : value);
-  }
-
-  int columns_ = 80;
-  int rows_ = 24;
-  std::vector<std::uint32_t> cells_;
-  int cursor_row_ = 0;
-  int cursor_column_ = 0;
-  bool wrap_pending_ = false;
-  int scroll_top_ = 0;
-  int scroll_bottom_ = 23;
-  int saved_row_ = 0;
-  int saved_column_ = 0;
-  bool saved_wrap_ = false;
-
-  std::deque<std::vector<std::uint32_t>> scrollback_;
-  std::size_t scrollback_limit_ = 5000;
-
-  ParserState state_ = ParserState::Ground;
-  std::string csi_;
-  std::uint32_t utf8_codepoint_ = 0;
-  int utf8_remaining_ = 0;
+  TerminalBuffer buffer_;
+  TerminalEmulator emulator_;
+  std::string pending_utf8_;
+  std::function<void(std::string)> response_callback_;
 };
 
 }  // namespace kantoku::pty

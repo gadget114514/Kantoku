@@ -138,35 +138,73 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
     }
   };
 
+  const appendStyledRun = (fragment, run) => {
+    if (!run || !run.text) return;
+    const classes = ["pty-run"];
+    if (run.bold) classes.push("pty-bold");
+    if (run.dim) classes.push("pty-dim");
+    if (run.italic) classes.push("pty-italic");
+    if (run.underline) classes.push("pty-underline");
+    if (run.strike) classes.push("pty-strike");
+    if (run.cursor) classes.push("pty-cursor");
+    const span = h("span", { class: classes.join(" "), text: String(run.text) });
+    if (run.fg) span.style.color = String(run.fg);
+    if (run.bg) span.style.backgroundColor = String(run.bg);
+    fragment.append(span);
+  };
+
   const renderScreen = () => {
     if (!screenEl) return;
     if (!screen) {
       screenEl.replaceChildren(
         h("span", {
           class: "pty-empty",
-          text: "No terminal attached. Start a shell or open one from a Worker row.",
+          text: "No terminal attached. Starting the workspace shell…",
         }),
       );
       return;
     }
-    const lines = [...scrollback, ...(screen.visible || [])];
-    const cursorRow = scrollback.length + Math.max(0, Number(screen.cursorRow) || 0);
-    const cursorColumn = Math.max(0, Number(screen.cursorColumn) || 0);
+    const styledRows = Array.isArray(screen.styledVisible)
+      ? screen.styledVisible
+      : null;
+    const visibleLines = screen.visible || [];
     const fragment = document.createDocumentFragment();
-    lines.forEach((line, index) => {
-      const text = String(line ?? "");
-      if (index === cursorRow) {
-        const column = Math.min(text.length, cursorColumn);
-        fragment.append(document.createTextNode(text.slice(0, column)));
-        fragment.append(
-          h("span", { class: "pty-cursor", text: text.slice(column, column + 1) || " " }),
-        );
-        fragment.append(document.createTextNode(text.slice(column + 1)));
-      } else {
-        fragment.append(document.createTextNode(text));
-      }
-      if (index < lines.length - 1) fragment.append(document.createTextNode("\n"));
-    });
+    let lineCount = 0;
+    if (styledRows && styledRows.length > 0 && styledRows.some((row) => row.length > 0)) {
+      const total = scrollback.length + styledRows.length;
+      scrollback.forEach((line) => {
+        fragment.append(document.createTextNode(String(line ?? "")));
+        lineCount += 1;
+        if (lineCount < total) fragment.append(document.createTextNode("\n"));
+      });
+      styledRows.forEach((row) => {
+        for (const run of row || []) appendStyledRun(fragment, run);
+        lineCount += 1;
+        if (lineCount < total) fragment.append(document.createTextNode("\n"));
+      });
+    } else {
+      const lines = [...scrollback, ...visibleLines];
+      const cursorRow =
+        scrollback.length + Math.max(0, Number(screen.cursorRow) || 0);
+      const cursorColumn = Math.max(0, Number(screen.cursorColumn) || 0);
+      lines.forEach((line, index) => {
+        const text = String(line ?? "");
+        if (index === cursorRow) {
+          const column = Math.min(text.length, cursorColumn);
+          fragment.append(document.createTextNode(text.slice(0, column)));
+          fragment.append(
+            h("span", {
+              class: "pty-cursor",
+              text: text.slice(column, column + 1) || " ",
+            }),
+          );
+          fragment.append(document.createTextNode(text.slice(column + 1)));
+        } else {
+          fragment.append(document.createTextNode(text));
+        }
+        if (index < lines.length - 1) fragment.append(document.createTextNode("\n"));
+      });
+    }
     const pinned =
       screenWrap.scrollHeight - screenWrap.scrollTop - screenWrap.clientHeight <= 80;
     screenEl.replaceChildren(fragment);
@@ -302,14 +340,13 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
     }
   };
 
-  const spawnPty = async ({ sessionId = "", command = "" } = {}) => {
+  const spawnPty = async ({ command = "" } = {}) => {
     if (!rpc?.available || available === false) {
       showToast("PTY is not available in this host", { kind: "error" });
       return "";
     }
     try {
       const result = await rpc.request("pty.spawn", {
-        sessionId,
         command,
         cols: lastSize.cols || DEFAULT_COLS,
         rows: lastSize.rows || DEFAULT_ROWS,
@@ -324,24 +361,18 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
     }
   };
 
-  const openForSession = async (session) => {
+  // The workspace has one shared PTY; opening it attaches to or starts that
+  // terminal instead of creating a per-session shell.
+  const openForSession = async () => {
     build();
     if (onRequestTab) onRequestTab();
     await refresh();
-    const sessionId =
-      typeof session === "string" ? session : String(session?.sessionId || "");
-    const existing = sessionId
-      ? ptys.find((item) => item.sessionId === sessionId)
-      : null;
-    if (existing) {
-      await attachTo(existing.ptyId);
-      return existing.ptyId;
+    if (ptys.length > 0) {
+      const target = ptys.find((item) => item.running) || ptys[0];
+      await attachTo(target.ptyId);
+      return target.ptyId;
     }
-    if (!sessionId && ptys.length > 0) {
-      await attachTo(ptys[0].ptyId);
-      return ptys[0].ptyId;
-    }
-    return spawnPty({ sessionId });
+    return spawnPty({});
   };
 
   const killActive = async () => {
@@ -365,12 +396,15 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
     }
     visible = Boolean(next);
     if (visible) {
-      refresh().then(() => {
+      refresh().then(async () => {
         if (!visible) return;
         if (activeId) {
-          attachTo(activeId);
+          await attachTo(activeId);
         } else if (ptys.length > 0) {
-          attachTo(ptys[0].ptyId);
+          const target = ptys.find((item) => item.running) || ptys[0];
+          await attachTo(target.ptyId);
+        } else if (available !== false) {
+          await spawnPty({});
         }
         scheduleResize();
       });
@@ -402,6 +436,8 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
       title: "Start a new shell",
     });
     newButton.addEventListener("click", () => spawnPty({}));
+    // Workspace PTY: '+' restarts only when the current shell exited; a
+    // running shell is reused by the backend.
 
     commandInput = h("input", {
       type: "text",
@@ -493,7 +529,7 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
 
     hint = h("div", {
       class: "pty-note",
-      text: "Keys are sent to the attached PTY. Ctrl+C / arrows / paste are forwarded; switching tabs detaches and reattaches with the current screen.",
+      text: "Workspace terminal (one PTY per workspace). Keys are sent to the attached PTY. Ctrl+C / arrows / paste are forwarded; switching tabs detaches and reattaches with the current screen.",
     });
 
     container.replaceChildren(

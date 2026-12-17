@@ -121,6 +121,7 @@ if (-not $SkipBuild) {
     }
     $configureArgs += @(
         '-DKANTOKU_ENABLE_GUI=ON',
+        '-DKANTOKU_ENABLE_PTY=ON',
         '-DKANTOKU_STATIC_MSVC_RUNTIME=ON'
     )
     & cmake @configureArgs

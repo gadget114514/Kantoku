@@ -84,7 +84,7 @@ export default {
   "docs.copied": "Markdown copied",
   "docs.copyFailed": "Failed to copy Markdown",
   "right.tab.pty": "PTY",
-  "right.tab.pty.title": "Show integrated terminal (PTY)",
+  "right.tab.pty.title": "Show the workspace integrated terminal (PTY)",
   "right.collapse.title": "Collapse observability pane",
   "right.expand.title": "Expand observability pane",
 

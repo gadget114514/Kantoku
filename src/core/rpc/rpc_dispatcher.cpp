@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <fstream>
 #include <map>
 #include <thread>
@@ -220,14 +221,53 @@ nlohmann::json pty_strings_json(const std::vector<std::string>& values) {
   return result;
 }
 
+std::string pty_color_hex(std::uint8_t r, std::uint8_t g, std::uint8_t b) {
+  char buffer[8];
+  std::snprintf(buffer, sizeof(buffer), "#%02x%02x%02x",
+                static_cast<unsigned int>(r), static_cast<unsigned int>(g),
+                static_cast<unsigned int>(b));
+  return buffer;
+}
+
+nlohmann::json pty_styled_rows_json(
+    const std::vector<std::vector<PtyStyledRun>>& rows) {
+  nlohmann::json result = nlohmann::json::array();
+  for (const auto& row : rows) {
+    nlohmann::json line = nlohmann::json::array();
+    for (const auto& run : row) {
+      nlohmann::json item = {{"text", run.text}};
+      if (!run.style.fg_default) {
+        item["fg"] = pty_color_hex(run.style.fg_r, run.style.fg_g,
+                                   run.style.fg_b);
+      }
+      if (!run.style.bg_default) {
+        item["bg"] = pty_color_hex(run.style.bg_r, run.style.bg_g,
+                                   run.style.bg_b);
+      }
+      if (run.style.bold) item["bold"] = true;
+      if (run.style.dim) item["dim"] = true;
+      if (run.style.italic) item["italic"] = true;
+      if (run.style.underline) item["underline"] = true;
+      if (run.style.blink) item["blink"] = true;
+      if (run.style.strikethrough) item["strike"] = true;
+      if (run.cursor) item["cursor"] = true;
+      line.push_back(std::move(item));
+    }
+    result.push_back(std::move(line));
+  }
+  return result;
+}
+
 nlohmann::json pty_screen_json(const PtyScreen& screen) {
   return {{"columns", screen.columns},
           {"rows", screen.rows},
           {"cursorRow", screen.cursor_row},
           {"cursorColumn", screen.cursor_column},
+          {"cursorVisible", screen.cursor_visible},
           {"scrollbackCount", screen.scrollback_count},
           {"visible", pty_strings_json(screen.visible)},
-          {"scrollback", pty_strings_json(screen.scrollback)}};
+          {"scrollback", pty_strings_json(screen.scrollback)},
+          {"styledVisible", pty_styled_rows_json(screen.styled_visible)}};
 }
 
 nlohmann::json pty_info_json(const RpcPtyInfo& info) {
@@ -311,6 +351,22 @@ class RpcPtyService {
       }
       return {};
     }
+    // A workspace owns exactly one PTY. Reuse the running shell and discard
+    // stale exited entries before creating a new one.
+    (void)session_id;  // PTYs are workspace-scoped, not per-session.
+    std::vector<std::shared_ptr<Entry>> stale;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (auto it = entries_.begin(); it != entries_.end();) {
+        if (!it->second->host || !it->second->host->running()) {
+          stale.push_back(it->second);
+          it = entries_.erase(it);
+          continue;
+        }
+        return it->first;
+      }
+    }
+    stale.clear();
     std::unique_ptr<IPtyHost> host;
     try {
       host = factory_();
@@ -338,7 +394,7 @@ class RpcPtyService {
 
     auto entry = std::make_shared<Entry>();
     entry->command = options.command;
-    entry->session_id = session_id;
+    // PTYs are workspace-scoped; session_id is kept for legacy diagnostics.
     entry->created_at = pty_now_ms();
     entry->columns = options.size.columns;
     entry->rows = options.size.rows;
@@ -3966,7 +4022,8 @@ nlohmann::json RpcDispatcher::pty_spawn(const nlohmann::json& params) {
           {"columns", options.size.columns},
           {"rows", options.size.rows},
           {"running", true},
-          {"attached", false}};
+          {"attached", false},
+          {"reused", false}};
 }
 
 nlohmann::json RpcDispatcher::pty_write(const nlohmann::json& params) {

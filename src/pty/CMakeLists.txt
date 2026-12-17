@@ -1,5 +1,7 @@
 set(KANTOKU_PTY_SOURCES
   vt_buffer.cpp
+  ecode/TerminalBuffer.cpp
+  ecode/TerminalEmulator.cpp
 )
 
 if(WIN32)

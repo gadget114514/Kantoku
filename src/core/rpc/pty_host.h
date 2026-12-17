@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -23,6 +24,29 @@ struct PtyLaunchOptions {
   std::size_t scrollback_limit = 1000;
 };
 
+struct PtyRunStyle {
+  bool fg_default = true;
+  std::uint8_t fg_r = 204;
+  std::uint8_t fg_g = 204;
+  std::uint8_t fg_b = 204;
+  bool bg_default = true;
+  std::uint8_t bg_r = 12;
+  std::uint8_t bg_g = 12;
+  std::uint8_t bg_b = 12;
+  bool bold = false;
+  bool dim = false;
+  bool italic = false;
+  bool underline = false;
+  bool blink = false;
+  bool strikethrough = false;
+};
+
+struct PtyStyledRun {
+  std::string text;
+  PtyRunStyle style;
+  bool cursor = false;
+};
+
 // Plain terminal screen data.  The PTY/VT types stay behind the backend; the
 // core only sees strings and numbers.
 struct PtyScreen {
@@ -30,9 +54,11 @@ struct PtyScreen {
   int rows = 0;
   int cursor_row = 0;
   int cursor_column = 0;
+  bool cursor_visible = true;
   std::size_t scrollback_count = 0;
   std::vector<std::string> visible;
   std::vector<std::string> scrollback;
+  std::vector<std::vector<PtyStyledRun>> styled_visible;
 };
 
 enum class PtyEventType { Output, Exit };

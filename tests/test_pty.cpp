@@ -63,6 +63,20 @@ void run_vt_buffer_tests() {
   CHECK_EQ(styled_snapshot.visible[1], "  X");
   CHECK_EQ(styled_snapshot.cursor_row, 1);
   CHECK_EQ(styled_snapshot.cursor_column, 3);
+  CHECK(!styled_snapshot.styled_visible.empty());
+  bool saw_red = false;
+  bool saw_cursor = false;
+  for (const auto& row : styled_snapshot.styled_visible) {
+    for (const auto& run : row) {
+      if (!run.style.fg_default && run.style.fg_r == 197 &&
+          run.style.fg_g == 15 && run.style.fg_b == 31) {
+        saw_red = true;
+      }
+      if (run.cursor) saw_cursor = true;
+    }
+  }
+  CHECK(saw_red);
+  CHECK(saw_cursor);
 
   VtBuffer erased(10, 2);
   erased.feed("abcdef\r\n");

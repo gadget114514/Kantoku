@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(KANTOKU_ENABLE_PTY "Build the optional kantoku_pty module" OFF)
+option(KANTOKU_ENABLE_PTY "Build the optional kantoku_pty module" ON)
 
 # The Windows installer packages release binaries. Linking the MSVC runtime
 # statically keeps that payload self-contained (no VC++ Redistributable

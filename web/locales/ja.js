@@ -84,7 +84,7 @@ export default {
   "docs.copied": "Markdown をコピーしました",
   "docs.copyFailed": "Markdown のコピーに失敗しました",
   "right.tab.pty": "PTY",
-  "right.tab.pty.title": "統合ターミナル (PTY) を表示",
+  "right.tab.pty.title": "ワークスペースの統合ターミナル (PTY) を表示",
   "right.collapse.title": "右ペインを折りたたむ",
   "right.expand.title": "右ペインを展開する",
 

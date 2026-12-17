@@ -2717,9 +2717,34 @@ pre.json {
   tab-size: 4;
 }
 
+.pty-run {
+  white-space: pre;
+}
+
+.pty-bold {
+  font-weight: 700;
+}
+
+.pty-dim {
+  opacity: 0.6;
+}
+
+.pty-italic {
+  font-style: italic;
+}
+
+.pty-underline {
+  text-decoration: underline;
+}
+
+.pty-strike {
+  text-decoration: line-through;
+}
+
 .pty-cursor {
   background: var(--ok);
   color: #05070a;
+  text-decoration: none;
 }
 
 .pty-empty {
