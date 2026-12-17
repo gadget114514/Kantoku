@@ -390,19 +390,30 @@ test("graph edges route around node boxes instead of crossing them", () => {
   assert.match(direct.path, /\bC\b/);
   assert.equal(direct.path.startsWith("M "), true);
 
-  // Long connections keep the original direct cubic Bezier algorithm.
-  const longDetour = edgeGeometry(source, target, nodes);
-  assert.equal(longDetour.path, "M 186 58 C 306 58, 306 186, 426 186");
+  // When the routed detour is long relative to the straight port-to-port
+  // distance, fall back to the original direct cubic Bezier algorithm.
+  const longTarget = { id: "c", x: 14, y: 150 };
+  const longDetour = edgeGeometry(source, longTarget, [source, longTarget]);
+  assert.equal(longDetour.path, "M 186 58 C 212 58, 212 174, 14 174");
   assert.equal((longDetour.path.match(/\bC\b/g) || []).length, 1);
   assert.equal(longDetour.path.includes(" L "), false);
 
-  // Short obstructed connections (same column) still route around node boxes.
-  const shortTarget = { id: "c", x: 14, y: 150 };
+  // Short obstructed connections with an acceptable detour ratio still route
+  // around node boxes instead of crossing them.
+  const shortTarget = { id: "d", x: 14, y: 98 };
   const shortDetour = edgeGeometry(source, shortTarget, [source, shortTarget]);
   assert.match(shortDetour.path, /\bC\b/);
   assert.equal(shortDetour.path.includes(" L "), true);
   for (const node of [source, shortTarget]) {
     assert.equal(segmentsCrossNodeInterior(shortDetour.points, node), false);
+  }
+
+  // A two-column gap has a low detour ratio and stays on the obstacle-avoiding
+  // route.
+  const routed = edgeGeometry(source, target, nodes);
+  assert.equal(routed.path.includes(" L "), true);
+  for (const node of nodes) {
+    assert.equal(segmentsCrossNodeInterior(routed.points, node), false);
   }
 });
 

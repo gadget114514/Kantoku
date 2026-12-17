@@ -679,13 +679,25 @@ function svgPathFromPoints(points, radius = 14) {
   return d;
 }
 
-const LONG_EDGE_DISTANCE = 300;
+const MAX_ROUTE_DETOUR_RATIO = 1.5;
+
+function polylineLength(points) {
+  let total = 0;
+  for (let index = 1; index < (points || []).length; index += 1) {
+    total += Math.hypot(
+      points[index].x - points[index - 1].x,
+      points[index].y - points[index - 1].y,
+    );
+  }
+  return total;
+}
 
 // Returns both the SVG path and a polyline representation for hit testing /
 // labels. Forward/adjacent connections use a direct cubic Bezier when it stays
-// clear of all node boxes. Long-distance connections always use the original
-// direct cubic Bezier algorithm; short obstructed connections fall back to an
-// A* route drawn as rounded cubic Bezier segments around obstacles.
+// clear of all node boxes. If an obstacle-avoiding route becomes long relative
+// to the straight-line distance between the ports, use the original direct
+// cubic Bezier algorithm; otherwise draw the A* route with rounded cubic
+// Bezier segments.
 export function edgeGeometry(from, to, obstacles = []) {
   if (
     !from ||
@@ -699,16 +711,28 @@ export function edgeGeometry(from, to, obstacles = []) {
   }
   if (from !== to) {
     const direct = directBezierSpec(from, to);
-    const distance = Math.hypot(to.x - from.x, to.y - from.y);
+    if (directBezierClear(direct, from, to, obstacles)) {
+      return {
+        points: sampleBezier(direct, 32),
+        path: directBezierPath(direct),
+      };
+    }
+    const points = routeEdgePoints(from, to, obstacles);
+    const straightDistance = Math.hypot(
+      direct.p3.x - direct.p0.x,
+      direct.p3.y - direct.p0.y,
+    );
+    const routeLength = polylineLength(points);
     if (
-      distance > LONG_EDGE_DISTANCE ||
-      directBezierClear(direct, from, to, obstacles)
+      straightDistance > 0 &&
+      routeLength > straightDistance * MAX_ROUTE_DETOUR_RATIO
     ) {
       return {
         points: sampleBezier(direct, 32),
         path: directBezierPath(direct),
       };
     }
+    return { points, path: svgPathFromPoints(points) };
   }
   const points = routeEdgePoints(from, to, obstacles);
   return { points, path: svgPathFromPoints(points) };
