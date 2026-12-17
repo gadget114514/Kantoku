@@ -268,6 +268,7 @@ button:disabled {
   color: var(--muted);
   font-family: var(--mono);
   font-size: 10px;
+  white-space: nowrap;
 }
 
 .context-value.over {
@@ -2402,6 +2403,61 @@ pre.json {
 
 .triage-action {
   font-size: 10px;
+}
+
+.context-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.context-card-head {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.context-card-label {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.context-card-value {
+  flex: none;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.context-card-value.over {
+  color: var(--bad);
+  font-weight: 600;
+}
+
+.context-card-bar {
+  height: 8px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--panel-3);
+}
+
+.context-card-fill {
+  display: block;
+  width: var(--ratio, 0%);
+  height: 100%;
+  border-radius: 4px;
+  background: linear-gradient(90deg, var(--ok), var(--warn));
+  transition: width 0.25s ease;
+}
+
+.context-card-fill.hot {
+  background: linear-gradient(90deg, var(--warn), var(--bad));
 }
 
 .usage-grid {

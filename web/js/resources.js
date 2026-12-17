@@ -150,6 +150,7 @@ export class ResourcesView {
       memoryHits = [],
       skills = [],
       sessionProgress = null,
+      context = null,
     } = state;
 
     this.container.replaceChildren();
@@ -158,6 +159,7 @@ export class ResourcesView {
     );
     this.container.append(this.renderMcp(mcp));
     this.container.append(this.renderSkills(skills));
+    this.container.append(this.renderContext(context));
     this.container.append(this.renderUsage(usage));
     this.container.append(this.renderLogs(activeSession, workspace));
     this.container.append(this.renderFiles(activeSession, tasks, workspace));
@@ -365,6 +367,43 @@ export class ResourcesView {
       );
     }
     return section(t("resources.section.mcp", "MCP SERVERS"), servers.length, body, { className: "mcp" });
+  }
+
+  renderContext(context) {
+    const used = Number(context?.used) || 0;
+    const max = Number(context?.max) || 0;
+    const ratio = max > 0 ? percent(used, max) : 0;
+    const over = Boolean(context?.over) || (max > 0 && used > max);
+    const maxLabel = formatTokens(max).replace(/\.0(?=[kMB]?$)/, "");
+    const valueText = `${formatTokens(used)} / ${maxLabel} (${ratio}%)`;
+    const fill = h("span", {
+      class: `context-card-fill${ratio >= 90 || over ? " hot" : ""}`,
+    });
+    fill.style.setProperty("--ratio", `${ratio}%`);
+    const body = h(
+      "div",
+      { class: "context-card" },
+      h(
+        "div",
+        { class: "context-card-head" },
+        h("span", {
+          class: "context-card-label",
+          text: t(
+            "resources.context.scope",
+            "Active session usage / limit",
+          ),
+        }),
+        h("span", {
+          class: `context-card-value${over ? " over" : ""}`,
+          text: valueText,
+          title: valueText,
+        }),
+      ),
+      h("div", { class: "context-card-bar" }, fill),
+    );
+    return section(t("resources.section.context", "CONTEXT"), null, body, {
+      className: "context",
+    });
   }
 
   renderUsage(usage) {

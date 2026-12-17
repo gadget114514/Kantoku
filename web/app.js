@@ -1660,6 +1660,33 @@ function sessionMetaSummary() {
 // Prompt tokens of one usage record approximate the current context size.
 // OpenAI-compatible providers report prompt_tokens including cached tokens,
 // while Anthropic reports cached tokens separately.
+function formatContextMax(value) {
+  return formatTokens(value).replace(/\.0(?=[kMB]?$)/, "");
+}
+
+function currentContextUsage() {
+  const activeUsage = state.activeSession?.usage || null;
+  const trackedContext =
+    state.activeContextTokens != null && state.activeContextTokens !== ""
+      ? Number(state.activeContextTokens) || 0
+      : null;
+  const totals = state.usage?.totals || null;
+  const used =
+    trackedContext != null
+      ? trackedContext
+      : activeUsage
+        ? Number(activeUsage.totalTokens) || 0
+        : contextUsed(totals);
+  const max = CONTEXT_WINDOW_TOKENS;
+  return {
+    used,
+    max,
+    ratio: percent(used, max),
+    remaining: Math.max(0, max - used),
+    over: used > max,
+  };
+}
+
 function usageContextTokens(usage = {}) {
   if (!usage || typeof usage !== "object") return 0;
   const input = Number(usage.input ?? usage.inputTokens ?? 0) || 0;
@@ -1803,28 +1830,19 @@ function renderHeader() {
     ? `Supervisor + Workers: ${formatTokens(totals.totalTokens)} tokens · cache ${cacheRate(totals)}% · ${formatCost(totals.cost)}${breakdown ? `\n${breakdown}` : ""}`
     : "Token usage";
 
-  // Context remaining is about the open session, not the whole Workspace.
-  const activeUsage = state.activeSession?.usage || null;
-  const trackedContext =
-    state.activeContextTokens != null && state.activeContextTokens !== ""
-      ? Number(state.activeContextTokens) || 0
-      : null;
-  const used =
-    trackedContext != null
-      ? trackedContext
-      : activeUsage
-        ? Number(activeUsage.totalTokens) || 0
-        : contextUsed(totals);
-  const ratio = percent(used, CONTEXT_WINDOW_TOKENS);
-  const remaining = Math.max(0, CONTEXT_WINDOW_TOKENS - used);
-  $("context-fill").style.setProperty("--ratio", `${ratio}%`);
-  $("context-fill").classList.toggle("hot", ratio >= 90);
-  const overContext = used > CONTEXT_WINDOW_TOKENS;
-  $("context-value").textContent = overContext
-    ? `${formatTokens(used)}/${formatTokens(CONTEXT_WINDOW_TOKENS)}`
-    : `${formatTokens(remaining)} left`;
-  $("context-value").classList.toggle("over", overContext);
-  $("context-bar").title = `Context: ${formatTokens(used)} used of ${formatTokens(CONTEXT_WINDOW_TOKENS)} (${ratio}%)`;
+  // Context usage is about the open session, not the whole Workspace.
+  const context = currentContextUsage();
+  $("context-fill").style.setProperty("--ratio", `${context.ratio}%`);
+  $("context-fill").classList.toggle("hot", context.ratio >= 90);
+  $("context-value").textContent = `${formatTokens(context.used)} / ${formatContextMax(context.max)}`;
+  $("context-value").classList.toggle("over", context.over);
+  $("context-bar").title = t(
+    "topbar.context.valueTitle",
+    "Context usage: {used} / {max} ({ratio}%)",
+  )
+    .replace("{used}", formatTokens(context.used))
+    .replace("{max}", formatContextMax(context.max))
+    .replace("{ratio}", String(context.ratio));
 
   const totalsTree = state.leftTree?.totals || { attention: 0, unread: 0 };
   const attentionChip = $("attention-chip");
@@ -2141,6 +2159,7 @@ function renderResources() {
     memoryHits: state.memoryHits || [],
     skills: state.skills || [],
     sessionProgress: sessionProgressBySession,
+    context: currentContextUsage(),
   });
 }
 
