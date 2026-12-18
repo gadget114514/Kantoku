@@ -1,6 +1,6 @@
 # Kantoku v0.0.6 リリースノート
 
-> このリリースは初回 v0.0.6 を置き換えたビルドです。フォローアップキューの個別キャンセル、`.dll` / `.exe` / スクリプト対応のツールプラグイン機構に加え、Plan モードの書き込み制限を変更しています。
+> このリリースは初回 v0.0.6 を置き換えたビルドです。フォローアップキューの個別キャンセル、`.dll` / `.exe` / スクリプト対応のツールプラグイン機構、Plan / Readonly モードの読み取り専用コマンドホワイトリスト、`suggest` ツール改名、Sessions バッジの総数表示を含みます。
 
 ## ハイライト
 - **危険なコマンドを chat のカードから承認・実行できるように**
@@ -27,7 +27,7 @@
 - 追加 RPC: `session.command.decide`、イベント: `command.decided`、`agent.command_suggestion` の `requiresApproval` フィールド。
 
 ### AI 推薦コマンドの実行
-- 組み込みツール **`suggest_command`** を追加しました（coding / design ハーネスで利用可能）。
+- 組み込みツール **`suggest`** を追加しました（coding / design ハーネスで利用可能）。
   - 引数: `command`（必須）、`reason`、`workdir`
   - コマンドを実行せず、ユーザー向けのコマンド提案カードを chat に表示します。
 - AI が推薦したコマンドは **実行** / **コピー** ボタンで操作でき、**実行** は `session.command.run` を通じてワークスペース上で実行し、終了コードと出力をカード内に表示します。
@@ -46,6 +46,20 @@
 - Plan モードでは `write` / `edit` を含むファイル書き込みツール（`writesFiles`）を無効化し、`doc` フォルダ等の書き込み許可例外と `planDir` による書き込み先指定を廃止しました。
 - 代わりに `session` ツール（`allow_in_plan`）は Plan モードでも利用でき、出力ポートへの `publish`（`session` コマンド）は引き続き可能です。`readonly` モードでは従来どおり `session` も無効です。
 
+### Plan / Readonly モードの調査ツールとコマンドホワイトリスト
+- **Plan モード** で `bash` を調査に使えるようにし、読み取り専用コマンドのホワイトリスト（`ls` / `cat` / `rg` / `grep` / `find` / `head` / `tail` / `wc` / `git status`・`log`・`diff` など）に含まれるコマンドだけ実行を許可しました。リダイレクト（`>`）、削除・ビルド・インストール・未知コマンドは `permission_denied` で拒否します。`write` / `edit` などのファイル書き込みツールは引き続き利用できません。
+- Plan モードの MCP は `readOnlyHint` 付きの展開ツールと `mcp action="list"` のみ許可し、サーバーの有効化・登録などの状態変更は拒否します。
+- **Readonly モード** は `read` / `progress` / `suggest` / `bash`（読み取り専用コマンドホワイトリストのみ）の 4 ツールに限定しました。`session` / `mcp` / `memory` / プラグインなどは除外されます（`allowInReadonly` は非書き込みツールのみ有効で、`writesFiles: true` は常に除去）。
+- **`allowInPlan: true` を付けたプラグインツールは `writesFiles: true` でも Plan モードに残り**、プラグイン側が `context.allowedWriteDirs` / `deniedDirs` の範囲でフォルダ・ファイルを作成できます。コアの `write` / `edit` は `allowInPlan` を持たないため Plan では利用できません。
+- `ToolContext` に `read_only_shell`、`ToolDefinition` に `allow_in_readonly` を追加し、モード制御を汎用化しました。
+
+### ツール名 `suggest_command` → `suggest`
+- 組み込みツール `suggest_command` を **`suggest`** に改名しました。ハーネスの allow リスト・ツール説明・AgentLoop の特別処理・チャットカード・ドキュメントを更新しています（フロントのカード表示は旧 `suggest_command` も後方互換で認識）。
+
+### Sessions タブのバッジをセッション総数に変更
+- 左ペイン Sessions タブのバッジが「要対応 + 未読」件数ではなく、**セッション総数**（`totals.sessions`）を表示するようにしました。
+- ツールチップに「セッション N 件 · 要対応 X 件 · 未読 Y 件」を表示します（日本語 / 英語 / スペイン語）。
+
 ### セッショングラフのポート値アイコン
 - 出力ポートに公開値がある、または入力ポートに受信データがあるセッションノードに **◈** アイコンを表示するようにしました。
 - アイコンのツールチップとノード詳細に「ポートに値あり（入力 x / 出力 y）」を表示し、グラフ凡例にも `◈ = ポートに値あり` を追加しました。
@@ -62,7 +76,7 @@
 - テストを追加: `kantoku_plugin_tests`（フォルダ検索、DLL ABI 呼び出し、ホストサービス、`.exe` / スクリプト実行、優先順位・衝突・エラー処理、実行時トグル、モード別ツール制御）、`kantoku_test_plugin` DLL。
 
 ## テスト
-- Node GUI テスト: 36 / 36 パス
+- Node GUI テスト: 38 / 38 パス
 - CTest: 20 / 20 スイートパス
 
 ## インストール

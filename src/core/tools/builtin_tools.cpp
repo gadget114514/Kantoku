@@ -13,6 +13,7 @@
 #include "core/exec/process.h"
 #include "core/exec/projection.h"
 #include "core/exec/text.h"
+#include "core/supervisor/boundary_guard.h"
 #include "platform/platform.h"
 
 #if defined(_WIN32)
@@ -466,6 +467,18 @@ ToolResult bash_tool(const nlohmann::json& arguments,
         "bash command mentions the private secrets folder",
         "permission_denied");
   }
+  if (context.read_only_shell) {
+    std::string reason;
+    if (!kantoku::supervisor::is_read_only_command(command, &reason)) {
+      return ToolResult::failure(
+          "readonly/plan mode allows only whitelisted read-only bash commands: " +
+              (reason.empty() ? "command is not in the read-only whitelist"
+                              : reason),
+          "permission_denied",
+          {"use read-only inspection commands (ls, cat, rg, git status/diff)",
+           "or switch to build mode for change commands"});
+    }
+  }
 
   std::filesystem::path workspace = context.workspace;
   if (workspace.empty()) {
@@ -767,6 +780,7 @@ std::vector<ToolDefinition> make_builtin_tools(
       "Read a text file inside the workspace using an explicit line range. "
       "The number of returned lines is capped; use start_line/end_line to page.";
   read.parameters = read_parameters();
+  read.allow_in_readonly = true;
   read.handler = [options](const nlohmann::json& arguments,
                            const ToolContext& context) {
     return read_tool(arguments, context, options);
@@ -780,6 +794,8 @@ std::vector<ToolDefinition> make_builtin_tools(
       "stdout, and stderr.";
   bash.parameters = bash_parameters();
   bash.side_effects = true;
+  bash.allow_in_plan = true;
+  bash.allow_in_readonly = true;
   bash.handler = [](const nlohmann::json& arguments,
                     const ToolContext& context) {
     return bash_tool(arguments, context);
@@ -821,6 +837,7 @@ std::vector<ToolDefinition> make_builtin_tools(
       "action='update_step' when a step starts, finishes or becomes blocked. "
       "Keep intent/reasons concise and do not include hidden chain-of-thought.";
   progress.parameters = progress_parameters();
+  progress.allow_in_readonly = true;
   progress.handler = [](const nlohmann::json& arguments,
                         const ToolContext&) {
     return progress_tool(arguments);
@@ -828,24 +845,24 @@ std::vector<ToolDefinition> make_builtin_tools(
   tools.push_back(std::move(progress));
 
   ToolDefinition suggest;
-  suggest.name = "suggest_command";
+  suggest.name = "suggest";
   suggest.description =
       "Recommend a shell command for the user to run from a chat card with "
       "Run and Copy buttons. This does not execute the command. Use it when "
       "you want the user to execute a command themselves instead of running "
       "it with bash.";
   suggest.parameters = suggest_command_parameters();
+  suggest.allow_in_readonly = true;
   suggest.handler = [](const nlohmann::json& arguments,
                        const ToolContext&) {
     const std::string command = read_json_string(arguments, "command");
     if (command.empty()) {
       return ToolResult::failure(
-          "suggest_command requires a non-empty 'command'",
+          "suggest requires a non-empty 'command'",
           "invalid_arguments");
     }
     return ToolResult::failure(
-        "suggest_command is handled by the agent loop and cannot be invoked "
-        "directly",
+        "suggest is handled by the agent loop and cannot be invoked directly",
         "unsupported");
   };
   tools.push_back(std::move(suggest));

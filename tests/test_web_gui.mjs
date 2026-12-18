@@ -1377,4 +1377,8 @@ test("session status dots follow Claude Code semantics", () => {
   });
   assert.equal(group.attentionCount, 1);
   assert.equal(group.unreadCount, 1);
+  // The Sessions tab badge shows the total number of sessions.
+  assert.equal(tree.totals.sessions, 4);
+  assert.equal(tree.totals.attention, 1);
+  assert.equal(tree.totals.unread, 1);
 });

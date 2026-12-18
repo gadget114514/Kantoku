@@ -472,6 +472,7 @@ export default {
   "chat.streamStatus.cancelled": "cancelled",
   "chat.streamStatus.error": "error",
   "chat.streamStatus.interrupted": "interrupted",
+  "sessions.badge.title": "{sessions} sessions · {attention} attention · {unread} unread",
   "sessions.status.approval": "Waiting for approval",
   "sessions.status.attention": "Needs attention",
   "sessions.status.unread": "Unread output",

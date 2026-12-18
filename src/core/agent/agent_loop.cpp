@@ -682,6 +682,8 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
           tool_context.allowed_read_dirs = options_.allowed_read_dirs;
           tool_context.allowed_write_dirs = options_.allowed_write_dirs;
           tool_context.denied_dirs = options_.denied_dirs;
+          tool_context.plan_mode = options_.plan_mode;
+          tool_context.read_only_shell = options_.read_only_shell;
           // Always deny the private secrets folder, even when the caller (CLI,
           // RPC without a harness, TUI) did not list it.
           platform::append_private_dir_deny(&tool_context.denied_dirs);
@@ -721,11 +723,11 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
           tool_result = tools::ToolResult::failure(
               "tool arguments must be a JSON object: " + call.arguments,
               "invalid_arguments");
-        } else if (call.name == "suggest_command") {
+        } else if (call.name == "suggest") {
           const std::string command = json_string(arguments, "command");
           if (command.empty()) {
             tool_result = tools::ToolResult::failure(
-                "suggest_command requires a non-empty 'command'",
+                "suggest requires a non-empty 'command'",
                 "invalid_arguments");
           } else if (platform::text_mentions_private_dir(command)) {
             tool_result = tools::ToolResult::failure(

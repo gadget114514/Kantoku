@@ -214,7 +214,7 @@ Task JSON は設計書 6.2 節の形式（`id`, `projectId`, `parentId`, `title`
 | `agent.text_delta` | `runId`, `sessionId`, `text` |
 | `agent.tool_call` | `runId`, `sessionId`, `tool`, `arguments` |
 | `agent.tool_result` | `runId`, `sessionId`, `tool`, `detail`, `text` |
-| `agent.command_suggestion` | `runId`, `sessionId`, `suggestionId`, `command`, `cwd`, `reason`, `tool`, `requiresApproval`。危険な `bash` コマンドは `requiresApproval:true` で承認カードを表示し、`suggest_command` ツールによる推薦コマンドは `requiresApproval:false` の実行／コピーカードを表示する。 |
+| `agent.command_suggestion` | `runId`, `sessionId`, `suggestionId`, `command`, `cwd`, `reason`, `tool`, `requiresApproval`。危険な `bash` コマンドは `requiresApproval:true` で承認カードを表示し、`suggest` ツールによる推薦コマンドは `requiresApproval:false` の実行／コピーカードを表示する。 |
 | `agent.notice` | `runId`, `sessionId`, `name`, `detail`, `text`。`name:"follow_up"` の場合は消費したキュー項目の `followUpId` を含む。 |
 | `agent.compaction` | `runId`, `sessionId`, `summary`, `tokensBefore`, `tokensAfter`, `text` |
 | `agent.usage` | `runId`, `sessionId`, `usage`（`inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `totalTokens`） |

@@ -1250,8 +1250,8 @@ void test_agent_always_allowed_dangerous_command_runs() {
            std::size_t{0});
 }
 
-void test_agent_suggest_command_tool() {
-  const auto dir = unique_dir("suggest_command");
+void test_agent_suggest_tool() {
+  const auto dir = unique_dir("suggest");
   const auto workspace = dir / "workspace";
   const auto data_dir = dir / ".kantoku";
   std::filesystem::create_directories(workspace);
@@ -1260,7 +1260,7 @@ void test_agent_suggest_command_tool() {
   auto provider = std::make_shared<MockProvider>();
   ToolCall call;
   call.id = "call_suggest";
-  call.name = "suggest_command";
+  call.name = "suggest";
   call.arguments =
       nlohmann::json{{"command", "npm run build"},
                      {"reason", "build the project"}}
@@ -1272,7 +1272,7 @@ void test_agent_suggest_command_tool() {
   BuiltinToolOptions tool_options;
   tool_options.skills_dir = data_dir / "skills";
   kantoku::tools::register_builtin_tools(registry, tool_options);
-  CHECK(registry.find("suggest_command") != nullptr);
+  CHECK(registry.find("suggest") != nullptr);
 
   AgentConfig config = make_config();
   Session session = make_session(data_dir, workspace);
@@ -1291,7 +1291,7 @@ void test_agent_suggest_command_tool() {
   for (const auto& event : events) {
     if (event.type != AgentEventType::CommandSuggestion) continue;
     saw_event = true;
-    CHECK_EQ(event.name, std::string("suggest_command"));
+    CHECK_EQ(event.name, std::string("suggest"));
     CHECK_EQ(event.command, std::string("npm run build"));
     CHECK_EQ(event.reason, std::string("build the project"));
     CHECK(!event.requires_approval);
@@ -1305,7 +1305,7 @@ void test_agent_suggest_command_tool() {
     CHECK_EQ(entry.value.value("command", std::string()),
              std::string("npm run build"));
     CHECK_EQ(entry.value.value("tool", std::string()),
-             std::string("suggest_command"));
+             std::string("suggest"));
     CHECK(!entry.value.value("requiresApproval", false));
   }
   CHECK(saw_entry);
@@ -1859,7 +1859,7 @@ int run_agent_tests() {
   test_agent_dangerous_command_becomes_suggestion();
   test_agent_dangerous_command_approval_flow();
   test_agent_always_allowed_dangerous_command_runs();
-  test_agent_suggest_command_tool();
+  test_agent_suggest_tool();
   test_agent_safe_command_runs_automatically();
   test_agent_tool_result_truncation_keeps_utf8();
   test_agent_textual_tool_call_fallback();

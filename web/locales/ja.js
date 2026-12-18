@@ -472,6 +472,7 @@ export default {
   "chat.streamStatus.cancelled": "キャンセル",
   "chat.streamStatus.error": "エラー",
   "chat.streamStatus.interrupted": "中断",
+  "sessions.badge.title": "セッション {sessions} 件 · 要対応 {attention} 件 · 未読 {unread} 件",
   "sessions.status.approval": "承認待ち（確認待ち）",
   "sessions.status.attention": "要対応",
   "sessions.status.unread": "未読出力",

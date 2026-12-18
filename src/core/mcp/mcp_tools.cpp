@@ -27,6 +27,8 @@ tools::ToolDefinition make_expanded_tool(McpManager& manager,
                               : json{{"type", "object"},
                                      {"additionalProperties", true}};
   definition.side_effects = true;
+  // MCP tools annotated readOnlyHint may be used for Plan-mode investigation.
+  definition.allow_in_plan = exposed.info.read_only;
 
   const std::string server = exposed.server();
   const std::string tool = exposed.name();
@@ -224,6 +226,9 @@ tools::ToolDefinition make_mcp_unified_tool(McpManager& manager,
       "Manage MCP servers with subcommands: action='list' | 'enable' | "
       "'disable' | 'register'.";
   definition.side_effects = true;
+  // Plan mode keeps `mcp action='list'` for discovery; other actions are
+  // rejected at invocation time.
+  definition.allow_in_plan = true;
   definition.parameters = {
       {"type", "object"},
       {"properties",
@@ -275,6 +280,12 @@ tools::ToolDefinition make_mcp_unified_tool(McpManager& manager,
                          {"toolCount", s.tool_count}});
       }
       return tools::ToolResult::success(items.dump());
+    }
+    if (ctx.plan_mode) {
+      return tools::ToolResult::failure(
+          "plan mode allows only mcp action='list' (server state cannot be "
+          "changed while planning)",
+          "permission_denied");
     }
     if (action == "register") {
       return register_tool.handler(arguments, ctx);

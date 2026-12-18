@@ -134,7 +134,8 @@ plugins/
 | `parameters` | 任意 | JSON Schema オブジェクト（OpenAI/Anthropic の tools スキーマ）。 |
 | `writesFiles` / `writes_files` | 任意 | `true` の場合はファイル書き込みを伴うツールとして扱われ、`readonly` モードや書き込み禁止時に除去されます（既定 `false`）。 |
 | `sideEffects` / `side_effects` | 任意 | `true` の場合は副作用ツールとして扱われ、`readonly` と `plan` モードで除去されます。既定値は安全側の `true` です。読み取り専用 API などは明示的に `false` にしてください。 |
-| `allowInPlan` / `allow_in_plan` | 任意 | `true` の場合は `sideEffects: true` でも `plan` モードで残します（`readonly` では引き続き除去）。ファイル書き込みツール（`writesFiles: true`）は `allowInPlan` に関係なく `plan` モードで除去されます。組み込みの `session` ツールは `true` で、`plan` モードでも `publish`（出力ポート書き込み）ができます。 |
+| `allowInPlan` / `allow_in_plan` | 任意 | `true` の場合は `sideEffects: true` や `writesFiles: true` のツールでも `plan` モードに残します（`readonly` では引き続き除去）。ファイル／フォルダを作成するプラグインツールは `writesFiles: true` と `allowInPlan: true` を指定し、`context` の `allowedWriteDirs` / `deniedDirs` に従って書き込んでください。組み込みの `write` / `edit` は `allowInPlan` を持たないため `plan` では利用できません。組み込みの `session` は `true` で、`plan` モードでも `publish`（出力ポート書き込み）ができます。 |
+| `allowInReadonly` / `allow_in_readonly` | 任意 | `true` の場合は `readonly` モードの明示許可リストに残します（既定 `false`）。ただし `writesFiles: true` のツールは `readonly` では常に除去されます。組み込みでは `read` / `progress` / `suggest` / `bash`（読み取り専用コマンドホワイトリスト適用）が `true` です。 |
 
 ### 変数展開
 
@@ -281,4 +282,4 @@ DLL プラグインと同じ形式（`{ "ok": true, "content": "..." }` / `{ "ok
 
 - DLL プラグインはホストプロセス内で任意コードを実行します。`.exe` / スクリプトプラグインはユーザー権限でサブプロセスを起動します。信頼できるプラグインだけを配置してください。
 - プラグイン読み込み時の問題（JSON 不正、entry 不在、DLL ロード失敗、ABI 不一致、ツール名衝突など）は警告として GUI ではログ（`kantoku-gui.log`）、CLI では標準エラーへ出力され、そのプラグイン／ツールはスキップされます。
-- `writesFiles` / `sideEffects` により、`readonly` モードでは該当ツールが、`plan` モードでは書き込みツールと `sideEffects` ツール（`allowInPlan: true` を除く）が実行候補から除去されます。プロセス型プラグインは既定で `sideEffects: true` です。`plan` モードではファイル書き込みはできず、`session` ツールによるポート書き込みのみ許可されます。
+- `writesFiles` / `sideEffects` により、`readonly` モードでは `allowInReadonly` の付いた非書き込みツールのみが残り、`plan` モードでは書き込み・副作用ツールが `allowInPlan: true` の明示オプトインがない限り除去されます。プロセス型プラグインは既定で `sideEffects: true` です。`plan` モードではコアの `write` / `edit` は使えませんが、`allowInPlan: true` を付けたプラグインツールは `context` の書き込み許可フォルダ範囲でフォルダ／ファイルを作成できます。組み込みでは `session` のポート書き込みと `bash` の読み取り専用コマンドホワイトリスト（`ls`, `cat`, `rg`, `git status/diff` など）が許可されます。`readonly` モードでは `read` / `progress` / `suggest` / `bash`（読み取り専用コマンドのみ）だけが使えます。

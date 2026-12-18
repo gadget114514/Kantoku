@@ -2526,11 +2526,22 @@ async function openFilePreview(path) {
 }
 
 function renderBadges() {
-  const totals = state.leftTree?.totals || { attention: 0, unread: 0 };
+  const totals = state.leftTree?.totals || {
+    sessions: 0,
+    attention: 0,
+    unread: 0,
+  };
   const sessionBadge = $("sessions-badge");
-  const count = totals.attention + totals.unread;
+  const count = Number(totals.sessions) || 0;
   sessionBadge.textContent = count ? String(count) : "";
   sessionBadge.hidden = count === 0;
+  sessionBadge.title = t(
+    "sessions.badge.title",
+    "{sessions} sessions · {attention} attention · {unread} unread",
+  )
+    .replace("{sessions}", String(count))
+    .replace("{attention}", String(Number(totals.attention) || 0))
+    .replace("{unread}", String(Number(totals.unread) || 0));
   sessionBadge.classList.toggle("attention", totals.attention > 0);
 
   const open = state.taskSummary?.open ?? state.taskForest?.summary?.open ?? 0;

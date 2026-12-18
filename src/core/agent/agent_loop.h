@@ -33,6 +33,10 @@ struct AgentRunOptions {
   std::vector<std::filesystem::path> allowed_read_dirs;
   std::vector<std::filesystem::path> allowed_write_dirs;
   std::vector<std::filesystem::path> denied_dirs;
+  // Propagated to ToolContext for tools that enforce mode restrictions at
+  // invocation time (Plan/Readonly bash whitelist, Plan MCP list).
+  bool plan_mode = false;
+  bool read_only_shell = false;
   std::function<bool(const std::string& tool,
                      const std::filesystem::path& target_path,
                      const std::string& reason)>

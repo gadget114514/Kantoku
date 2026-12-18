@@ -110,28 +110,30 @@ tools::ToolRegistry without_disabled_plugins(const tools::ToolRegistry& source,
   return filtered;
 }
 
-// Readonly mode: drop every tool that can modify files, spawn processes or
-// mutate host/plugin/session state.
-tools::ToolRegistry without_mutating_tools(const tools::ToolRegistry& source) {
+// Readonly mode: explicit allowlist (read, progress, suggest, bash with the
+// read-only command whitelist enforced at invocation time). File-writing
+// tools never enter readonly mode, even when allow_in_readonly is set.
+tools::ToolRegistry without_readonly_disallowed_tools(
+    const tools::ToolRegistry& source) {
   tools::ToolRegistry filtered;
   for (const auto& tool : source.tools()) {
-    if (tool_writes_files(tool) || tool_has_side_effects(tool)) {
-      continue;
+    if (tool.allow_in_readonly && !tool_writes_files(tool)) {
+      filtered.add(tool);
     }
-    filtered.add(tool);
   }
   return filtered;
 }
 
-// Plan mode: no filesystem writes (write/edit and other file-writing tools
-// are removed) and shell/side-effect tools are removed, except tools marked
-// allow_in_plan (for example `session` publish to output ports).
+// Plan mode: write/edit and other file-writing/side-effect tools are removed
+// unless the tool explicitly opts in with allow_in_plan. Core write/edit do
+// not opt in; explicitly opted-in plugin tools (for example a plan document
+// writer) may still create files/folders under their ToolContext permissions.
 tools::ToolRegistry without_plan_disallowed_tools(
     const tools::ToolRegistry& source) {
   tools::ToolRegistry filtered;
   for (const auto& tool : source.tools()) {
-    if (tool_writes_files(tool) ||
-        (tool_has_side_effects(tool) && !tool.allow_in_plan)) {
+    if (!tool.allow_in_plan &&
+        (tool_writes_files(tool) || tool_has_side_effects(tool))) {
       continue;
     }
     filtered.add(tool);
@@ -537,7 +539,7 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
     effective_config.compaction.harness_scoped = true;
   }
   if (session_mode == "readonly") {
-    run_tools = without_mutating_tools(run_tools);
+    run_tools = without_readonly_disallowed_tools(run_tools);
   } else if (session_mode == "plan") {
     run_tools = without_plan_disallowed_tools(run_tools);
   }
@@ -588,6 +590,9 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
       }
     }
   }
+  run_options.plan_mode = session_mode == "plan";
+  run_options.read_only_shell =
+      session_mode == "plan" || session_mode == "readonly";
   run_options.approve_outside_path = request.approve_outside_path;
   run_options.is_command_allowed = request.is_command_allowed;
   run_options.allow_command = request.allow_command;

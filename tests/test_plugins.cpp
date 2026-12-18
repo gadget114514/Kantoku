@@ -522,6 +522,7 @@ void test_executable_and_script_plugins() {
 class ToolCaptureProvider final : public kantoku::llm::ILlmProvider {
  public:
   std::vector<std::string> last_tool_names;
+  std::vector<kantoku::llm::ToolCall> tool_calls;
   int calls = 0;
 
   kantoku::llm::ProviderKind kind() const override {
@@ -539,6 +540,11 @@ class ToolCaptureProvider final : public kantoku::llm::ILlmProvider {
     }
     if (on_event) {
       on_event(kantoku::llm::LlmEvent::make_text("done"));
+      if (calls == 1) {
+        for (const auto& call : tool_calls) {
+          on_event(kantoku::llm::LlmEvent::make_tool_call(call));
+        }
+      }
       on_event(kantoku::llm::LlmEvent::make_done());
     }
     kantoku::llm::StreamResult result;
@@ -636,6 +642,40 @@ void test_session_tool_in_session_modes() {
     return json{{"ok", true}};
   };
   kantoku::tools::register_session_tools(registry, std::move(deps));
+  {
+    ToolDefinition plan_writer;
+    plan_writer.name = "plan_writer";
+    plan_writer.description = "Explicit plan-mode writer";
+    plan_writer.writes_files = true;
+    plan_writer.side_effects = true;
+    plan_writer.allow_in_plan = true;
+    plan_writer.handler = [](const json&, const ToolContext&) {
+      return kantoku::tools::ToolResult::success("ok");
+    };
+    registry.add(plan_writer);
+  }
+  {
+    ToolDefinition regular_writer;
+    regular_writer.name = "regular_writer";
+    regular_writer.description = "Not allowed in plan mode";
+    regular_writer.writes_files = true;
+    regular_writer.side_effects = true;
+    regular_writer.handler = [](const json&, const ToolContext&) {
+      return kantoku::tools::ToolResult::success("ok");
+    };
+    registry.add(regular_writer);
+  }
+  {
+    ToolDefinition readonly_writer;
+    readonly_writer.name = "readonly_writer";
+    readonly_writer.description = "File writer that must stay out of readonly";
+    readonly_writer.writes_files = true;
+    readonly_writer.allow_in_readonly = true;
+    readonly_writer.handler = [](const json&, const ToolContext&) {
+      return kantoku::tools::ToolResult::success("ok");
+    };
+    registry.add(readonly_writer);
+  }
 
   auto provider = std::make_shared<ToolCaptureProvider>();
   kantoku::session::Session session =
@@ -669,29 +709,145 @@ void test_session_tool_in_session_modes() {
              std::string("completed"));
   };
 
-  // Plan mode removes write/edit and shell execution, but keeps the session
-  // publish tool (allow_in_plan) for output ports.
+  // Plan mode keeps read/progress/suggest, bash (restricted by the
+  // read-only whitelist at invocation time), and the session publish tool;
+  // write/edit are removed.
   run_mode("plan");
+  CHECK(has_tool("read"));
+  CHECK(has_tool("progress"));
+  CHECK(has_tool("suggest"));
+  CHECK(has_tool("bash"));
   CHECK(has_tool("session"));
   CHECK(!has_tool("write"));
   CHECK(!has_tool("edit"));
-  CHECK(has_tool("read"));
-  CHECK(!has_tool("bash"));
+  // write-capable tools stay only when explicitly opted in with allow_in_plan.
+  CHECK(has_tool("plan_writer"));
+  CHECK(!has_tool("regular_writer"));
+  CHECK(!has_tool("readonly_writer"));
 
-  // Readonly mode removes write/edit and the session tool.
+  // Readonly mode allows exactly read, progress, suggest, and bash (read-only
+  // command whitelist); session and file writes are removed.
   run_mode("readonly");
+  CHECK(has_tool("read"));
+  CHECK(has_tool("progress"));
+  CHECK(has_tool("suggest"));
+  CHECK(has_tool("bash"));
   CHECK(!has_tool("session"));
   CHECK(!has_tool("write"));
   CHECK(!has_tool("edit"));
-  CHECK(has_tool("read"));
-  CHECK(!has_tool("bash"));
+  CHECK(!has_tool("plan_writer"));
+  CHECK(!has_tool("readonly_writer"));
 
   // Build mode exposes everything again.
   run_mode("build");
+  CHECK(has_tool("read"));
+  CHECK(has_tool("progress"));
+  CHECK(has_tool("suggest"));
+  CHECK(has_tool("bash"));
   CHECK(has_tool("session"));
   CHECK(has_tool("write"));
   CHECK(has_tool("edit"));
-  CHECK(has_tool("bash"));
+  CHECK(has_tool("plan_writer"));
+  CHECK(has_tool("regular_writer"));
+  CHECK(has_tool("readonly_writer"));
+}
+
+void test_plan_mode_bash_whitelist() {
+  const fs::path root = fresh_root("plan_bash");
+  const fs::path workspace = root / "workspace";
+  const fs::path data_dir = root / "data";
+  fs::create_directories(workspace);
+  fs::create_directories(data_dir);
+
+  ToolRegistry registry;
+  kantoku::tools::BuiltinToolOptions builtin_options;
+  builtin_options.skills_dir = data_dir / "skills";
+  kantoku::tools::register_builtin_tools(registry, builtin_options);
+
+  ToolContext context;
+  context.workspace = workspace;
+  context.data_dir = data_dir;
+  context.plan_mode = true;
+  context.read_only_shell = true;
+
+  const auto redirected = registry.invoke(
+      "bash", {{"command", "echo nope > escaped.txt"}}, context);
+  CHECK(!redirected.ok);
+  CHECK_EQ(redirected.error_class, std::string("permission_denied"));
+  CHECK(!fs::exists(workspace / "escaped.txt"));
+
+  const auto denied =
+      registry.invoke("bash", {{"command", "rm -rf tmp-data"}}, context);
+  CHECK(!denied.ok);
+  CHECK_EQ(denied.error_class, std::string("permission_denied"));
+
+  const auto allowed =
+      registry.invoke("bash", {{"command", "echo plan-ok"}}, context);
+  CHECK(allowed.ok);
+  CHECK(allowed.content.find("plan-ok") != std::string::npos);
+
+  // AgentLoop propagates plan_mode into ToolContext for tool calls.
+  auto provider = std::make_shared<ToolCaptureProvider>();
+  provider->tool_calls.push_back(
+      {"call-plan-bash", "bash",
+       json{{"command", "echo bad > escaped.txt"}}.dump()});
+  kantoku::session::Session session =
+      kantoku::session::Session::create_in(
+          data_dir, "Plan bash guard",
+          kantoku::platform::path_to_utf8(workspace));
+  const std::string session_id = session.header().id;
+
+  kantoku::rpc::SessionAgentServiceOptions options;
+  options.data_dir = data_dir;
+  options.workspace = workspace;
+  options.provider = provider;
+  options.config = kantoku::agent::default_agent_config(data_dir);
+  options.config.provider.model = "mock-model";
+  options.tools = registry;
+  kantoku::rpc::SessionAgentService service(std::move(options));
+
+  kantoku::rpc::AgentPromptRequest request;
+  request.session_id = session_id;
+  request.prompt = "investigate";
+  request.mode = "plan";
+  std::string error;
+  const json response = service.prompt(request, {}, &error);
+  CHECK(error.empty());
+  CHECK_EQ(response.value("status", std::string()), std::string("completed"));
+  CHECK_EQ(provider->calls, 2);
+  CHECK(!fs::exists(workspace / "escaped.txt"));
+
+  // The same read-only bash whitelist applies in readonly mode.
+  auto readonly_provider = std::make_shared<ToolCaptureProvider>();
+  readonly_provider->tool_calls.push_back(
+      {"call-readonly-bash", "bash",
+       json{{"command", "echo bad > escaped.txt"}}.dump()});
+  kantoku::session::Session readonly_session =
+      kantoku::session::Session::create_in(
+          data_dir, "Readonly bash guard",
+          kantoku::platform::path_to_utf8(workspace));
+  const std::string readonly_session_id = readonly_session.header().id;
+  kantoku::rpc::SessionAgentServiceOptions readonly_options;
+  readonly_options.data_dir = data_dir;
+  readonly_options.workspace = workspace;
+  readonly_options.provider = readonly_provider;
+  readonly_options.config = kantoku::agent::default_agent_config(data_dir);
+  readonly_options.config.provider.model = "mock-model";
+  readonly_options.tools = registry;
+  kantoku::rpc::SessionAgentService readonly_service(
+      std::move(readonly_options));
+  kantoku::rpc::AgentPromptRequest readonly_request;
+  readonly_request.session_id = readonly_session_id;
+  readonly_request.prompt = "readonly investigate";
+  readonly_request.mode = "readonly";
+  std::string readonly_error;
+  const json readonly_response =
+      readonly_service.prompt(readonly_request, {}, &readonly_error);
+  CHECK(readonly_error.empty());
+  CHECK_EQ(readonly_response.value("status", std::string()),
+           std::string("completed"));
+  CHECK_EQ(readonly_provider->calls, 2);
+  CHECK(!fs::exists(workspace / "escaped.txt"));
 }
 
 void test_agent_config_plugin_settings() {
@@ -735,6 +891,7 @@ int main() {
   test_executable_and_script_plugins();
   test_plugin_toggle_at_prompt_time();
   test_session_tool_in_session_modes();
+  test_plan_mode_bash_whitelist();
   test_agent_config_plugin_settings();
   const int failures = kantoku_test::failures();
   if (failures != 0) {

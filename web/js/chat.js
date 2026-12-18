@@ -2242,7 +2242,7 @@ export class ChatView {
           "chat.command.guidanceApproval",
           "This command may be destructive. Approve to let the AI run it, or deny it.",
         )
-      : tool === "suggest_command"
+      : (tool === "suggest" || tool === "suggest_command")
         ? t(
             "chat.command.guidanceRecommendation",
             "The AI recommends running this command. Use Run or Copy.",

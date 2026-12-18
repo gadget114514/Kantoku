@@ -498,11 +498,26 @@ void test_stdio_manager() {
   kantoku::mcp::register_mcp_tools(registry, manager);
   CHECK(registry.find("mcp") != nullptr);
   CHECK(registry.find("mcp__mock__echo") != nullptr);
+  CHECK(registry.find("mcp")->allow_in_plan);
+  CHECK(registry.find("mcp__mock__echo")->allow_in_plan);
   kantoku::tools::ToolContext context;
   kantoku::tools::ToolResult tool_result =
       registry.invoke("mcp__mock__echo", json{{"via", "registry"}}, context);
   CHECK(tool_result.ok);
   CHECK(tool_result.content.find("registry") != std::string::npos);
+
+  // Plan mode: read-only MCP tools and action=list work; state mutations are
+  // rejected at invocation time.
+  kantoku::tools::ToolContext plan_context = context;
+  plan_context.plan_mode = true;
+  CHECK(registry.invoke("mcp__mock__echo", json{{"via", "plan"}}, plan_context)
+            .ok);
+  CHECK(registry.invoke("mcp", json{{"action", "list"}}, plan_context).ok);
+  const kantoku::tools::ToolResult plan_blocked = registry.invoke(
+      "mcp", json{{"action", "disable"}, {"server", "mock"}}, plan_context);
+  CHECK(!plan_blocked.ok);
+  CHECK_EQ(plan_blocked.error_class, std::string("permission_denied"));
+  CHECK(manager.is_enabled("mock"));
 
   CHECK(manager.disable("mock"));
   tool_result = registry.invoke(
