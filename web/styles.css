@@ -3889,6 +3889,12 @@ button.solid.danger:hover:not(:disabled) {
   font-size: 9px;
 }
 
+.graph-node-port-icon {
+  fill: var(--warn);
+  font-size: 11px;
+  font-weight: 700;
+}
+
 .graph-edge {
   fill: none;
   stroke: var(--border-strong);

@@ -1,6 +1,6 @@
 # Kantoku v0.0.6 リリースノート
 
-> このリリースは初回 v0.0.6 を置き換えたビルドです。フォローアップキューの個別キャンセルと、`.dll` / `.exe` / スクリプト対応のツールプラグイン機構を追加しています。
+> このリリースは初回 v0.0.6 を置き換えたビルドです。フォローアップキューの個別キャンセル、`.dll` / `.exe` / スクリプト対応のツールプラグイン機構に加え、Plan モードの書き込み制限を変更しています。
 
 ## ハイライト
 - **危険なコマンドを chat のカードから承認・実行できるように**
@@ -42,6 +42,14 @@
 - 追加 RPC: `agent.follow_up_cancel`（`followUpId` 指定）。`agent.follow_up` は `followUpId` を返し、`agent.status` の `activeRuns[].followUps` に待機中キューを含めます。
 - **中断**（`agent.cancel`）時は待機中の全項目をキャンセル済みにしますが、一覧からは削除せず「キャンセル済み」表示で保持します（手動の × でのみ削除）。エージェントの `agent.notice`（`name: "follow_up"`）には消費した `followUpId` を付与し、消費済み項目だけを一覧から外します。
 
+### Plan モードの書き込み制限
+- Plan モードでは `write` / `edit` を含むファイル書き込みツール（`writesFiles`）を無効化し、`doc` フォルダ等の書き込み許可例外と `planDir` による書き込み先指定を廃止しました。
+- 代わりに `session` ツール（`allow_in_plan`）は Plan モードでも利用でき、出力ポートへの `publish`（`session` コマンド）は引き続き可能です。`readonly` モードでは従来どおり `session` も無効です。
+
+### セッショングラフのポート値アイコン
+- 出力ポートに公開値がある、または入力ポートに受信データがあるセッションノードに **◈** アイコンを表示するようにしました。
+- アイコンのツールチップとノード詳細に「ポートに値あり（入力 x / 出力 y）」を表示し、グラフ凡例にも `◈ = ポートに値あり` を追加しました。
+
 ### ツールプラグイン機構（.dll / .exe / スクリプト）
 - `PluginHost`（`src/core/plugins/`）がプラグインフォルダを再帰検索して `plugin.json`（プラグイン情報・ツール定義）を取得し、実装をプラグインとして登録する仕組みを追加しました。
   - 検索ルート（優先順）: `<exe-dir>/plugins/` → `<config-dir>/plugins/` → `<data-dir>/plugins/`
@@ -51,7 +59,7 @@
   - `config.json` の `plugins.<id>.enabled` でプラグイン単位に有効・無効を切り替え可能（`comfyuiEnabled` は後方互換エイリアス）
 - **ComfyUI を組み込みプラグインから共有ライブラリプラグインへ移設**しました（`src/plugins/comfyui/`）。`comfyui.dll`（POSIX では `.so` / `.dylib`）と `plugin.json` を実行ファイル隣の `plugins/comfyui/` にステージし、起動時にフォルダ検索で読み込みます。
 - 設定画面のラベルを「Enable ComfyUI plugin」系に更新し、詳細仕様を `doc/plugins.md` に追加しました。
-- テストを追加: `kantoku_plugin_tests`（フォルダ検索、DLL ABI 呼び出し、ホストサービス、`.exe` / スクリプト実行、優先順位・衝突・エラー処理、実行時トグル）、`kantoku_test_plugin` DLL。
+- テストを追加: `kantoku_plugin_tests`（フォルダ検索、DLL ABI 呼び出し、ホストサービス、`.exe` / スクリプト実行、優先順位・衝突・エラー処理、実行時トグル、モード別ツール制御）、`kantoku_test_plugin` DLL。
 
 ## テスト
 - Node GUI テスト: 36 / 36 パス

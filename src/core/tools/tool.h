@@ -65,8 +65,11 @@ struct ToolDefinition {
   // Safety metadata used by session modes:
   //   writes_files  -> removed in readonly mode (and when write is none)
   //   side_effects  -> removed in readonly and plan modes
+  //   allow_in_plan -> keeps a side-effect tool available in plan mode
+  //                    (it is still removed in readonly mode)
   bool writes_files = false;
   bool side_effects = false;
+  bool allow_in_plan = false;
 };
 
 }  // namespace kantoku::tools

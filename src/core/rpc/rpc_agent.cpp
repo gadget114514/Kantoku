@@ -123,14 +123,15 @@ tools::ToolRegistry without_mutating_tools(const tools::ToolRegistry& source) {
   return filtered;
 }
 
-// Plan mode: write/edit are still allowed but confined to the plan folder.
-// Shell execution and other side-effect tools could escape that scope, so they
-// are removed as well.
-tools::ToolRegistry without_shell_and_side_effects(
+// Plan mode: no filesystem writes (write/edit and other file-writing tools
+// are removed) and shell/side-effect tools are removed, except tools marked
+// allow_in_plan (for example `session` publish to output ports).
+tools::ToolRegistry without_plan_disallowed_tools(
     const tools::ToolRegistry& source) {
   tools::ToolRegistry filtered;
   for (const auto& tool : source.tools()) {
-    if (tool_has_side_effects(tool)) {
+    if (tool_writes_files(tool) ||
+        (tool_has_side_effects(tool) && !tool.allow_in_plan)) {
       continue;
     }
     filtered.add(tool);
@@ -538,7 +539,7 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
   if (session_mode == "readonly") {
     run_tools = without_mutating_tools(run_tools);
   } else if (session_mode == "plan") {
-    run_tools = without_shell_and_side_effects(run_tools);
+    run_tools = without_plan_disallowed_tools(run_tools);
   }
 
   agent::AgentRunOptions run_options;
@@ -591,19 +592,6 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
   run_options.is_command_allowed = request.is_command_allowed;
   run_options.allow_command = request.allow_command;
   run_options.request_command_decision = request.request_command_decision;
-  if (session_mode == "plan") {
-    std::filesystem::path plan_dir =
-        request.plan_dir.empty()
-            ? std::filesystem::path()
-            : platform::path_from_utf8(request.plan_dir);
-    if (plan_dir.empty()) {
-      plan_dir = session_workspace / "doc";
-    }
-    run_options.allowed_write_dirs = {plan_dir};
-    run_options.approve_outside_path =
-        [](const std::string&, const std::filesystem::path&,
-           const std::string&) { return false; };
-  }
   // The private secrets folder is always denied, harness or not.
   platform::append_private_dir_deny(&run_options.denied_dirs);
   if (resolved.has_value() &&

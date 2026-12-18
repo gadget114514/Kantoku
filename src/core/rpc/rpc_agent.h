@@ -43,9 +43,12 @@ struct AgentPromptRequest {
   std::string api_key_spec;
   // Resolved catalog provider overrides (from provider.list entry ids):
   // applied after the built-in provider override.
-  // Independent session mode: "build" (default), "plan" (writes only in
-  // plan_dir), or "readonly" (write/edit tools removed).
+  // Independent session mode: "build" (default), "plan" (file-writing and
+  // shell/side-effect tools removed; session publish remains available), or
+  // "readonly" (also removes session publish).
   std::string mode;
+  // Kept for protocol compatibility; ignored by the agent runtime now that
+  // plan mode no longer permits filesystem writes.
   std::string plan_dir;
   std::string provider_kind;      // "openai" | "anthropic"
   std::string provider_base_url;

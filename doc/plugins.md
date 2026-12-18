@@ -134,6 +134,7 @@ plugins/
 | `parameters` | 任意 | JSON Schema オブジェクト（OpenAI/Anthropic の tools スキーマ）。 |
 | `writesFiles` / `writes_files` | 任意 | `true` の場合はファイル書き込みを伴うツールとして扱われ、`readonly` モードや書き込み禁止時に除去されます（既定 `false`）。 |
 | `sideEffects` / `side_effects` | 任意 | `true` の場合は副作用ツールとして扱われ、`readonly` と `plan` モードで除去されます。既定値は安全側の `true` です。読み取り専用 API などは明示的に `false` にしてください。 |
+| `allowInPlan` / `allow_in_plan` | 任意 | `true` の場合は `sideEffects: true` でも `plan` モードで残します（`readonly` では引き続き除去）。ファイル書き込みツール（`writesFiles: true`）は `allowInPlan` に関係なく `plan` モードで除去されます。組み込みの `session` ツールは `true` で、`plan` モードでも `publish`（出力ポート書き込み）ができます。 |
 
 ### 変数展開
 
@@ -280,4 +281,4 @@ DLL プラグインと同じ形式（`{ "ok": true, "content": "..." }` / `{ "ok
 
 - DLL プラグインはホストプロセス内で任意コードを実行します。`.exe` / スクリプトプラグインはユーザー権限でサブプロセスを起動します。信頼できるプラグインだけを配置してください。
 - プラグイン読み込み時の問題（JSON 不正、entry 不在、DLL ロード失敗、ABI 不一致、ツール名衝突など）は警告として GUI ではログ（`kantoku-gui.log`）、CLI では標準エラーへ出力され、そのプラグイン／ツールはスキップされます。
-- `writesFiles` / `sideEffects` により、`readonly` / `plan` モードでは該当ツールが実行候補から除去されます。プロセス型プラグインは既定で `sideEffects: true` です。
+- `writesFiles` / `sideEffects` により、`readonly` モードでは該当ツールが、`plan` モードでは書き込みツールと `sideEffects` ツール（`allowInPlan: true` を除く）が実行候補から除去されます。プロセス型プラグインは既定で `sideEffects: true` です。`plan` モードではファイル書き込みはできず、`session` ツールによるポート書き込みのみ許可されます。

@@ -198,6 +198,9 @@ std::vector<ToolDefinition> make_session_tools(SessionToolDeps deps) {
       {"required", nlohmann::json::array({"action"})},
       {"additionalProperties", false}};
   session.side_effects = true;
+  // Publishing session output/ports stays available in plan mode so plans
+  // can publish their results; readonly mode still removes the tool.
+  session.allow_in_plan = true;
   SessionToolDeps handler_deps = std::move(deps);
   session.handler = [handler_deps = std::move(handler_deps)](
                         const nlohmann::json& arguments,

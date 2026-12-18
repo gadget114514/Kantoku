@@ -679,6 +679,8 @@ export default {
   "graph.meta.unread": " · sin leer",
   "graph.node.output": "salida v{version}",
   "graph.node.ports": "puertos: {in} entrada / {out} salida",
+  "graph.node.portData": "datos en puertos: {in} entrada / {out} salida",
+  "graph.legend.portData": "◈ = puerto con datos",
   "graph.edge.broken": "Arista rota",
   "graph.edge.brokenReason": "Rota: {reason}",
   "graph.aria.group": "Grafo de sesiones de {title}",

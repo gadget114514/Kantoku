@@ -14,6 +14,7 @@ import {
   latestOutput,
   layoutSessionGraph,
   nodePortOptions,
+  nodePortContents,
   normalizePortName,
   parseGraphEndpoint,
   resolveNodeDropAction,
@@ -120,6 +121,62 @@ test("parseGraphEndpoint splits session, direction and port", () => {
 test("latestOutput prefers the highest recorded version", () => {
   assert.equal(latestOutput(NODES[0]).version, 3);
   assert.equal(latestOutput(NODES[1]).version, 0);
+});
+
+test("nodePortContents detects data in input and output ports", () => {
+  assert.deepEqual(nodePortContents({}), { in: 0, out: 0, total: 0, hasAny: false });
+  assert.deepEqual(
+    nodePortContents({
+      outValues: {
+        summary: { version: 2, value: "done" },
+        empty: { version: 0, value: null },
+        blank: { version: 0, value: "  " },
+      },
+      inValues: {
+        instructions: [],
+        review: [{ fromSession: "a", port: "spec", version: 1, value: "x" }],
+      },
+    }),
+    { in: 1, out: 1, total: 2, hasAny: true },
+  );
+  // A published version counts even when its value is an empty string.
+  assert.equal(nodePortContents({ outValues: { summary: { version: 1, value: "" } } }).hasAny, true);
+});
+
+test("layoutSessionGraph marks nodes whose ports hold data", () => {
+  const nodes = [
+    {
+      sessionId: "with-data",
+      purpose: "Has data",
+      projectId: "P-1",
+      status: "active",
+      outValues: { summary: { version: 1, value: "hello" } },
+      inValues: {},
+    },
+    {
+      sessionId: "with-input",
+      purpose: "Has input",
+      projectId: "P-1",
+      status: "idle",
+      outValues: {},
+      inValues: { instructions: [{ fromSession: "with-data", port: "summary", version: 1 }] },
+    },
+    {
+      sessionId: "empty",
+      purpose: "Empty",
+      projectId: "P-1",
+      status: "idle",
+      outValues: { summary: { version: 0, value: "" } },
+      inValues: { instructions: [] },
+    },
+  ];
+  const { groups } = layoutSessionGraph({ nodes });
+  const byId = new Map(groups[0].nodes.map((node) => [node.id, node]));
+  assert.equal(byId.get("with-data").portContents.hasAny, true);
+  assert.equal(byId.get("with-data").portContents.out, 1);
+  assert.equal(byId.get("with-input").portContents.hasAny, true);
+  assert.equal(byId.get("with-input").portContents.in, 1);
+  assert.equal(byId.get("empty").portContents.hasAny, false);
 });
 
 test("layoutSessionGraph groups by project and layers children", () => {

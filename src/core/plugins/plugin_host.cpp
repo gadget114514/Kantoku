@@ -43,6 +43,7 @@ struct ToolSpec {
   json parameters = json::object({{"type", "object"}, {"properties", json::object()}});
   bool writes_files = false;
   bool side_effects = true;
+  bool allow_in_plan = false;
 };
 
 struct Manifest {
@@ -784,6 +785,10 @@ bool parse_manifest(const Path& manifest_path, const std::string& source,
         !read_bool(node, "side_effects", &tool.side_effects)) {
       return fail("tool '" + tool.name + "' sideEffects must be a boolean");
     }
+    if (!read_bool(node, "allowInPlan", &tool.allow_in_plan) ||
+        !read_bool(node, "allow_in_plan", &tool.allow_in_plan)) {
+      return fail("tool '" + tool.name + "' allowInPlan must be a boolean");
+    }
     manifest->info.tools.push_back(tool.name);
     manifest->tools.push_back(std::move(tool));
   }
@@ -1072,6 +1077,7 @@ PluginHost::PluginHost(PluginHostOptions options)
               manifest.info.enabled_by_default;
           definition.writes_files = tool_spec.writes_files;
           definition.side_effects = tool_spec.side_effects;
+          definition.allow_in_plan = tool_spec.allow_in_plan;
           const std::string tool_name = tool_spec.name;
           const std::string plugin_id = manifest.info.id;
           const Path manifest_dir = manifest.manifest_dir;
@@ -1123,6 +1129,7 @@ PluginHost::PluginHost(PluginHostOptions options)
               manifest.info.enabled_by_default;
           definition.writes_files = tool_spec.writes_files;
           definition.side_effects = tool_spec.side_effects;
+          definition.allow_in_plan = tool_spec.allow_in_plan;
           const std::string tool_name = tool_spec.name;
           auto shared_manifest = std::make_shared<Manifest>(manifest);
           auto runner = state_->runner;

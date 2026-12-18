@@ -15,6 +15,8 @@
 #include "core/plugins/plugin_host.h"
 #include "core/rpc/rpc_agent.h"
 #include "core/session/session.h"
+#include "core/tools/builtin_tools.h"
+#include "core/tools/session_tools.h"
 #include "core/tools/tool_registry.h"
 #include "platform/platform.h"
 #include "test_support.h"
@@ -618,6 +620,80 @@ void test_plugin_toggle_at_prompt_time() {
         provider->last_tool_names.end());
 }
 
+void test_session_tool_in_session_modes() {
+  const fs::path root = fresh_root("session_modes");
+  const fs::path workspace = root / "workspace";
+  const fs::path data_dir = root / "data";
+  fs::create_directories(workspace);
+  fs::create_directories(data_dir);
+
+  ToolRegistry registry;
+  kantoku::tools::BuiltinToolOptions builtin_options;
+  builtin_options.skills_dir = data_dir / "skills";
+  kantoku::tools::register_builtin_tools(registry, builtin_options);
+  kantoku::tools::SessionToolDeps deps;
+  deps.handle = [](const std::string&, const json&) {
+    return json{{"ok", true}};
+  };
+  kantoku::tools::register_session_tools(registry, std::move(deps));
+
+  auto provider = std::make_shared<ToolCaptureProvider>();
+  kantoku::session::Session session =
+      kantoku::session::Session::create_in(data_dir, "Mode session",
+                                            kantoku::platform::path_to_utf8(workspace));
+  const std::string session_id = session.header().id;
+
+  kantoku::rpc::SessionAgentServiceOptions options;
+  options.data_dir = data_dir;
+  options.workspace = workspace;
+  options.provider = provider;
+  options.config = kantoku::agent::default_agent_config(data_dir);
+  options.config.provider.model = "mock-model";
+  options.tools = registry;
+  kantoku::rpc::SessionAgentService service(std::move(options));
+
+  const auto has_tool = [&](const std::string& name) {
+    return std::find(provider->last_tool_names.begin(),
+                     provider->last_tool_names.end(),
+                     name) != provider->last_tool_names.end();
+  };
+  const auto run_mode = [&](const std::string& mode) {
+    kantoku::rpc::AgentPromptRequest request;
+    request.session_id = session_id;
+    request.prompt = "mode " + mode;
+    request.mode = mode;
+    std::string error;
+    const json response = service.prompt(request, {}, &error);
+    CHECK(error.empty());
+    CHECK_EQ(response.value("status", std::string()),
+             std::string("completed"));
+  };
+
+  // Plan mode removes write/edit and shell execution, but keeps the session
+  // publish tool (allow_in_plan) for output ports.
+  run_mode("plan");
+  CHECK(has_tool("session"));
+  CHECK(!has_tool("write"));
+  CHECK(!has_tool("edit"));
+  CHECK(has_tool("read"));
+  CHECK(!has_tool("bash"));
+
+  // Readonly mode removes write/edit and the session tool.
+  run_mode("readonly");
+  CHECK(!has_tool("session"));
+  CHECK(!has_tool("write"));
+  CHECK(!has_tool("edit"));
+  CHECK(has_tool("read"));
+  CHECK(!has_tool("bash"));
+
+  // Build mode exposes everything again.
+  run_mode("build");
+  CHECK(has_tool("session"));
+  CHECK(has_tool("write"));
+  CHECK(has_tool("edit"));
+  CHECK(has_tool("bash"));
+}
+
 void test_agent_config_plugin_settings() {
   const fs::path root = fresh_root("config");
   std::string error;
@@ -658,6 +734,7 @@ int main() {
   test_dll_overrides_and_tool_collisions();
   test_executable_and_script_plugins();
   test_plugin_toggle_at_prompt_time();
+  test_session_tool_in_session_modes();
   test_agent_config_plugin_settings();
   const int failures = kantoku_test::failures();
   if (failures != 0) {

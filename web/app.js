@@ -9543,12 +9543,6 @@ async function submitComposer(mode = "send") {
     if (maxTurns > 0) promptParams.maxTurns = maxTurns;
     const mode = sessionMode();
     if (mode !== "build") promptParams.mode = mode;
-    if (mode === "plan") {
-      const planDir =
-        (currentSessionPref() || {}).writableDir ||
-        `${state.workspace?.workspace || ""}/doc`;
-      if (planDir) promptParams.planDir = planDir;
-    }
     const pref = currentSessionPref();
     const allowedDirs = [...folders];
     if (pref?.harness === "design" && pref?.writableDir) {

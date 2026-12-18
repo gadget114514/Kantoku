@@ -679,6 +679,8 @@ export default {
   "graph.meta.unread": " · 未読",
   "graph.node.output": "出力 v{version}",
   "graph.node.ports": "ポート: 入力 {in} / 出力 {out}",
+  "graph.node.portData": "ポートに値あり: 入力 {in} / 出力 {out}",
+  "graph.legend.portData": "◈ = ポートに値あり",
   "graph.edge.broken": "切断された接続",
   "graph.edge.brokenReason": "切断: {reason}",
   "graph.aria.group": "{title} のセッショングラフ",

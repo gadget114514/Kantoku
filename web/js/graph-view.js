@@ -96,6 +96,30 @@ export function latestOutput(node) {
   };
 }
 
+// Counts ports that currently hold data: output ports with a published value
+// (version > 0 or a non-empty value) and input ports with received entries.
+export function nodePortContents(node) {
+  const outValues = node?.outValues && typeof node.outValues === "object" ? node.outValues : {};
+  let out = 0;
+  for (const item of Object.values(outValues)) {
+    if (!item || typeof item !== "object") continue;
+    const version = Number(item.version) || 0;
+    const value = item.value;
+    const hasValue =
+      value !== null &&
+      value !== undefined &&
+      !(typeof value === "string" && value.trim() === "") &&
+      !(Array.isArray(value) && value.length === 0);
+    if (version > 0 || hasValue) out += 1;
+  }
+  const inValues = node?.inValues && typeof node.inValues === "object" ? node.inValues : {};
+  let input = 0;
+  for (const list of Object.values(inValues)) {
+    if (Array.isArray(list) && list.length > 0) input += 1;
+  }
+  return { in: input, out, total: input + out, hasAny: input + out > 0 };
+}
+
 // Pure layout: returns one group per Project with positioned nodes and edges.
 export function layoutSessionGraph({
   nodes = [],
@@ -121,6 +145,7 @@ export function layoutSessionGraph({
       lastSeenOutputVersion: Number(raw.lastSeenOutputVersion) || 0,
       ports: raw.ports || { in: [], out: [] },
       outValues: raw.outValues || {},
+      inValues: raw.inValues || {},
       layoutX: Number.isFinite(raw.layoutX) ? raw.layoutX : null,
       layoutY: Number.isFinite(raw.layoutY) ? raw.layoutY : null,
       updatedAt: raw.updatedAt || "",
@@ -129,6 +154,7 @@ export function layoutSessionGraph({
     node.kind = statusKind(node);
     node.symbol = statusSymbol(node.kind);
     node.output = latestOutput(node);
+    node.portContents = nodePortContents(node);
     byId.set(id, node);
     return node;
   });
@@ -1007,6 +1033,7 @@ export class GraphView {
       { class: "graph-legend" },
       h("span", { class: "chip", text: t("graph.legend.node", "node = session") }),
       h("span", { class: "chip", text: t("graph.legend.port", "solid = port edge") }),
+      h("span", { class: "chip", text: t("graph.legend.portData", "◈ = port has data") }),
       h("span", { class: "chip", text: t("graph.legend.parent", "dashed = parent") }),
       hasBrokenEdges
         ? h("span", { class: "chip bad", text: t("graph.legend.broken", "red = broken edge") })
@@ -1176,6 +1203,26 @@ export class GraphView {
             String(node.output.version),
           ),
         ),
+        node.portContents?.hasAny
+          ? svg(
+              "text",
+              {
+                class: "graph-node-port-icon",
+                x: NODE_WIDTH - (node.pinned ? 26 : 12),
+                y: 15,
+                "text-anchor": "end",
+                "data-port-contents": `${node.portContents.in}/${node.portContents.out}`,
+              },
+              "◈",
+              svg(
+                "title",
+                {},
+                t("graph.node.portData", "port data: {in} in / {out} out")
+                  .replace("{in}", String(node.portContents.in))
+                  .replace("{out}", String(node.portContents.out)),
+              ),
+            )
+          : null,
         node.pinned
           ? svg("text", { class: "graph-node-pin", x: NODE_WIDTH - 12, y: 15, "text-anchor": "end" }, "★")
           : null,
@@ -1221,12 +1268,21 @@ export class GraphView {
           this.onSessionMenu(node, element, event);
         }
       });
-      const title = svg("title", {}, `${node.title}\n${node.id}\n${t(
-        "graph.node.ports",
-        "ports: {in} in / {out} out",
-      )
-        .replace("{in}", String((node.ports.in || []).length))
-        .replace("{out}", String((node.ports.out || []).length))}`);
+      const titleLines = [
+        node.title,
+        node.id,
+        t("graph.node.ports", "ports: {in} in / {out} out")
+          .replace("{in}", String((node.ports.in || []).length))
+          .replace("{out}", String((node.ports.out || []).length)),
+      ];
+      if (node.portContents?.hasAny) {
+        titleLines.push(
+          t("graph.node.portData", "port data: {in} in / {out} out")
+            .replace("{in}", String(node.portContents.in))
+            .replace("{out}", String(node.portContents.out)),
+        );
+      }
+      const title = svg("title", {}, titleLines.join("\n"));
       element.append(title);
       canvas.append(element);
     }

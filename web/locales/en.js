@@ -679,6 +679,8 @@ export default {
   "graph.meta.unread": " · unread",
   "graph.node.output": "out v{version}",
   "graph.node.ports": "ports: {in} in / {out} out",
+  "graph.node.portData": "port data: {in} in / {out} out",
+  "graph.legend.portData": "◈ = port has data",
   "graph.edge.broken": "Broken edge",
   "graph.edge.brokenReason": "Broken: {reason}",
   "graph.aria.group": "{title} session graph",
