@@ -12,12 +12,12 @@
 #include "core/mcp/mcp_config.h"
 #include "core/mcp/mcp_manager.h"
 #include "core/mcp/mcp_tools.h"
+#include "core/plugins/plugin_host.h"
 #include "core/recall/recall.h"
 #include "core/rpc/rpc_dispatcher.h"
 #include "core/rpc/rpc_protocol.h"
 #include "core/rpc/rpc_server.h"
 #include "core/tools/builtin_tools.h"
-#include "core/tools/comfyui_tools.h"
 #include "core/tools/recall_tool.h"
 #include "core/tools/session_tools.h"
 #include "core/tools/tool_registry.h"
@@ -206,9 +206,17 @@ int run_rpc_mode(const std::string& data_dir_arg,
     };
     tools::register_session_tools(tool_registry,
                                   std::move(session_tool_deps));
-    tools::ComfyUiToolDeps comfyui_deps;
-    comfyui_deps.http = http.get();
-    tools::register_comfyui_tools(tool_registry, std::move(comfyui_deps));
+    plugins::PluginHostOptions plugin_options;
+    plugin_options.config_dir = platform::resolve_config_dir();
+    plugin_options.data_dir = data_dir;
+    plugin_options.workspace = workspace;
+    plugin_options.http = http.get();
+    auto plugin_host =
+        std::make_unique<plugins::PluginHost>(std::move(plugin_options));
+    plugin_host->register_tools(tool_registry);
+    for (const auto& warning : plugin_host->warnings()) {
+      std::cerr << "plugin warning: " << warning << "\n";
+    }
     rpc::SessionAgentServiceOptions agent_options;
     agent_options.data_dir = data_dir;
     agent_options.workspace = workspace;

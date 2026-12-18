@@ -57,6 +57,16 @@ struct ToolDefinition {
   std::string description;
   nlohmann::json parameters = nlohmann::json::object();
   ToolHandler handler;
+  // Non-empty when the tool is supplied by a plugin. The runtime enables it
+  // unless config.json `plugins.<plugin>.enabled` says otherwise; the default
+  // comes from plugin_enabled_by_default.
+  std::string plugin;
+  bool plugin_enabled_by_default = true;
+  // Safety metadata used by session modes:
+  //   writes_files  -> removed in readonly mode (and when write is none)
+  //   side_effects  -> removed in readonly and plan modes
+  bool writes_files = false;
+  bool side_effects = false;
 };
 
 }  // namespace kantoku::tools

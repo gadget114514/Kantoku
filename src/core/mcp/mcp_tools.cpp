@@ -26,6 +26,7 @@ tools::ToolDefinition make_expanded_tool(McpManager& manager,
                               ? exposed.info.input_schema
                               : json{{"type", "object"},
                                      {"additionalProperties", true}};
+  definition.side_effects = true;
 
   const std::string server = exposed.server();
   const std::string tool = exposed.name();
@@ -91,6 +92,7 @@ tools::ToolDefinition make_mcp_enable_tool(McpManager& manager,
   definition.name = "mcp_enable";
   definition.description =
       "Enable an MCP server from mcp.json and expand its tools on demand.";
+  definition.side_effects = true;
   definition.parameters = {
       {"type", "object"},
       {"properties",
@@ -134,6 +136,7 @@ tools::ToolDefinition make_mcp_register_tool(
   definition.description =
       "Register or update an MCP server in .kantoku/mcp.json and optionally "
       "enable it immediately without restarting.";
+  definition.side_effects = true;
   definition.parameters = {
       {"type", "object"},
       {"properties",
@@ -220,6 +223,7 @@ tools::ToolDefinition make_mcp_unified_tool(McpManager& manager,
   definition.description =
       "Manage MCP servers with subcommands: action='list' | 'enable' | "
       "'disable' | 'register'.";
+  definition.side_effects = true;
   definition.parameters = {
       {"type", "object"},
       {"properties",

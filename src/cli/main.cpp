@@ -18,6 +18,7 @@
 #include "core/exec/projection.h"
 #include "core/exec/text.h"
 #include "core/llm/provider.h"
+#include "core/plugins/plugin_host.h"
 #include "core/project/graph.h"
 #include "core/project/ports.h"
 #include "core/project/project.h"
@@ -253,6 +254,17 @@ int run_agent(const std::string& data_dir_arg, const std::string& workspace_arg,
   }
   kantoku::tools::ToolRegistry tools;
   kantoku::tools::register_builtin_tools(tools, tool_options);
+
+  kantoku::plugins::PluginHostOptions plugin_options;
+  plugin_options.config_dir = kantoku::platform::resolve_config_dir();
+  plugin_options.data_dir = data_dir;
+  plugin_options.workspace = workspace;
+  plugin_options.http = http.get();
+  kantoku::plugins::PluginHost plugin_host(std::move(plugin_options));
+  plugin_host.register_tools(tools);
+  for (const auto& warning : plugin_host.warnings()) {
+    std::cerr << "plugin warning: " << warning << "\n";
+  }
 
   const auto skills = kantoku::tools::scan_skills(tool_options.skills_dir);
   const std::string prefix = kantoku::agent::build_static_system_prefix(
@@ -512,6 +524,17 @@ int run_supervise(const std::string& data_dir_arg,
   tool_deps.workspace = workspace;
   tool_deps.data_dir = data_dir;
   kantoku::tools::register_supervisor_tools(tools, tool_deps);
+
+  kantoku::plugins::PluginHostOptions plugin_options;
+  plugin_options.config_dir = kantoku::platform::resolve_config_dir();
+  plugin_options.data_dir = data_dir;
+  plugin_options.workspace = workspace;
+  plugin_options.http = http.get();
+  kantoku::plugins::PluginHost plugin_host(std::move(plugin_options));
+  plugin_host.register_tools(tools);
+  for (const auto& warning : plugin_host.warnings()) {
+    std::cerr << "plugin warning: " << warning << "\n";
+  }
 
   kantoku::supervisor::ProviderSupervisorLlm supervisor_llm(provider_shared,
                                                            model);

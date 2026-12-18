@@ -28,8 +28,8 @@
 #include "core/supervisor/tool_set.h"
 #include "core/supervisor/types.h"
 #include "core/supervisor/work_backend.h"
+#include "core/plugins/plugin_host.h"
 #include "core/tools/builtin_tools.h"
-#include "core/tools/comfyui_tools.h"
 #include "core/tools/session_tools.h"
 #include "core/tools/supervisor_tools.h"
 #include "platform/platform.h"
@@ -1008,10 +1008,27 @@ void test_comfyui_tool() {
 
   FakeComfyHttp http;
   kantoku::tools::ToolRegistry registry;
-  kantoku::tools::ComfyUiToolDeps deps;
-  deps.http = &http;
-  kantoku::tools::register_comfyui_tools(registry, deps);
+  kantoku::plugins::PluginHostOptions plugin_options;
+#ifdef KANTOKU_TEST_COMFYUI_PLUGIN_DIR
+  plugin_options.bundled_plugins_dir = kantoku::platform::path_from_utf8(
+      KANTOKU_TEST_COMFYUI_PLUGIN_DIR);
+#else
+  plugin_options.bundled_plugins_dir = root / "plugins";
+#endif
+  plugin_options.config_dir = root / "config";
+  plugin_options.data_dir = root / "data";
+  plugin_options.workspace = root;
+  plugin_options.http = &http;
+  kantoku::plugins::PluginHost plugin_host(std::move(plugin_options));
+  plugin_host.register_tools(registry);
+  const auto plugin_infos = plugin_host.list();
+  CHECK_EQ(plugin_infos.size(), std::size_t{1});
+  CHECK_EQ(plugin_infos[0].id, std::string("comfyui"));
+  CHECK_EQ(plugin_infos[0].kind, std::string("dll"));
+  CHECK_EQ(plugin_infos[0].source, std::string("bundled"));
   CHECK(registry.find("comfyui") != nullptr);
+  CHECK(registry.find("comfyui")->plugin == "comfyui");
+  CHECK(registry.find("comfyui")->side_effects);
 
   kantoku::tools::ToolContext context;
   context.workspace = root;

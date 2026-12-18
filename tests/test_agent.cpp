@@ -1631,6 +1631,47 @@ void test_agent_follow_up_queue() {
   CHECK(session_contains(session, "more details"));
 }
 
+void test_agent_follow_up_cancel_individual() {
+  const auto dir = unique_dir("followup_cancel");
+  const auto workspace = dir / "workspace";
+  const auto data_dir = dir / ".kantoku";
+  std::filesystem::create_directories(workspace);
+  std::filesystem::create_directories(data_dir);
+
+  auto provider = std::make_shared<MockProvider>();
+  provider->handlers.push_back(text_response("first"));
+  provider->handlers.push_back(text_response("second"));
+  provider->handlers.push_back(text_response("third"));
+
+  AgentConfig config = make_config();
+  Session session = make_session(data_dir, workspace);
+  AgentLoop loop(session, provider, ToolRegistry{}, nullptr, config,
+                 make_options(workspace, data_dir));
+  const int keep_id = loop.follow_up("keep this");
+  const int drop_id = loop.follow_up("drop this");
+  const int keep_too_id = loop.follow_up("keep this too");
+  CHECK(loop.followup_pending() == 3);
+  const auto pending = loop.pending_follow_ups();
+  CHECK_EQ(pending.size(), std::size_t{3});
+  CHECK_EQ(pending[0].id, keep_id);
+  CHECK_EQ(pending[1].text, std::string("drop this"));
+  CHECK(loop.cancel_follow_up(drop_id));
+  CHECK(!loop.cancel_follow_up(9999));
+  CHECK_EQ(loop.followup_pending(), std::size_t{2});
+  const auto pending_after_cancel = loop.pending_follow_ups();
+  CHECK_EQ(pending_after_cancel.size(), std::size_t{2});
+  CHECK_EQ(pending_after_cancel[1].id, keep_too_id);
+
+  const AgentRunResult result = loop.run("start");
+  CHECK(result.status == AgentStatus::Completed);
+  CHECK_EQ(result.followups_consumed, 2);
+  CHECK_EQ(result.text, std::string("third"));
+  CHECK_EQ(provider->calls, 3);
+  CHECK(session_contains(session, "keep this"));
+  CHECK(session_contains(session, "keep this too"));
+  CHECK(!session_contains(session, "drop this"));
+}
+
 void test_agent_compaction_mechanical_no_llm() {
   const auto dir = unique_dir("agent_compaction");
   const auto workspace = dir / "workspace";
@@ -1827,6 +1868,7 @@ int run_agent_tests() {
   test_agent_mid_stream_interrupt();
   test_agent_cancel_stops_immediately();
   test_agent_follow_up_queue();
+  test_agent_follow_up_cancel_individual();
   test_agent_compaction_mechanical_no_llm();
   test_agent_compaction_records_compaction_usage();
   test_opencode_provider_config();

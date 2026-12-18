@@ -509,6 +509,7 @@ export function installDemoBridge() {
   const approvals = structuredClone(APPROVALS);
   const transcript = structuredClone(TRANSCRIPT);
   let nextDemoEntry = 100;
+  let demoFollowUpId = 0;
   let demoHarness = "coding";
   const demoHarnesses = [
     {
@@ -1055,7 +1056,20 @@ export function installDemoBridge() {
       case "agent.steer":
         return { ok: true, sessionId: params.sessionId, action: "steer" };
       case "agent.follow_up":
-        return { ok: true, sessionId: params.sessionId, action: "follow_up" };
+        demoFollowUpId += 1;
+        return {
+          ok: true,
+          sessionId: params.sessionId,
+          action: "follow_up",
+          followUpId: demoFollowUpId,
+        };
+      case "agent.follow_up_cancel":
+        return {
+          ok: true,
+          sessionId: params.sessionId,
+          action: "follow_up_cancel",
+          followUpId: Number(params.followUpId) || 0,
+        };
       case "agent.cancel":
         return { ok: true, sessionId: params.sessionId, action: "cancel" };
       default:

@@ -779,6 +779,7 @@ std::vector<ToolDefinition> make_builtin_tools(
       "Execute a shell command inside the workspace and return exit code, "
       "stdout, and stderr.";
   bash.parameters = bash_parameters();
+  bash.side_effects = true;
   bash.handler = [](const nlohmann::json& arguments,
                     const ToolContext& context) {
     return bash_tool(arguments, context);
@@ -791,6 +792,7 @@ std::vector<ToolDefinition> make_builtin_tools(
       "Edit a file inside the workspace by replacing an exact unique oldText "
       "occurrence with newText.";
   edit.parameters = edit_parameters();
+  edit.writes_files = true;
   edit.handler = [](const nlohmann::json& arguments,
                     const ToolContext& context) {
     return edit_tool(arguments, context);
@@ -803,6 +805,7 @@ std::vector<ToolDefinition> make_builtin_tools(
       "Write or overwrite a text file inside the workspace (creates parent "
       "directories if needed).";
   write.parameters = write_parameters();
+  write.writes_files = true;
   write.handler = [](const nlohmann::json& arguments,
                      const ToolContext& context) {
     return write_tool(arguments, context);

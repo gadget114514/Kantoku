@@ -356,6 +356,7 @@ std::vector<ToolDefinition> make_supervisor_tools(SupervisorToolDeps deps) {
 
   ToolDefinition exec;
   exec.name = "exec";
+  exec.side_effects = true;
   exec.description =
       "Run a short read-only investigation command (max 15s by default). "
       "Writes, builds, installs and destructive commands are rejected; use "

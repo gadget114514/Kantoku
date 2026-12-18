@@ -22,6 +22,15 @@ import { buildSessionTree, flattenVisibleSessionTree } from "./js/session-tree.j
 import { buildTaskForest } from "./js/task-tree.js";
 import { TASK_ACTIONS, planBulkAction, taskActionPlan, toggleTaskPlan } from "./js/task-actions.js";
 import { ChatView } from "./js/chat.js";
+import {
+  cancelAllFollowUps,
+  cancelFollowUp,
+  dismissFollowUp,
+  enqueueFollowUp,
+  getFollowUpQueue,
+  markFollowUpSent,
+  syncFollowUpQueueFromStatus,
+} from "./js/followup-queue.js";
 import { SessionsView } from "./js/sessions.js";
 import { TasksView } from "./js/tasks.js";
 import { ResourcesView } from "./js/resources.js";
@@ -287,6 +296,10 @@ let resourcesRenderTimer = 0;
 let resourcesRenderLastAt = 0;
 const interruptPendingSessions = new Set();
 const interruptRequestedSessions = new Set();
+// Queued follow-up messages per session. Entries marked "cancelled" stay in
+// the list until the user dismisses them, so interrupting/cancelling never
+// silently discards the queue contents.
+const followUpQueues = new Map();
 let queueing = false;
 let autoCreatingSession = false;
 let lastRunningSessionKey = "";
@@ -2536,8 +2549,111 @@ function renderBadges() {
     queueButton.disabled =
       !state.activeSessionId || !isActiveRunInProgress() || queueing;
   }
+  renderComposerQueue();
   updateComposerHint();
   renderActivity();
+}
+
+function renderComposerQueue() {
+  const host = $("composer-queue");
+  if (!host) return;
+  const sessionId = state.activeSessionId;
+  const entries = getFollowUpQueue(followUpQueues, sessionId);
+  if (!sessionId || entries.length === 0) {
+    host.hidden = true;
+    host.replaceChildren();
+    return;
+  }
+  const pendingCount = entries.filter((entry) => entry.state === "queued").length;
+  const head = h(
+    "div",
+    { class: "queue-head" },
+    h("span", {
+      class: "queue-title",
+      text: t("composer.queue.list.title", "Queue"),
+    }),
+    h("span", {
+      class: "queue-count",
+      text: t("composer.queue.count", "{pending} queued")
+        .replace("{pending}", String(pendingCount)),
+    }),
+  );
+  const rows = entries.map((entry) => {
+    const cancelled = entry.state === "cancelled";
+    const label = entry.displayText || entry.text || "";
+    const row = h(
+      "div",
+      { class: `queue-item${cancelled ? " cancelled" : ""}` },
+      h("span", {
+        class: `queue-state${cancelled ? " cancelled" : ""}`,
+        text: cancelled
+          ? t("composer.queue.cancelled", "Cancelled")
+          : t("composer.queue.pending", "Queued"),
+      }),
+      h("span", { class: "queue-text", text: label, title: label }),
+    );
+    if (cancelled) {
+      row.append(
+        h("button", {
+          type: "button",
+          class: "ghost small queue-dismiss",
+          text: "×",
+          title: t("composer.queue.dismiss.title", "Remove from queue list"),
+          "aria-label": t("composer.queue.dismiss.title", "Remove from queue list"),
+          onclick: () => {
+            if (dismissFollowUp(followUpQueues, sessionId, entry)) {
+              renderComposerQueue();
+            }
+          },
+        }),
+      );
+    } else {
+      const cancelButton = h("button", {
+        type: "button",
+        class: "ghost small queue-cancel",
+        text: entry.cancelling
+          ? t("composer.queue.cancelling", "Cancelling…")
+          : t("composer.queue.cancel", "Cancel"),
+        title: t(
+          "composer.queue.cancel.title",
+          "Cancel this queued message without interrupting the current turn",
+        ),
+      });
+      cancelButton.disabled = Boolean(entry.cancelling);
+      cancelButton.addEventListener("click", () => {
+        void cancelQueuedFollowUp(sessionId, entry);
+      });
+      row.append(cancelButton);
+    }
+    return row;
+  });
+  host.replaceChildren(head, h("div", { class: "queue-list" }, ...rows));
+  host.hidden = false;
+}
+
+async function cancelQueuedFollowUp(sessionId, entry) {
+  if (!sessionId || !entry || entry.state !== "queued" || entry.cancelling) {
+    return;
+  }
+  entry.cancelling = true;
+  renderComposerQueue();
+  try {
+    const result = await attempt("agent.follow_up_cancel", {
+      sessionId,
+      followUpId: entry.id,
+    });
+    if (!result.ok) {
+      showToast(describeError(result.error), { kind: "error" });
+      return;
+    }
+    cancelFollowUp(followUpQueues, sessionId, entry);
+    showToast(
+      t("composer.queue.cancel.toast", "Queued message cancelled"),
+    );
+  } finally {
+    if (entry.state === "queued") entry.cancelling = false;
+    renderComposerQueue();
+  }
 }
 
 // Normalizes the server's agent.status payload. `activeRuns` lists every
@@ -2562,6 +2678,12 @@ function normalizeAgentStatus(status) {
         run?.progress && typeof run.progress === "object"
           ? run.progress
           : null,
+      followUps: Array.isArray(run?.followUps)
+        ? run.followUps.map((item) => ({
+            id: Number(item?.id) || 0,
+            text: String(item?.text ?? ""),
+          }))
+        : [],
     });
   };
   if (Array.isArray(value.activeRuns)) {
@@ -2585,6 +2707,9 @@ function normalizeAgentStatus(status) {
 
 function applyAgentStatus(status) {
   state.agentStatus = normalizeAgentStatus(status);
+  if (syncFollowUpQueueFromStatus(followUpQueues, state.agentStatus)) {
+    renderComposerQueue();
+  }
   scheduleResourcesRender();
 }
 
@@ -2620,6 +2745,7 @@ function updateAgentRunFromEvent(type, sessionId, params = {}) {
         lastTool: "",
         lastArguments: "",
         progress: null,
+        followUps: [],
       };
       runs.push(run);
     } else if (params.runId) {
@@ -2830,6 +2956,11 @@ async function interruptActiveRun() {
   try {
     await call("agent.cancel", { sessionId });
     interruptRequestedSessions.add(sessionId);
+    // Keep queued entries visible, marked as cancelled instead of deleting the
+    // queue. The interrupt stops the run so none of them will execute.
+    if (cancelAllFollowUps(followUpQueues, sessionId) > 0) {
+      renderComposerQueue();
+    }
     if (state.activeSessionId === sessionId) {
       chat.appendNoticeEvent({
         name: "interrupt",
@@ -9359,6 +9490,12 @@ async function submitComposer(mode = "send") {
         sessionId,
       });
       if (result.ok) {
+        enqueueFollowUp(followUpQueues, sessionId, {
+          id: Number(result.value?.followUpId) || 0,
+          text: promptBody,
+          displayText,
+        });
+        renderComposerQueue();
         chat.appendNoticeEvent({ name: "queued", text: displayText });
         showToast(t("composer.queue.toast", "Message queued for the next turn"));
       } else {
@@ -9750,8 +9887,24 @@ function handleAgentEvent(params) {
     return;
   }
   if (runId && backgroundedRunIds.has(runId)) return;
+  if (type === "agent.notice" && params.name === "follow_up") {
+    const targetSessionId = sessionId || state.activeSessionId;
+    if (
+      markFollowUpSent(followUpQueues, targetSessionId, {
+        id: Number(params.followUpId) || 0,
+        text: String(params.text ?? params.detail ?? ""),
+      })
+    ) {
+      renderComposerQueue();
+    }
+  }
   if (type === "agent.done" && sessionId) {
     interruptRequestedSessions.delete(sessionId);
+    // Any queued entry that never got consumed before the run ended cannot be
+    // delivered anymore; keep it visible as cancelled rather than dropping it.
+    if (cancelAllFollowUps(followUpQueues, sessionId) > 0) {
+      renderComposerQueue();
+    }
   }
   if (type === "agent.done" || type.startsWith("agent.")) {
     const runSessionId = sessionId || state.activeSessionId;

@@ -65,6 +65,15 @@ import {
   savePtyShell,
   savePtyShellCommand,
 } from "../web/js/pty.js";
+import {
+  cancelAllFollowUps,
+  cancelFollowUp,
+  dismissFollowUp,
+  enqueueFollowUp,
+  getFollowUpQueue,
+  markFollowUpSent,
+  syncFollowUpQueueFromStatus,
+} from "../web/js/followup-queue.js";
 
 // Keep assertions stable regardless of the host OS language.
 setLocale("en", { persist: false });
@@ -1202,6 +1211,71 @@ test("PTY shell settings persist presets and custom command lines", () => {
     if (previous === undefined) delete globalThis.localStorage;
     else globalThis.localStorage = previous;
   }
+});
+
+test("follow-up queue tracks individual cancel and keeps cancelled entries", () => {
+  const queues = new Map();
+  const first = enqueueFollowUp(queues, "s1", {
+    id: 1,
+    text: "full first",
+    displayText: "first",
+  });
+  const second = enqueueFollowUp(queues, "s1", {
+    id: 2,
+    text: "full second",
+    displayText: "second",
+  });
+  assert.equal(getFollowUpQueue(queues, "s1").length, 2);
+  assert.equal(first.state, "queued");
+  assert.equal(cancelFollowUp(queues, "s1", second).state, "cancelled");
+  // The cancelled entry stays in the queue (not deleted).
+  assert.equal(getFollowUpQueue(queues, "s1").length, 2);
+  assert.equal(getFollowUpQueue(queues, "s1")[1].state, "cancelled");
+  assert.equal(cancelFollowUp(queues, "s1", second), null);
+
+  // Consuming the active entry removes only that entry.
+  const sent = markFollowUpSent(queues, "s1", { id: 1, text: "full first" });
+  assert.equal(sent, first);
+  assert.deepEqual(
+    getFollowUpQueue(queues, "s1").map((item) => item.id),
+    [2],
+  );
+});
+
+test("follow-up queue keeps cancelled entries on interrupt and allows dismiss", () => {
+  const queues = new Map();
+  enqueueFollowUp(queues, "s1", { id: 1, text: "a", displayText: "a" });
+  enqueueFollowUp(queues, "s1", { id: 2, text: "b", displayText: "b" });
+  assert.equal(cancelAllFollowUps(queues, "s1"), 2);
+  const entries = getFollowUpQueue(queues, "s1");
+  assert.equal(entries.length, 2);
+  assert.ok(entries.every((entry) => entry.state === "cancelled"));
+  assert.equal(cancelAllFollowUps(queues, "s1"), 0);
+  // A new run reusing the same backend ids can still enqueue new items.
+  enqueueFollowUp(queues, "s1", { id: 1, text: "new", displayText: "new" });
+  assert.equal(getFollowUpQueue(queues, "s1").length, 3);
+  assert.equal(dismissFollowUp(queues, "s1", entries[0]), true);
+  assert.equal(getFollowUpQueue(queues, "s1").length, 2);
+});
+
+test("follow-up queue seeds pending entries from agent.status", () => {
+  const queues = new Map();
+  const status = {
+    activeRuns: [
+      {
+        sessionId: "s2",
+        followUps: [
+          { id: 7, text: "queued from status" },
+          { id: 8, text: "another" },
+        ],
+      },
+    ],
+  };
+  assert.equal(syncFollowUpQueueFromStatus(queues, status), true);
+  assert.equal(getFollowUpQueue(queues, "s2").length, 2);
+  assert.equal(syncFollowUpQueueFromStatus(queues, status), false);
+  assert.equal(getFollowUpQueue(queues, "s2")[0].id, 7);
+  assert.equal(getFollowUpQueue(queues, "s2")[0].state, "queued");
 });
 
 test("session status dots follow Claude Code semantics", () => {

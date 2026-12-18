@@ -197,6 +197,7 @@ std::vector<ToolDefinition> make_session_tools(SessionToolDeps deps) {
         {"rationale", {{"type", "string"}}}}},
       {"required", nlohmann::json::array({"action"})},
       {"additionalProperties", false}};
+  session.side_effects = true;
   SessionToolDeps handler_deps = std::move(deps);
   session.handler = [handler_deps = std::move(handler_deps)](
                         const nlohmann::json& arguments,

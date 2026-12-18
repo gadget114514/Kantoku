@@ -68,12 +68,21 @@ std::string model_for_harness_role(const agent::AgentConfig& config,
   return model;
 }
 
-// Removes the write/edit tools from a registry (double defense for write
+bool tool_writes_files(const tools::ToolDefinition& tool) {
+  return tool.writes_files || tool.name == "write" || tool.name == "edit";
+}
+
+bool tool_has_side_effects(const tools::ToolDefinition& tool) {
+  return tool.side_effects || tool.name == "bash" || tool.name == "exec" ||
+         tool.name == "session" || tool.name == "mcp";
+}
+
+// Removes file-writing tools from a registry (double defense for write
 // permissions that allow no writes at all).
 tools::ToolRegistry without_write_tools(const tools::ToolRegistry& source) {
   tools::ToolRegistry filtered;
   for (const auto& tool : source.tools()) {
-    if (tool.name == "write" || tool.name == "edit") {
+    if (tool_writes_files(tool)) {
       continue;
     }
     filtered.add(tool);
@@ -81,13 +90,20 @@ tools::ToolRegistry without_write_tools(const tools::ToolRegistry& source) {
   return filtered;
 }
 
-// Removes one named tool from a registry (used for opt-in tools).
-tools::ToolRegistry without_tool(const tools::ToolRegistry& source,
-                                 std::string_view name) {
+// Drops tools whose owning plugin is disabled by config.json
+// `plugins.<id>.enabled` (falling back to the plugin's default).
+tools::ToolRegistry without_disabled_plugins(const tools::ToolRegistry& source,
+                                             const agent::AgentConfig& config) {
   tools::ToolRegistry filtered;
   for (const auto& tool : source.tools()) {
-    if (tool.name == name) {
-      continue;
+    if (!tool.plugin.empty()) {
+      const auto found = config.plugin_enabled.find(tool.plugin);
+      const bool enabled = found != config.plugin_enabled.end()
+                               ? found->second
+                               : tool.plugin_enabled_by_default;
+      if (!enabled) {
+        continue;
+      }
     }
     filtered.add(tool);
   }
@@ -95,14 +111,11 @@ tools::ToolRegistry without_tool(const tools::ToolRegistry& source,
 }
 
 // Readonly mode: drop every tool that can modify files, spawn processes or
-// publish/mutate session or MCP state.
+// mutate host/plugin/session state.
 tools::ToolRegistry without_mutating_tools(const tools::ToolRegistry& source) {
   tools::ToolRegistry filtered;
   for (const auto& tool : source.tools()) {
-    if (tool.name == "write" || tool.name == "edit" ||
-        tool.name == "bash" || tool.name == "exec" ||
-        tool.name == "comfyui" || tool.name == "session" ||
-        tool.name == "mcp") {
+    if (tool_writes_files(tool) || tool_has_side_effects(tool)) {
       continue;
     }
     filtered.add(tool);
@@ -117,9 +130,7 @@ tools::ToolRegistry without_shell_and_side_effects(
     const tools::ToolRegistry& source) {
   tools::ToolRegistry filtered;
   for (const auto& tool : source.tools()) {
-    if (tool.name == "bash" || tool.name == "exec" ||
-        tool.name == "comfyui" || tool.name == "session" ||
-        tool.name == "mcp") {
+    if (tool_has_side_effects(tool)) {
       continue;
     }
     filtered.add(tool);
@@ -460,10 +471,8 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
   }
   const harness::HarnessDefinition* harness_definition =
       options_.harness_registry.find(effective_harness_id);
-  tools::ToolRegistry available_tools = options_.tools;
-  if (!effective_config.comfyui_enabled) {
-    available_tools = without_tool(available_tools, "comfyui");
-  }
+  tools::ToolRegistry available_tools =
+      without_disabled_plugins(options_.tools, effective_config);
   std::filesystem::path session_workspace = options_.workspace;
   if (!loaded->header().cwd.empty()) {
     std::filesystem::path candidate =
@@ -781,6 +790,9 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
                 params["name"] = event.name;
                 params["detail"] = event.detail;
                 params["text"] = event.text;
+                if (event.follow_up_id > 0) {
+                  params["followUpId"] = event.follow_up_id;
+                }
                 break;
               case agent::AgentEventType::Compaction:
                 params["summary"] = event.detail;
@@ -1294,12 +1306,32 @@ bool SessionAgentService::steer(const std::string& session_id,
 
 bool SessionAgentService::follow_up(const std::string& session_id,
                                     const std::string& text,
-                                    std::string* error) {
+                                    std::string* error, int* follow_up_id) {
   const auto loop = active_loop(session_id, error);
   if (loop == nullptr) {
     return false;
   }
-  loop->follow_up(text);
+  const int id = loop->follow_up(text);
+  if (follow_up_id != nullptr) {
+    *follow_up_id = id;
+  }
+  return true;
+}
+
+bool SessionAgentService::cancel_follow_up(const std::string& session_id,
+                                           int follow_up_id,
+                                           std::string* error) {
+  const auto loop = active_loop(session_id, error);
+  if (loop == nullptr) {
+    return false;
+  }
+  if (!loop->cancel_follow_up(follow_up_id)) {
+    if (error != nullptr) {
+      *error = "queued follow-up " + std::to_string(follow_up_id) +
+               " is no longer pending";
+    }
+    return false;
+  }
   return true;
 }
 
@@ -1322,13 +1354,20 @@ nlohmann::json SessionAgentService::status() const {
   std::string primary_run;
   std::string primary_partial;
   for (const auto& [session_id, run] : active_runs_) {
+    nlohmann::json follow_ups = nlohmann::json::array();
+    if (run.loop != nullptr) {
+      for (const auto& item : run.loop->pending_follow_ups()) {
+        follow_ups.push_back({{"id", item.id}, {"text", item.text}});
+      }
+    }
     active.push_back({{"sessionId", session_id},
                       {"runId", run.run_id},
                       {"partialText", run.partial_text},
                       {"phase", run.phase},
                       {"lastTool", run.last_tool},
                       {"lastArguments", run.last_arguments},
-                      {"progress", run.progress}});
+                      {"progress", run.progress},
+                      {"followUps", std::move(follow_ups)}});
     if (session_id == latest_active_session_) {
       primary_session = session_id;
       primary_run = run.run_id;

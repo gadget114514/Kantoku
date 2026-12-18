@@ -1,8 +1,12 @@
 # Kantoku v0.0.6 リリースノート
 
+> このリリースは初回 v0.0.6 を置き換えたビルドです。フォローアップキューの個別キャンセルと、`.dll` / `.exe` / スクリプト対応のツールプラグイン機構を追加しています。
+
 ## ハイライト
 - **危険なコマンドを chat のカードから承認・実行できるように**
 - **AI が推薦したコマンドも同じカードのボタンから実行可能に**
+- **フォローアップキューを項目ごとにキャンセル可能に（中断時もキャンセル済みとして保持）**
+- **ComfyUI を DLL プラグイン化し、`.dll` / `.exe` / スクリプトをプラグインとして登録可能に**
 
 ## 主な変更
 
@@ -33,9 +37,25 @@
 - 日本語 / 英語 / スペイン語のロケールにコマンド提案カード用の文言を追加しました。
 - コマンド提案カードのスタイル（等幅コマンドブロック、出力欄、承認ボタン）を追加しました。
 
+### フォローアップキューのキャンセル
+- 入力欄の上にセッションごとのキュー一覧（`#composer-queue`）を追加し、待機中の各メッセージに **キャンセル** ボタンを追加しました。
+- 追加 RPC: `agent.follow_up_cancel`（`followUpId` 指定）。`agent.follow_up` は `followUpId` を返し、`agent.status` の `activeRuns[].followUps` に待機中キューを含めます。
+- **中断**（`agent.cancel`）時は待機中の全項目をキャンセル済みにしますが、一覧からは削除せず「キャンセル済み」表示で保持します（手動の × でのみ削除）。エージェントの `agent.notice`（`name: "follow_up"`）には消費した `followUpId` を付与し、消費済み項目だけを一覧から外します。
+
+### ツールプラグイン機構（.dll / .exe / スクリプト）
+- `PluginHost`（`src/core/plugins/`）がプラグインフォルダを再帰検索して `plugin.json`（プラグイン情報・ツール定義）を取得し、実装をプラグインとして登録する仕組みを追加しました。
+  - 検索ルート（優先順）: `<exe-dir>/plugins/` → `<config-dir>/plugins/` → `<data-dir>/plugins/`
+  - 実装形式: 共有ライブラリ（`.dll` / `.so` / `.dylib`、C ABI `plugin_abi.h` でホスト内呼び出し）、`.exe`（stdio サブプロセス）、スクリプト（`.py` / `.js` / `.ps1` / `.sh` など。`interpreter` 指定または拡張子から既定インタプリタを推測）
+  - プロセス型プラグインは stdin に JSON リクエスト、stdout に JSON レスポンスを返す共通プロトコル。DLL プラグインはホストサービス（`http.send` / `config.get` / `config.update` / `path.canonicalize`）を 2 回呼び出しバッファ方式で利用可能
+  - ツール定義の `writesFiles` / `sideEffects` に応じて `readonly` / `plan` モードのツール除外を汎用化
+  - `config.json` の `plugins.<id>.enabled` でプラグイン単位に有効・無効を切り替え可能（`comfyuiEnabled` は後方互換エイリアス）
+- **ComfyUI を組み込みプラグインから共有ライブラリプラグインへ移設**しました（`src/plugins/comfyui/`）。`comfyui.dll`（POSIX では `.so` / `.dylib`）と `plugin.json` を実行ファイル隣の `plugins/comfyui/` にステージし、起動時にフォルダ検索で読み込みます。
+- 設定画面のラベルを「Enable ComfyUI plugin」系に更新し、詳細仕様を `doc/plugins.md` に追加しました。
+- テストを追加: `kantoku_plugin_tests`（フォルダ検索、DLL ABI 呼び出し、ホストサービス、`.exe` / スクリプト実行、優先順位・衝突・エラー処理、実行時トグル）、`kantoku_test_plugin` DLL。
+
 ## テスト
-- Node GUI テスト: 33 / 33 パス
-- CTest: 19 / 19 スイートパス
+- Node GUI テスト: 36 / 36 パス
+- CTest: 20 / 20 スイートパス
 
 ## インストール
 - Windows インストーラ: `Kantoku-0.0.6-x64-setup.exe`

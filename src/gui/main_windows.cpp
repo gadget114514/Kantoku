@@ -35,13 +35,13 @@
 #include "core/mcp/mcp_config.h"
 #include "core/mcp/mcp_manager.h"
 #include "core/mcp/mcp_tools.h"
+#include "core/plugins/plugin_host.h"
 #include "core/recall/recall.h"
 #include "core/rpc/rpc_agent.h"
 #include "core/rpc/rpc_dispatcher.h"
 #include "core/secrets/key_store.h"
 #include "core/secrets/provider_keys.h"
 #include "core/tools/builtin_tools.h"
-#include "core/tools/comfyui_tools.h"
 #include "core/tools/recall_tool.h"
 #include "core/tools/session_tools.h"
 #include "core/tools/tool_registry.h"
@@ -462,7 +462,18 @@ std::optional<std::string> handle_gui_async_message(
       }
       if (params.contains("comfyuiEnabled") &&
           params["comfyuiEnabled"].is_boolean()) {
-        doc["comfyuiEnabled"] = params["comfyuiEnabled"].get<bool>();
+        const bool enabled = params["comfyuiEnabled"].get<bool>();
+        doc["comfyuiEnabled"] = enabled;
+        nlohmann::json plugins_node =
+            doc.contains("plugins") && doc["plugins"].is_object()
+                ? doc["plugins"]
+                : nlohmann::json::object();
+        if (!plugins_node.contains("comfyui") ||
+            !plugins_node["comfyui"].is_object()) {
+          plugins_node["comfyui"] = nlohmann::json::object();
+        }
+        plugins_node["comfyui"]["enabled"] = enabled;
+        doc["plugins"] = std::move(plugins_node);
       }
       if (params.contains("contextWindow") &&
           params["contextWindow"].is_number()) {
@@ -1032,6 +1043,7 @@ struct GuiRuntime {
   std::shared_ptr<kantoku::llm::ILlmProvider> compaction_provider;
   std::unique_ptr<kantoku::agent::HybridCompactor> compactor;
   kantoku::tools::ToolRegistry tool_registry;
+  std::unique_ptr<kantoku::plugins::PluginHost> plugin_host;
   std::unique_ptr<kantoku::mcp::McpManager> mcp_manager;
   std::shared_ptr<kantoku::recall::RecallService> recall;
   kantoku::rpc::RpcDispatcherOptions options;
@@ -1161,10 +1173,17 @@ std::unique_ptr<GuiRuntime> build_gui_runtime(
   };
   kantoku::tools::register_session_tools(runtime->tool_registry,
                                          std::move(session_tool_deps));
-  kantoku::tools::ComfyUiToolDeps comfyui_deps;
-  comfyui_deps.http = runtime->http.get();
-  kantoku::tools::register_comfyui_tools(runtime->tool_registry,
-                                         std::move(comfyui_deps));
+  kantoku::plugins::PluginHostOptions plugin_options;
+  plugin_options.config_dir = kantoku::platform::resolve_config_dir();
+  plugin_options.data_dir = data_dir;
+  plugin_options.workspace = workspace;
+  plugin_options.http = runtime->http.get();
+  runtime->plugin_host = std::make_unique<kantoku::plugins::PluginHost>(
+      std::move(plugin_options));
+  runtime->plugin_host->register_tools(runtime->tool_registry);
+  for (const auto& warning : runtime->plugin_host->warnings()) {
+    gui_log(data_dir, "plugins", warning);
+  }
   if (runtime->http != nullptr) {
     std::filesystem::path skills_dir = runtime->config.tools.skills_dir;
     if (skills_dir.empty()) {

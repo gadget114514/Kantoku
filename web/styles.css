@@ -2175,6 +2175,94 @@ pre.json {
   align-items: center;
 }
 
+.composer-queue {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+
+.composer-queue[hidden] {
+  display: none;
+}
+
+.queue-head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.queue-count {
+  color: var(--faint);
+  font-weight: 400;
+  text-transform: none;
+}
+
+.queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.queue-item {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: var(--panel);
+  font-size: 11px;
+}
+
+.queue-item.cancelled {
+  opacity: 0.65;
+}
+
+.queue-state {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid rgb(245 183 78 / 45%);
+  border-radius: 999px;
+  color: var(--warn);
+  font-size: 9px;
+  white-space: nowrap;
+}
+
+.queue-state.cancelled {
+  border-color: var(--border-strong);
+  color: var(--faint);
+}
+
+.queue-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.queue-item.cancelled .queue-text {
+  text-decoration: line-through;
+}
+
+.queue-cancel,
+.queue-dismiss {
+  flex: none;
+  padding: 1px 7px;
+  font-size: 10px;
+}
+
 /* Harness pill (left of the composer input) */
 
 .composer-harness {

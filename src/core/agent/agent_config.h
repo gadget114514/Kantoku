@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -80,8 +81,12 @@ struct AgentConfig {
   // first prompt. config.json: "autoTitle": true. Off by default.
   bool auto_title = false;
   // Exposes the local ComfyUI image tool. config.json: "comfyuiEnabled": true.
-  // Off by default.
+  // Off by default. Kept as a legacy alias for plugins["comfyui"].
   bool comfyui_enabled = false;
+  // Per-plugin enable overrides read from config.json `plugins`:
+  //   "plugins": { "my-plugin": { "enabled": false } }
+  // Plugins not listed here use the plugin manifest/default.
+  std::map<std::string, bool> plugin_enabled;
   int max_turns = 0;
 };
 

@@ -74,6 +74,9 @@ struct AgentEvent {
   std::string command;
   std::string cwd;
   std::string reason;
+  // Identifies the queued follow-up consumed by a Notice event named
+  // "follow_up" so the host can retire the matching queue entry.
+  int follow_up_id = 0;
   bool requires_approval = false;
   llm::Usage usage;
   std::int64_t tokens_before = 0;
@@ -102,8 +105,18 @@ class AgentLoop {
             tools::ToolRegistry tools, ICompactor* compactor,
             AgentConfig config, AgentRunOptions options);
 
+  struct PendingFollowUp {
+    int id = 0;
+    std::string text;
+  };
+
   void steer(std::string text);
-  void follow_up(std::string text);
+  // Returns the queue id assigned to the follow-up. The id is stable for the
+  // lifetime of this run and can be used with cancel_follow_up().
+  int follow_up(std::string text);
+  // Removes one pending follow-up without stopping the current run.
+  bool cancel_follow_up(int id);
+  std::vector<PendingFollowUp> pending_follow_ups() const;
   // Stops the run immediately instead of queueing another LLM turn.
   void cancel();
   // Moves the run's session persistence to a detached background file before
@@ -123,7 +136,7 @@ class AgentLoop {
   void apply_steering(AgentRunResult& result,
                       const AgentEventCallback& on_event);
   void apply_background_detach_if_requested();
-  bool pop_followup(std::string& text);
+  bool pop_followup(int& id, std::string& text);
   bool maybe_compact(const std::string& brief,
                      const AgentEventCallback& on_event);
   void record_usage(Role role, const llm::Usage& usage);
@@ -140,7 +153,8 @@ class AgentLoop {
 
   mutable std::mutex queue_mutex_;
   std::vector<std::string> steering_;
-  std::vector<std::string> followups_;
+  std::vector<PendingFollowUp> followups_;
+  int next_followup_id_ = 1;
   bool leading_brief_used_ = false;
   std::atomic<bool> abort_requested_{false};
   std::atomic<bool> cancel_requested_{false};

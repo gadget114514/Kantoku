@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "id": "comfyui",
+  "name": "ComfyUI",
+  "description": "Local ComfyUI image generation through the native ComfyUI API.",
+  "version": "1.0.0",
+  "enabled": false,
+  "timeoutMs": 30000,
+  "tools": [
+    {
+      "name": "comfyui",
+      "description": "Run a local ComfyUI workflow through the native API: POST /prompt, poll /history, download /view, and save images under out/comfyui. action='config' gets or sets the ComfyUI base URL (persisted in config.json); action='workflows' lists the bundled API-format workflows; action='generate' injects prompt/size/seed/steps/cfg/sampler into the workflow. Only loopback base URLs are accepted.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["config", "workflows", "generate"],
+            "description": "Operation to run."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "Image prompt. Required for generate."
+          },
+          "workflow": {
+            "type": "string",
+            "description": "Workflow name or JSON path (default z-image-turbo)."
+          },
+          "negativePrompt": { "type": "string" },
+          "size": {
+            "type": "string",
+            "description": "WxH, e.g. 1024x1024 (default from the workflow)."
+          },
+          "n": { "type": "integer", "minimum": 1, "maximum": 4 },
+          "seed": { "type": "integer" },
+          "steps": { "type": "integer" },
+          "cfg": { "type": "number" },
+          "sampler": { "type": "string" },
+          "scheduler": { "type": "string" },
+          "denoise": { "type": "number" },
+          "outputDir": {
+            "type": "string",
+            "description": "Relative output folder under the workspace (default out/comfyui)."
+          },
+          "timeoutSeconds": { "type": "integer", "minimum": 10 },
+          "baseUrl": {
+            "type": "string",
+            "description": "Loopback ComfyUI URL. For action='config', omit to read or set to persist (default http://127.0.0.1:8188)."
+          }
+        },
+        "required": ["action"],
+        "additionalProperties": false
+      },
+      "writesFiles": false,
+      "sideEffects": true
+    }
+  ]
+}

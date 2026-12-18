@@ -142,9 +142,17 @@ if (Test-Path -LiteralPath $StageDir) {
 }
 New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
 
-Copy-Item -LiteralPath (Find-Artifact 'kantoku.exe') -Destination $StageDir
+$guiExe = Find-Artifact 'kantoku.exe'
+Copy-Item -LiteralPath $guiExe -Destination $StageDir
 Copy-Item -LiteralPath (Find-Artifact 'kantoku-cli.exe') -Destination $StageDir
 Copy-Item -LiteralPath (Find-Artifact 'ktk.exe') -Destination $StageDir
+$guiPlugins = Join-Path (Split-Path -Parent $guiExe) 'plugins'
+if (Test-Path -LiteralPath $guiPlugins) {
+    Copy-Item -LiteralPath $guiPlugins -Destination $StageDir -Recurse -Force
+    Get-ChildItem -LiteralPath (Join-Path $StageDir 'plugins') -Recurse -File |
+        Where-Object { $_.Extension -in '.pdb', '.lib', '.exp', '.ilk' } |
+        Remove-Item -Force
+}
 foreach ($helper in @('free-llm-list.exe', 'awesome-free-ai-apis.exe', 'predefined-ai-apis.exe')) {
     Copy-Item -LiteralPath (Find-Artifact $helper) -Destination $StageDir
 }

@@ -28,13 +28,15 @@ Kantoku には `local-llm-apis` カタログが同梱されています。
 2. `local-llm-apis` を **Load / Reload**
 3. **New Session** で provider `Ollama (local)` を選択
 
-## 3. ComfyUI（native ツール）
+## 3. ComfyUI（組み込みプラグイン）
 
-ComfyUI は LLM provider ではなく、`comfyui` ツールで native API
-（`POST /prompt` → `/history/{id}` → `/view`）を呼び出します。
+ComfyUI は LLM provider ではなく、組み込みプラグイン `comfyui` が公開する
+`comfyui` ツールで native API（`POST /prompt` → `/history/{id}` → `/view`）を
+呼び出します。プラグイン機構の詳細は [`doc/plugins.md`](plugins.md) を参照してください。
 
 1. ComfyUI を起動（既定 `http://127.0.0.1:8188`）
-2. **Settings → Display** で **Enable ComfyUI tool** をオン（既定はオフ）
+2. **Settings → Display** で **Enable ComfyUI plugin** をオン、または `config.json` に
+   `"plugins": { "comfyui": { "enabled": true } }`（従来の `"comfyuiEnabled": true` も可）を設定（既定はオフ）
 3. `misc/comfyui-workflows/` に API 形式の workflow JSON を置く
    - `z_image_turbo.json` / `sdxl_lightning.json` / `sd15.json` を同梱
 4. セッションで `comfyui` ツールを呼ぶ

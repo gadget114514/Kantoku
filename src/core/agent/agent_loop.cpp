@@ -236,9 +236,27 @@ void AgentLoop::steer(std::string text) {
   abort_requested_.store(true);
 }
 
-void AgentLoop::follow_up(std::string text) {
+int AgentLoop::follow_up(std::string text) {
   std::lock_guard<std::mutex> guard(queue_mutex_);
-  followups_.push_back(std::move(text));
+  const int id = next_followup_id_++;
+  followups_.push_back(PendingFollowUp{id, std::move(text)});
+  return id;
+}
+
+bool AgentLoop::cancel_follow_up(int id) {
+  std::lock_guard<std::mutex> guard(queue_mutex_);
+  for (auto it = followups_.begin(); it != followups_.end(); ++it) {
+    if (it->id == id) {
+      followups_.erase(it);
+      return true;
+    }
+  }
+  return false;
+}
+
+std::vector<AgentLoop::PendingFollowUp> AgentLoop::pending_follow_ups() const {
+  std::lock_guard<std::mutex> guard(queue_mutex_);
+  return followups_;
 }
 
 void AgentLoop::cancel() {
@@ -337,12 +355,13 @@ void AgentLoop::apply_steering(AgentRunResult& result,
   }
 }
 
-bool AgentLoop::pop_followup(std::string& text) {
+bool AgentLoop::pop_followup(int& id, std::string& text) {
   std::lock_guard<std::mutex> guard(queue_mutex_);
   if (followups_.empty()) {
     return false;
   }
-  text = std::move(followups_.front());
+  id = followups_.front().id;
+  text = std::move(followups_.front().text);
   followups_.erase(followups_.begin());
   return true;
 }
@@ -828,8 +847,9 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
       continue;
     }
 
+    int followup_id = 0;
     std::string followup;
-    if (pop_followup(followup)) {
+    if (pop_followup(followup_id, followup)) {
       session_.append_message("user", followup);
       ++result.followups_consumed;
       if (on_event) {
@@ -837,6 +857,7 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
         emitted.type = AgentEventType::Notice;
         emitted.name = "follow_up";
         emitted.text = followup;
+        emitted.follow_up_id = followup_id;
         on_event(emitted);
       }
       continue;

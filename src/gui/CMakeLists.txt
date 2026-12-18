@@ -122,5 +122,13 @@ if(TARGET kantoku_pty)
   target_link_libraries(kantoku PRIVATE kantoku_pty)
 endif()
 
+if(TARGET kantoku_plugin_comfyui)
+  add_dependencies(kantoku kantoku_plugin_comfyui)
+  add_custom_command(TARGET kantoku POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "$<TARGET_FILE_DIR:kantoku_plugin_comfyui>"
+            "$<TARGET_FILE_DIR:kantoku>/plugins/comfyui")
+endif()
+
 set_target_properties(kantoku PROPERTIES
   VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")

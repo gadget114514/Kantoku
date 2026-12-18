@@ -61,7 +61,7 @@
 - **タブ 3：File Permissions（全体設定）**
   - ワークスペース全体に対する読み取り・書き込み・拒否フォルダを遅延ロード式ツリービューで設定し、`gui-state.json`（`globalPermissions`）へ保存する。
 - **Display タブ**
-  - UI 言語、チャット表示、ComfyUI ツールの有効化を設定する。
+  - UI 言語、チャット表示、ComfyUI プラグイン（ツール）の有効化を設定する。
 - **Context タブ**
   - コンテキストサイズ（トークン数、既定 200,000、範囲 1,024〜10,000,000）を設定する。値は `config.json` の `compaction.contextWindow` に保存され、トップバーと Resources の `使用量 / 上限` 表示および自動コンテキスト圧縮の閾値へ即時反映される。
 - **ワークスペース単位の信頼**
@@ -131,8 +131,8 @@
 
 ## 6. エージェント組み込みツールと MCP 接続
 
-1. **組み込みツール（`src/core/tools/builtin_tools.cpp` / `src/core/tools/session_tools.cpp` / `src/core/mcp/mcp_tools.cpp`）**
-   - `read` / `write` / `edit` / `bash` / `session` / `comfyui` / `mcp` の 7 ツール（＋ Recall 連携用 `memory`、進捗共有用 `progress`）を基本構成とする：
+1. **組み込みツール（`src/core/tools/builtin_tools.cpp` / `src/core/tools/session_tools.cpp` / `src/core/mcp/mcp_tools.cpp`）とプラグイン（`src/core/plugins/`）**
+   - `read` / `write` / `edit` / `bash` / `session` / `mcp` のコアツール（＋ Recall 連携用 `memory`、進捗共有用 `progress`）に加え、`PluginHost` がプラグインフォルダを検索して `plugin.json` を読み込み、`.dll`（共有ライブラリ）/ `.exe`（実行ファイル）/ スクリプトファイル（`.py` / `.js` / `.ps1` / `.sh` など）をプラグインとして登録する。同梱の ComfyUI プラグインは `src/plugins/comfyui` の共有ライブラリ（`comfyui.dll` など）としてステージされる。プラグインの追加方法・マニフェスト・DLL ABI・プロトコル・有効化設定は [`doc/plugins.md`](plugins.md) を参照：
      - `read` / `write` / `edit` / `bash` のアクセス制御は「ツリービュー設定」「手動エディット設定」「ApprovalGate 承認」の 3 系統からなり、次の優先順位（安全側優先）で評価する：
        1. **明示拒否（最優先）**：ツリービュー（`🔒 Permissions` / `/permissions`）または JSON で `deniedDirs` に指定されたフォルダは常に拒否する（`permission_denied`）
        2. **ツリービューでの設定データ**：`gui-state.json` の `allowedReadDirs` / `allowedWriteDirs` が指定されている場合はそれを適用する
@@ -143,7 +143,7 @@
      - `edit`：ワークスペース内ファイルの一意一致テキスト置換（`oldText` → `newText`）
      - `bash`：ワークスペース内でのシェルコマンド実行（Windows は `powershell.exe -NoProfile -NonInteractive -Command` + UTF-8 出力変換、POSIX は `/bin/sh -c`、生ログ保存＋末尾優先投影）
      - `session`：`action: "publish"` で自セッションの構造化出力（`summary` / `decisions` / `artifacts` / `openIssues`、または `output.ports`）をセッショングラフへ publish し、接続先セッションへ配送・必要なら wake する。ポート検証・バージョン更新・差分配送は `SessionManager` の `publish_output` を再利用する
-     - `comfyui`：`action: "config"` で接続先 URL の取得／変更（`config.json` の `comfyuiBaseUrl`）、`action: "workflows"` で `misc/comfyui-workflows/` の workflow 一覧、`action: "generate"` で native ComfyUI API（`POST /prompt` → `/history/{id}` → `/view`）を実行し、生成画像を `out/comfyui/` に保存する（loopback URL のみ）
+     - `comfyui`（組み込みプラグイン）：`action: "config"` で接続先 URL の取得／変更（`config.json` の `comfyuiBaseUrl`）、`action: "workflows"` で `misc/comfyui-workflows/` の workflow 一覧、`action: "generate"` で native ComfyUI API（`POST /prompt` → `/history/{id}` → `/view`）を実行し、生成画像を `out/comfyui/` に保存する（loopback URL のみ）。有効化は `config.json` の `plugins.comfyui.enabled`（または従来の `comfyuiEnabled`）による
      - `mcp`：`action`（`list` / `enable` / `disable` / `register`）で MCP サーバーの登録・有効化・無効化・一覧取得を行う
 2. **MCP ツール登録（`src/gui/main_windows.cpp`）**
    - GUI 起動時に `McpManager` を初期化し、`kantoku::mcp::register_mcp_tools(tool_registry, mcp_manager)` により `mcp` ツールおよび設定済み MCP サーバーの展開ツール群をエージェントへ登録する。`McpManager` は `WorkspaceTrustStore` を動的に参照し、`reload_config()` でユーザー設定と信頼済みワークスペースの `.kantoku/mcp.json` を再読込する。

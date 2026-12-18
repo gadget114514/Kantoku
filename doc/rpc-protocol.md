@@ -202,9 +202,10 @@ Task JSON は設計書 6.2 節の形式（`id`, `projectId`, `parentId`, `title`
 | :--- | :--- | :--- |
 | `agent.prompt` | `prompt`, `sessionId?`, `model?`, `harness?`, `provider?`, `apiKeySpec?`, `allowedDirs?`, `allowedReadDirs?`, `allowedWriteDirs?`, `deniedDirs?`, `maxTurns?`, `runId?`, `skipTopicCheck?` | `runId`, `sessionId`, `status`, `text`, `turns`, `toolCalls`, `steeringConsumed`, `followupsConsumed`, `usage`, `error`。話題転換が提案された場合は実行せず `{status:"topic_shift_proposed", proposal:{proposalId,title,harness,confidence,prompt}}` を返す。 |
 | `agent.steer` | `text`, `sessionId?` | `{ok, sessionId, action:"steer"}` |
-| `agent.follow_up` | `text`, `sessionId?` | `{ok, sessionId, action:"follow_up"}` |
-| `agent.cancel` | `sessionId?` | `{ok, sessionId, action:"cancel"}`（キャンセルは steering メッセージとして次ターンに届く） |
-| `agent.status` | なし | `configured`, `running`, `sessionId`, `runId`, `runs` |
+| `agent.follow_up` | `text`, `sessionId?` | `{ok, sessionId, action:"follow_up", followUpId}`（`followUpId` は実行中のキュー項目を個別キャンセルするための ID） |
+| `agent.follow_up_cancel` | `followUpId`, `sessionId?` | `{ok, sessionId, action:"follow_up_cancel", followUpId}`。指定した待機中 follow-up だけをキューから取り消す（実行中のターンは継続） |
+| `agent.cancel` | `sessionId?` | `{ok, sessionId, action:"cancel"}`（実行中の停止と保留中の steering / follow-up の破棄。UI は follow-up のキュー表示をキャンセル済みとして保持する） |
+| `agent.status` | なし | `configured`, `running`, `sessionId`, `runId`, `runs`, `activeRuns[]`（`activeRuns[]` には各実行の `followUps[]`（`id`, `text`）を含む） |
 
 `agent.prompt` 実行中は以下が `event` としてストリームされる:
 
@@ -214,7 +215,7 @@ Task JSON は設計書 6.2 節の形式（`id`, `projectId`, `parentId`, `title`
 | `agent.tool_call` | `runId`, `sessionId`, `tool`, `arguments` |
 | `agent.tool_result` | `runId`, `sessionId`, `tool`, `detail`, `text` |
 | `agent.command_suggestion` | `runId`, `sessionId`, `suggestionId`, `command`, `cwd`, `reason`, `tool`, `requiresApproval`。危険な `bash` コマンドは `requiresApproval:true` で承認カードを表示し、`suggest_command` ツールによる推薦コマンドは `requiresApproval:false` の実行／コピーカードを表示する。 |
-| `agent.notice` | `runId`, `sessionId`, `name`, `detail`, `text` |
+| `agent.notice` | `runId`, `sessionId`, `name`, `detail`, `text`。`name:"follow_up"` の場合は消費したキュー項目の `followUpId` を含む。 |
 | `agent.compaction` | `runId`, `sessionId`, `summary`, `tokensBefore`, `tokensAfter`, `text` |
 | `agent.usage` | `runId`, `sessionId`, `usage`（`inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `totalTokens`） |
 | `agent.done` | `runId`, `sessionId`, `status`（`completed` / `max_turns` / `error` / `empty`）, `text`, `turns`, `toolCalls`, `usage`, `error?` |

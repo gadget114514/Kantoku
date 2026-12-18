@@ -115,7 +115,18 @@ class IAgentService {
   virtual bool steer(const std::string& session_id, const std::string& text,
                      std::string* error) = 0;
   virtual bool follow_up(const std::string& session_id,
-                         const std::string& text, std::string* error) = 0;
+                         const std::string& text, std::string* error,
+                         int* follow_up_id = nullptr) = 0;
+  // Removes one pending follow-up from the active run's queue.
+  virtual bool cancel_follow_up(const std::string& session_id,
+                                int follow_up_id, std::string* error) {
+    (void)session_id;
+    (void)follow_up_id;
+    if (error != nullptr) {
+      *error = "cancelling queued follow-ups is not supported by this runtime";
+    }
+    return false;
+  }
   virtual bool cancel(const std::string& session_id, std::string* error) = 0;
   // Detaches the active foreground run into the background so the session is
   // immediately usable while the run finishes and reports back.
@@ -222,7 +233,9 @@ class SessionAgentService final : public IAgentService {
   bool steer(const std::string& session_id, const std::string& text,
              std::string* error) override;
   bool follow_up(const std::string& session_id, const std::string& text,
-                 std::string* error) override;
+                 std::string* error, int* follow_up_id = nullptr) override;
+  bool cancel_follow_up(const std::string& session_id, int follow_up_id,
+                        std::string* error) override;
   bool cancel(const std::string& session_id, std::string* error) override;
   nlohmann::json status() const override;
   std::string suggest_session_title(const std::string& content,

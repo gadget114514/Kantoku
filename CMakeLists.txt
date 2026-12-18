@@ -152,21 +152,44 @@ add_library(kantoku_core STATIC
   src/core/tools/tool_registry.cpp
   src/core/tools/builtin_tools.cpp
   src/core/tools/progress_tool.cpp
-  src/core/tools/comfyui_tools.cpp
   src/core/tools/session_tools.cpp
+  src/core/plugins/plugin_host.cpp
   src/core/tools/supervisor_tools.cpp
 )
 target_include_directories(kantoku_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(kantoku_core PUBLIC ${KANTOKU_JSON_TARGET})
 target_compile_features(kantoku_core PUBLIC cxx_std_20)
 target_compile_definitions(kantoku_core PUBLIC KANTOKU_VERSION="${PROJECT_VERSION}")
+set_target_properties(kantoku_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(WIN32)
   target_link_libraries(kantoku_core PUBLIC winhttp advapi32 shell32 ws2_32)
 else()
   find_package(Threads REQUIRED)
   find_package(CURL REQUIRED)
-  target_link_libraries(kantoku_core PUBLIC Threads::Threads CURL::libcurl)
+  target_link_libraries(kantoku_core PUBLIC Threads::Threads CURL::libcurl
+                                               ${CMAKE_DL_LIBS})
 endif()
+
+# Bundled tool plugin: built as a standalone shared library and discovered by
+# PluginHost from <exe-dir>/plugins/comfyui/plugin.json.
+add_library(kantoku_plugin_comfyui SHARED
+  src/plugins/comfyui/comfyui_plugin.cpp
+)
+target_link_libraries(kantoku_plugin_comfyui PRIVATE kantoku_core)
+target_compile_features(kantoku_plugin_comfyui PRIVATE cxx_std_20)
+set_target_properties(kantoku_plugin_comfyui PROPERTIES
+  OUTPUT_NAME "comfyui"
+  PREFIX ""
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins/comfyui"
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins/comfyui"
+  ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins/comfyui"
+)
+add_custom_command(TARGET kantoku_plugin_comfyui POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/plugins/comfyui/plugin.json"
+          "$<TARGET_FILE_DIR:kantoku_plugin_comfyui>/plugin.json"
+  COMMENT "Staging ComfyUI plugin manifest"
+)
 
 add_library(kantoku_tui STATIC
   src/tui/screen.cpp
@@ -322,6 +345,17 @@ foreach(_loader_host kantoku-cli ktk)
             "$<TARGET_FILE_DIR:${_loader_host}>")
 endforeach()
 
+# Stage bundled plugins next to CLI hosts.
+foreach(_plugin_host kantoku-cli ktk)
+  if(TARGET kantoku_plugin_comfyui)
+    add_dependencies(${_plugin_host} kantoku_plugin_comfyui)
+    add_custom_command(TARGET ${_plugin_host} POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_directory
+              "$<TARGET_FILE_DIR:kantoku_plugin_comfyui>"
+              "$<TARGET_FILE_DIR:${_plugin_host}>/plugins/comfyui")
+  endif()
+endforeach()
+
 if(KANTOKU_ENABLE_GUI)
   add_subdirectory(src/gui)
 endif()
@@ -397,6 +431,26 @@ target_compile_definitions(kantoku_agent_tests PRIVATE
 )
 add_test(NAME kantoku_agent_tests COMMAND kantoku_agent_tests)
 
+add_library(kantoku_test_plugin SHARED
+  tests/plugin_test_dll.cpp
+)
+target_include_directories(kantoku_test_plugin PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+target_link_libraries(kantoku_test_plugin PRIVATE ${KANTOKU_JSON_TARGET})
+target_compile_features(kantoku_test_plugin PRIVATE cxx_std_20)
+
+add_executable(kantoku_plugin_tests
+  tests/test_plugins.cpp
+)
+target_link_libraries(kantoku_plugin_tests PRIVATE kantoku_core)
+target_compile_definitions(kantoku_plugin_tests PRIVATE
+  KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/plugin-test-tmp"
+  KANTOKU_TEST_PLUGIN_FILE="$<TARGET_FILE:kantoku_test_plugin>"
+)
+add_dependencies(kantoku_plugin_tests kantoku_test_plugin)
+add_test(NAME kantoku_plugin_tests COMMAND kantoku_plugin_tests)
+
 add_executable(kantoku_harness_tests
   tests/test_harness.cpp
   tests/test_harness_main.cpp
@@ -424,7 +478,9 @@ add_executable(kantoku_supervisor_tests
 target_link_libraries(kantoku_supervisor_tests PRIVATE kantoku_core)
 target_compile_definitions(kantoku_supervisor_tests PRIVATE
   KANTOKU_TEST_TEMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/supervisor-test-tmp"
+  KANTOKU_TEST_COMFYUI_PLUGIN_DIR="$<TARGET_FILE_DIR:kantoku_plugin_comfyui>"
 )
+add_dependencies(kantoku_supervisor_tests kantoku_plugin_comfyui)
 add_test(NAME kantoku_supervisor_tests COMMAND kantoku_supervisor_tests)
 
 add_executable(kantoku_hancho_tests

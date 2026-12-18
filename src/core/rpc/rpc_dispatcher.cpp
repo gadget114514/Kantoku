@@ -69,6 +69,15 @@ std::string require_string(const nlohmann::json& params, const char* key) {
   return *value;
 }
 
+int require_int(const nlohmann::json& params, const char* key) {
+  if (!params.is_object() || !params.contains(key) ||
+      !params.at(key).is_number_integer()) {
+    fail(ErrorCode::InvalidParams,
+         std::string("missing required integer parameter: ") + key);
+  }
+  return params.at(key).get<int>();
+}
+
 nlohmann::json status_usage_json(const session::UsageTotals& totals) {
   return usage_totals_to_json(totals);
 }
@@ -1055,6 +1064,9 @@ void RpcDispatcher::register_methods() {
   });
   register_method("agent.follow_up", [this](const auto& p) {
     return agent_control("follow_up", p);
+  });
+  register_method("agent.follow_up_cancel", [this](const auto& p) {
+    return agent_control("follow_up_cancel", p);
   });
   register_method("agent.cancel", [this](const auto& p) {
     return agent_control("cancel", p);
@@ -3635,10 +3647,15 @@ nlohmann::json RpcDispatcher::agent_control(const std::string& action,
   const std::string id = session_id_param(params);
   std::string error;
   bool ok = false;
+  int follow_up_id = 0;
   if (action == "steer") {
     ok = agent_->steer(id, require_string(params, "text"), &error);
   } else if (action == "follow_up") {
-    ok = agent_->follow_up(id, require_string(params, "text"), &error);
+    ok = agent_->follow_up(id, require_string(params, "text"), &error,
+                           &follow_up_id);
+  } else if (action == "follow_up_cancel") {
+    follow_up_id = require_int(params, "followUpId");
+    ok = agent_->cancel_follow_up(id, follow_up_id, &error);
   } else {
     ok = agent_->cancel(id, &error);
   }
@@ -3647,7 +3664,11 @@ nlohmann::json RpcDispatcher::agent_control(const std::string& action,
          error.empty() ? "agent is not running" : error,
          {{"sessionId", id}, {"action", action}});
   }
-  return {{"ok", true}, {"sessionId", id}, {"action", action}};
+  nlohmann::json result = {{"ok", true}, {"sessionId", id}, {"action", action}};
+  if (action == "follow_up" || action == "follow_up_cancel") {
+    result["followUpId"] = follow_up_id;
+  }
+  return result;
 }
 
 nlohmann::json RpcDispatcher::agent_status(const nlohmann::json& params) {

@@ -234,6 +234,7 @@ class FakeAgentService final : public rpc::IAgentService {
  public:
   std::string last_steer;
   std::string last_follow_up;
+  int cancelled_follow_up_id = 0;
   bool cancel_called = false;
   bool running = false;
 
@@ -262,10 +263,20 @@ class FakeAgentService final : public rpc::IAgentService {
     return true;
   }
   bool follow_up(const std::string& session_id, const std::string& text,
-                 std::string* error) override {
+                 std::string* error, int* follow_up_id) override {
     (void)session_id;
     (void)error;
     last_follow_up = text;
+    if (follow_up_id != nullptr) {
+      *follow_up_id = 42;
+    }
+    return true;
+  }
+  bool cancel_follow_up(const std::string& session_id, int follow_up_id,
+                        std::string* error) override {
+    (void)session_id;
+    (void)error;
+    cancelled_follow_up_id = follow_up_id;
     return true;
   }
   bool cancel(const std::string& session_id, std::string* error) override {
@@ -892,7 +903,14 @@ void test_agent_and_usage(rpc::RpcDispatcher& dispatcher, RpcClient& client,
   const json follow = result_of(
       client.call("agent.follow_up", {{"text", "then summarize"}}));
   CHECK(follow.value("ok", false));
+  CHECK(follow.value("followUpId", 0) == 42);
   CHECK(fake.last_follow_up == "then summarize");
+
+  const json follow_cancelled = result_of(
+      client.call("agent.follow_up_cancel", {{"followUpId", 42}}));
+  CHECK(follow_cancelled.value("ok", false));
+  CHECK(follow_cancelled.value("followUpId", 0) == 42);
+  CHECK(fake.cancelled_follow_up_id == 42);
 
   const json cancelled = result_of(client.call("agent.cancel"));
   CHECK(cancelled.value("ok", false));
