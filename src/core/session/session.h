@@ -26,6 +26,8 @@ enum class EntryType {
   TaskLink,
   Usage,
   Label,
+  CommandSuggestion,
+  CommandDecision,
   Unknown,
 };
 
@@ -182,6 +184,13 @@ class Session {
                                  const std::string& errorClass = {});
   std::string append_label(const std::string& targetId,
                            const std::string& note = {});
+  std::string append_command_suggestion(const std::string& command,
+                                        const std::string& cwd,
+                                        const std::string& reason = {},
+                                        const std::string& tool = {},
+                                        bool requires_approval = false);
+  std::string append_command_decision(const std::string& suggestion_id,
+                                      const std::string& decision);
   std::string append_task_link(const std::string& action,
                                const std::string& taskId,
                                const std::string& note = {});

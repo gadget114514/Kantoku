@@ -37,12 +37,22 @@ struct AgentRunOptions {
                      const std::filesystem::path& target_path,
                      const std::string& reason)>
       approve_outside_path;
+  // Dangerous-command handling hooks supplied by the host (GUI/RPC). When
+  // request_command_decision is set, the agent waits for the user to approve
+  // or deny the dangerous command in the chat card; otherwise it returns a
+  // non-blocking approval_required tool result.
+  std::function<bool(const std::string& command)> is_command_allowed;
+  std::function<bool(const std::string& command)> allow_command;
+  std::function<std::string(const std::string& suggestion_id,
+                            const std::function<bool()>& cancelled)>
+      request_command_decision;
 };
 
 enum class AgentEventType {
   TextDelta,
   ToolCall,
   ToolResult,
+  CommandSuggestion,
   Progress,
   Notice,
   Compaction,
@@ -58,6 +68,13 @@ struct AgentEvent {
   std::string text;
   std::string name;
   std::string detail;
+  // Populated for CommandSuggestion events / persisted command_suggestion
+  // entries. The chat renders these as a card with Run and Copy buttons.
+  std::string suggestion_id;
+  std::string command;
+  std::string cwd;
+  std::string reason;
+  bool requires_approval = false;
   llm::Usage usage;
   std::int64_t tokens_before = 0;
   std::int64_t tokens_after = 0;

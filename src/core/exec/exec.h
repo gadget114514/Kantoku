@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/exec/command_risk.h"
 #include "core/exec/json_transfer.h"
 #include "core/exec/log_store.h"
 #include "core/exec/process.h"

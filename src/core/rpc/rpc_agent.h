@@ -69,6 +69,11 @@ struct AgentPromptRequest {
                      const std::filesystem::path& target_path,
                      const std::string& reason)>
       approve_outside_path;
+  std::function<bool(const std::string& command)> is_command_allowed;
+  std::function<bool(const std::string& command)> allow_command;
+  std::function<std::string(const std::string& suggestion_id,
+                            const std::function<bool()>& cancelled)>
+      request_command_decision;
 };
 
 struct SessionTitleOptions {

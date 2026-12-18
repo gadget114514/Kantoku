@@ -6,6 +6,7 @@
 #include <sstream>
 #include <utility>
 
+#include "core/exec/command_risk.h"
 #include "core/exec/text.h"
 #include "platform/platform.h"
 
@@ -36,6 +37,64 @@ std::string json_string(const nlohmann::json& object, const char* key) {
     return {};
   }
   return it->get<std::string>();
+}
+
+bool path_is_within_dir(const std::filesystem::path& base,
+                        const std::filesystem::path& candidate) {
+  std::error_code ec;
+  const auto relative = std::filesystem::relative(candidate, base, ec);
+  if (ec) {
+    return false;
+  }
+  if (relative.empty()) {
+    return true;
+  }
+  if (relative.is_absolute()) {
+    return false;
+  }
+  const std::string text = relative.generic_string();
+  return text != ".." && text.rfind("../", 0) != 0;
+}
+
+std::filesystem::path resolve_suggestion_cwd(const std::string& workdir,
+                                             const AgentRunOptions& options) {
+  std::filesystem::path workspace = options.workspace;
+  if (workspace.empty()) {
+    workspace = std::filesystem::current_path();
+  }
+  std::error_code ec;
+  workspace = platform::canonicalize_for_security(
+      std::filesystem::absolute(workspace, ec));
+  if (workdir.empty()) {
+    return workspace;
+  }
+  std::filesystem::path candidate = platform::path_from_utf8(workdir);
+  if (candidate.is_relative()) {
+    candidate = workspace / candidate;
+  }
+  candidate = platform::canonicalize_for_security(candidate);
+  if (platform::path_is_in_private_dir(candidate) ||
+      !std::filesystem::is_directory(candidate, ec)) {
+    return workspace;
+  }
+  bool allowed = path_is_within_dir(workspace, candidate);
+  const auto check_dirs = [&](const std::vector<std::filesystem::path>& dirs) {
+    if (allowed) {
+      return;
+    }
+    for (const auto& dir : dirs) {
+      if (!dir.empty() &&
+          path_is_within_dir(platform::canonicalize_for_security(dir),
+                             candidate)) {
+        allowed = true;
+        return;
+      }
+    }
+  };
+  check_dirs(options.allowed_dirs);
+  check_dirs(options.allowed_read_dirs);
+  check_dirs(options.allowed_write_dirs);
+  return allowed ? candidate : workspace;
 }
 
 std::string truncate_tail(std::string text, std::size_t max_bytes) {
@@ -594,12 +653,8 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
           }
         }
 
-        tools::ToolResult tool_result;
-        if (!arguments_ok) {
-          tool_result = tools::ToolResult::failure(
-              "tool arguments must be a JSON object: " + call.arguments,
-              "invalid_arguments");
-        } else {
+        const auto invoke_tool = [&](const std::string& name,
+                                     const nlohmann::json& args) {
           tools::ToolContext tool_context;
           tool_context.workspace = options_.workspace;
           tool_context.data_dir = options_.data_dir;
@@ -612,7 +667,130 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
           // RPC without a harness, TUI) did not list it.
           platform::append_private_dir_deny(&tool_context.denied_dirs);
           tool_context.approve_outside_path = options_.approve_outside_path;
-          tool_result = tools_.invoke(call.name, arguments, tool_context);
+          return tools_.invoke(name, args, tool_context);
+        };
+        const auto emit_command_suggestion =
+            [&](const std::string& suggestion_id,
+                const std::string& command,
+                const std::string& cwd_text,
+                const std::string& reason,
+                bool requires_approval) {
+              if (!on_event) {
+                return;
+              }
+              AgentEvent emitted;
+              emitted.type = AgentEventType::CommandSuggestion;
+              emitted.name = call.name;
+              emitted.suggestion_id = suggestion_id;
+              emitted.command = command;
+              emitted.cwd = cwd_text;
+              emitted.reason = reason;
+              emitted.requires_approval = requires_approval;
+              on_event(emitted);
+            };
+
+        tools::ToolResult tool_result;
+        const std::string bash_command =
+            arguments_ok && call.name == "bash"
+                ? json_string(arguments, "command")
+                : std::string();
+        const exec::CommandRisk risk =
+            bash_command.empty()
+                ? exec::CommandRisk{}
+                : exec::classify_command_risk(bash_command);
+        if (!arguments_ok) {
+          tool_result = tools::ToolResult::failure(
+              "tool arguments must be a JSON object: " + call.arguments,
+              "invalid_arguments");
+        } else if (call.name == "suggest_command") {
+          const std::string command = json_string(arguments, "command");
+          if (command.empty()) {
+            tool_result = tools::ToolResult::failure(
+                "suggest_command requires a non-empty 'command'",
+                "invalid_arguments");
+          } else if (platform::text_mentions_private_dir(command)) {
+            tool_result = tools::ToolResult::failure(
+                "command mentions the private secrets folder",
+                "permission_denied");
+          } else {
+            const std::filesystem::path cwd = resolve_suggestion_cwd(
+                json_string(arguments, "workdir"), options_);
+            const std::string cwd_text = platform::path_to_utf8(cwd);
+            const std::string reason = json_string(arguments, "reason");
+            const std::string suggestion_id =
+                session_.append_command_suggestion(command, cwd_text, reason,
+                                                   call.name, false);
+            emit_command_suggestion(suggestion_id, command, cwd_text, reason,
+                                    false);
+            tool_result = tools::ToolResult::success(
+                "Command suggestion card shown to the user; the command was "
+                "not executed.\ncommand: " +
+                command +
+                "\nWait for the user to run or copy it from the card.");
+          }
+        } else if (risk.dangerous) {
+          const bool allowed_by_rule =
+              options_.is_command_allowed &&
+              options_.is_command_allowed(bash_command);
+          if (allowed_by_rule) {
+            tool_result = invoke_tool(call.name, arguments);
+          } else {
+            const std::filesystem::path cwd = resolve_suggestion_cwd(
+                json_string(arguments, "workdir"), options_);
+            const std::string cwd_text = platform::path_to_utf8(cwd);
+            const bool has_decision_callback =
+                static_cast<bool>(options_.request_command_decision);
+            const std::string suggestion_id = session_.append_command_suggestion(
+                bash_command, cwd_text, risk.reason, call.name,
+                has_decision_callback);
+            emit_command_suggestion(suggestion_id, bash_command, cwd_text,
+                                    risk.reason, has_decision_callback);
+            if (has_decision_callback) {
+              const std::string decision = options_.request_command_decision(
+                  suggestion_id, [this] {
+                    return cancel_requested_.load() || abort_requested_.load();
+                  });
+              if (decision == "approved" || decision == "always") {
+                if (decision == "always" && options_.allow_command) {
+                  options_.allow_command(bash_command);
+                }
+                session_.append_command_decision(suggestion_id, decision);
+                tool_result = invoke_tool(call.name, arguments);
+              } else {
+                std::string status = "expired";
+                std::string message;
+                std::string error_class = "approval_denied";
+                if (decision == "denied") {
+                  status = "denied";
+                  message = "the user denied this dangerous command";
+                } else if (decision == "cancelled") {
+                  status = "cancelled";
+                  message = "approval for this dangerous command was cancelled";
+                  error_class = "approval_cancelled";
+                } else {
+                  message = "the dangerous command was not approved in time";
+                }
+                session_.append_command_decision(suggestion_id, status);
+                tool_result = tools::ToolResult::failure(
+                    message + ":\n" + bash_command +
+                        "\nDo not retry this command automatically.",
+                    error_class);
+              }
+            } else {
+              tool_result = tools::ToolResult::failure(
+                  "dangerous command was not executed automatically (" +
+                      risk.reason +
+                      "). A command suggestion card was shown in the chat for "
+                      "the user to run:\n" +
+                      bash_command +
+                      "\nDo not retry the same command automatically; ask the "
+                      "user to run it from the card or propose a safer "
+                      "alternative.",
+                  "approval_required");
+            }
+          }
+        } else {
+          tool_result = invoke_tool(call.name, arguments);
         }
 
         apply_background_detach_if_requested();

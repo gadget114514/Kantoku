@@ -1136,6 +1136,37 @@ test("assistant messages strip leaked think tags and fold reasoning", () => {
   assert.equal(model.text, "final answer");
 });
 
+test("command_suggestion entries become runnable chat cards", () => {
+  const model = entryToModel({
+    id: "e9",
+    type: "command_suggestion",
+    command: "rm -rf build",
+    cwd: "/workspace",
+    reason: "deletes files or directories",
+    tool: "bash",
+    requiresApproval: true,
+    ts: "2026-12-18T10:00:00Z",
+  });
+  assert.equal(model.kind, "command_suggestion");
+  assert.equal(model.id, "e9");
+  assert.equal(model.command, "rm -rf build");
+  assert.equal(model.cwd, "/workspace");
+  assert.equal(model.reason, "deletes files or directories");
+  assert.equal(model.tool, "bash");
+  assert.equal(model.requiresApproval, true);
+
+  const decision = entryToModel({
+    id: "e10",
+    type: "command_decision",
+    suggestionId: "e9",
+    decision: "always",
+    ts: "2026-12-18T10:00:01Z",
+  });
+  assert.equal(decision.kind, "command_decision");
+  assert.equal(decision.suggestionId, "e9");
+  assert.equal(decision.decision, "always");
+});
+
 test("harness_change entries become separators in the chat timeline", () => {
   const model = entryToModel({
     id: "e1",

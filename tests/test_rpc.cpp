@@ -31,6 +31,7 @@
 #include "core/rpc/rpc_util.h"
 #include "core/session/session.h"
 #include "core/supervisor/runtime.h"
+#include "core/tools/builtin_tools.h"
 #include "core/tools/tool_registry.h"
 #include "core/tools/session_tools.h"
 #include "platform/platform.h"
@@ -1925,6 +1926,250 @@ void test_approvals_and_mcp(rpc::RpcDispatcher& dispatcher,
   CHECK(error_code(client.call("mcp.list")) == -32003);
 }
 
+void test_session_command_run_rpc() {
+  Workspace ws = make_workspace("command-run");
+  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  RpcClient client(dispatcher);
+
+  auto session = kantoku::session::Session::create_in(
+      ws.data_dir, "Command suggestion",
+      kantoku::platform::path_to_utf8(ws.workspace));
+  const std::string session_id = session.header().id;
+  const std::string suggestion_id = session.append_command_suggestion(
+      "echo hello-from-card", kantoku::platform::path_to_utf8(ws.workspace),
+      "test", "bash");
+
+  const json result = result_of(client.call(
+      "session.command.run",
+      {{"sessionId", session_id}, {"suggestionId", suggestion_id}}));
+  CHECK(result.value("ok", false));
+  CHECK_EQ(result.value("exitCode", -1), 0);
+  CHECK(!result.value("timedOut", true));
+  CHECK(result.value("output", std::string()).find("hello-from-card") !=
+        std::string::npos);
+  CHECK_EQ(result.value("cwd", std::string()),
+           kantoku::platform::path_to_utf8(
+               kantoku::platform::canonicalize_for_security(ws.workspace)));
+
+  const json missing = client.call(
+      "session.command.run",
+      {{"sessionId", session_id}, {"suggestionId", "missing"}});
+  CHECK(error_code(missing) == -32001);
+
+  // A non-suggestion entry cannot be executed through this method.
+  const std::string message_id = session.append_message("user", "hello");
+  const json not_a_suggestion = client.call(
+      "session.command.run",
+      {{"sessionId", session_id}, {"suggestionId", message_id}});
+  CHECK(error_code(not_a_suggestion) == -32001);
+}
+
+void test_session_command_approval_rpc() {
+  Workspace ws = make_workspace("command-approval");
+  std::error_code code;
+  fs::create_directories(ws.workspace, code);
+  fs::create_directories(ws.data_dir, code);
+  {
+    std::ofstream out(ws.workspace / "victim.txt", std::ios::binary);
+    out << "victim";
+  }
+
+#ifdef _WIN32
+  const std::string delete_command = "Remove-Item -Recurse -Force victim.txt";
+#else
+  const std::string delete_command = "rm -rf victim.txt";
+#endif
+
+  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  MockProvider provider;
+  provider.tool_calls.push_back(
+      {"call-rm", "bash", json{{"command", delete_command}}.dump()});
+
+  std::vector<std::string> harness_errors;
+  const kantoku::harness::HarnessRegistry registry =
+      kantoku::harness::HarnessRegistry::load(
+          {ws.data_dir, ws.workspace, true}, &harness_errors);
+  CHECK(harness_errors.empty());
+  kantoku::tools::ToolRegistry tools;
+  kantoku::tools::BuiltinToolOptions builtin_options;
+  builtin_options.skills_dir = ws.data_dir / "skills";
+  kantoku::tools::register_builtin_tools(tools, builtin_options);
+
+  rpc::SessionAgentServiceOptions options;
+  options.data_dir = ws.data_dir;
+  options.workspace = ws.workspace;
+  options.provider =
+      std::shared_ptr<llm::ILlmProvider>(&provider, [](llm::ILlmProvider*) {});
+  options.config = agent::default_agent_config(ws.data_dir);
+  options.config.provider.model = "mock-model";
+  options.system_prefix = "";
+  options.tools = tools;
+  options.harness_registry = registry;
+  rpc::SessionAgentService service(std::move(options));
+  dispatcher.set_agent_service(&service);
+
+  const auto created = kantoku::session::Session::create_in(
+      ws.data_dir, "Command approval",
+      kantoku::platform::path_to_utf8(ws.workspace));
+  const std::string session_id = created.header().id;
+
+  std::mutex events_mutex;
+  std::condition_variable events_cv;
+  std::vector<json> events;
+  dispatcher.set_event_sink([&](const json& event) {
+    {
+      std::lock_guard<std::mutex> lock(events_mutex);
+      events.push_back(event);
+    }
+    events_cv.notify_all();
+  });
+
+  json prompt_response;
+  std::thread prompt_thread([&] {
+    const auto response = dispatcher.handle(
+        {{"jsonrpc", "2.0"},
+         {"id", 501},
+         {"method", "agent.prompt"},
+         {"params", {{"sessionId", session_id}, {"prompt", "clean up"}}}});
+    if (response.has_value()) {
+      prompt_response = *response;
+    }
+  });
+
+  json suggestion_event;
+  {
+    std::unique_lock<std::mutex> lock(events_mutex);
+    CHECK(events_cv.wait_for(lock, std::chrono::seconds(10), [&] {
+      for (const auto& event : events) {
+        const json params = event.value("params", json::object());
+        if (params.value("type", std::string()) ==
+            "agent.command_suggestion") {
+          suggestion_event = params;
+          return true;
+        }
+      }
+      return false;
+    }));
+  }
+  CHECK(suggestion_event.is_object());
+  const std::string suggestion_id =
+      suggestion_event.value("suggestionId", std::string());
+  CHECK(!suggestion_id.empty());
+  CHECK(suggestion_event.value("requiresApproval", false));
+  CHECK(std::filesystem::exists(ws.workspace / "victim.txt"));
+
+  // The decision RPC may race with the event emission by a few microseconds.
+  json decided;
+  for (int attempt = 0; attempt < 40; ++attempt) {
+    if (const auto response = dispatcher.handle(
+            {{"jsonrpc", "2.0"},
+             {"id", 502},
+             {"method", "session.command.decide"},
+             {"params", {{"sessionId", session_id},
+                         {"suggestionId", suggestion_id},
+                         {"decision", "always"}}}});
+        response.has_value()) {
+      decided = *response;
+      if (!decided.contains("error")) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  CHECK(decided.is_object());
+  CHECK(!decided.contains("error"));
+  if (decided.contains("result")) {
+    CHECK_EQ(decided.at("result").value("decision", std::string()),
+             std::string("always"));
+  }
+
+  prompt_thread.join();
+  CHECK(prompt_response.is_object());
+  CHECK(!prompt_response.contains("error"));
+  if (prompt_response.contains("result")) {
+    CHECK_EQ(prompt_response.at("result").value("status", std::string()),
+             std::string("completed"));
+  }
+  CHECK(!std::filesystem::exists(ws.workspace / "victim.txt"));
+
+  const json missing_decision = dispatcher
+                                    .handle({{"jsonrpc", "2.0"},
+                                             {"id", 503},
+                                             {"method",
+                                              "session.command.decide"},
+                                             {"params",
+                                              {{"sessionId", session_id},
+                                               {"suggestionId", "missing"},
+                                               {"decision", "approved"}}}})
+                                    .value_or(json());
+  CHECK(error_code(missing_decision) == -32001);
+
+  const auto saved =
+      kantoku::session::Session::load(rpc::find_session_file(ws.data_dir,
+                                                             session_id));
+  CHECK(saved.has_value());
+  if (saved.has_value()) {
+    int suggestions = 0;
+    int decisions = 0;
+    for (const auto& entry : saved->entries()) {
+      if (entry.type == kantoku::session::EntryType::CommandSuggestion) {
+        ++suggestions;
+        CHECK(entry.value.value("requiresApproval", false));
+      } else if (entry.type ==
+                 kantoku::session::EntryType::CommandDecision) {
+        ++decisions;
+        CHECK_EQ(entry.value.value("decision", std::string()),
+                 std::string("always"));
+      }
+    }
+    CHECK_EQ(suggestions, 1);
+    CHECK_EQ(decisions, 1);
+  }
+  {
+    std::ifstream allowlist(ws.data_dir / "command-allowlist.json");
+    CHECK(allowlist.good());
+    const json document = json::parse(allowlist);
+    CHECK_EQ(document.at("commands").size(), std::size_t{1});
+    CHECK_EQ(document.at("commands").at(0).get<std::string>(), delete_command);
+  }
+
+  // Once always-allowed, the same command runs without an approval card.
+  {
+    std::ofstream out(ws.workspace / "victim.txt", std::ios::binary);
+    out << "victim2";
+  }
+  provider.calls = 0;
+  provider.tool_calls.clear();
+  provider.tool_calls.push_back(
+      {"call-rm2", "bash", json{{"command", delete_command}}.dump()});
+  const auto second_response = dispatcher.handle(
+      {{"jsonrpc", "2.0"},
+       {"id", 504},
+       {"method", "agent.prompt"},
+       {"params", {{"sessionId", session_id}, {"prompt", "clean up again"}}}});
+  CHECK(second_response.has_value());
+  if (second_response.has_value()) {
+    CHECK(!second_response->contains("error"));
+    CHECK_EQ(second_response->at("result").value("status", std::string()),
+             std::string("completed"));
+  }
+  CHECK(!std::filesystem::exists(ws.workspace / "victim.txt"));
+
+  const auto after = kantoku::session::Session::load(
+      rpc::find_session_file(ws.data_dir, session_id));
+  CHECK(after.has_value());
+  if (after.has_value()) {
+    int suggestions = 0;
+    for (const auto& entry : after->entries()) {
+      if (entry.type == kantoku::session::EntryType::CommandSuggestion) {
+        ++suggestions;
+      }
+    }
+    CHECK_EQ(suggestions, 1);
+  }
+  dispatcher.set_agent_service(nullptr);
+}
+
 void test_catalog_rpc() {
 #ifdef KANTOKU_FAKE_LOADER_EXE
   Workspace ws = make_workspace("catalog");
@@ -3593,6 +3838,8 @@ int main() {
   test_worktree_rpc();
   test_worktree_review_fixes_rpc();
   test_topic_shift_rpc();
+  test_session_command_run_rpc();
+  test_session_command_approval_rpc();
 
   const int failures = kantoku_test::failures();
   if (failures != 0) {

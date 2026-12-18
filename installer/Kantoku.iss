@@ -8,13 +8,13 @@
 ;   powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 ;
 ; Optional preprocessor defines (pass with /Dname=value):
-;   AppVersion  Product version shown by the installer (default: 0.0.5)
+;   AppVersion  Product version shown by the installer (default: 0.0.6)
 ;   ReleaseDir  Directory containing the staged binaries
 ;   OutputDir   Directory that receives the generated setup executable
 ; ---------------------------------------------------------------------------
 
 #ifndef AppVersion
-  #define AppVersion "0.0.5"
+  #define AppVersion "0.0.6"
 #endif
 
 #ifndef AppName

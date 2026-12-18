@@ -20,7 +20,8 @@
   - API キーはユーザーのプライベートフォルダ（`%USERPROFILE%\.kantoku\private\api_keys.json`）に保存して `key:<provider>` で参照します（`env:` / `cred:` 参照も利用可能）。このフォルダへのアクセスは全エージェントツールから常に拒否されます。
   - 左ペインの **Providers** タブから折りたたみ可能な一覧でプロバイダ・モデルを選択でき、選択状態は上部にも固定表示されます。
 - **ローカル LLM エンドポイント機能**：`127.0.0.1` のローカルポートで、設定したプロバイダ／モデルをバックエンドにした OpenAI / Anthropic 互換の LLM エンドポイントを提供します。エラー時は他の利用可能な無料プロバイダへ自動フォールバックします。
-- **シンプルなコアツール構成**：`read`・`write`・`edit`・`bash`（UTF-8 変換・生ログ保存・末尾優先投影対応）・`session`（構造化サマリをセッショングラフへ `publish`）・`comfyui`（ローカル画像生成）・`mcp`（`list` / `enable` / `disable` / `register`）・`memory`（`query` サブコマンドで過去のログ・セッション履歴を検索）・`progress`（`set_plan` / `update_step` でユーザー向けの意図とライブのステップ計画をスーパーバイザー待機枠内に表示）を搭載。
+- **シンプルなコアツール構成**：`read`・`write`・`edit`・`bash`（UTF-8 変換・生ログ保存・末尾優先投影対応）・`suggest_command`（ユーザー実行用のコマンド提案カードを表示）・`session`（構造化サマリをセッショングラフへ `publish`）・`comfyui`（ローカル画像生成）・`mcp`（`list` / `enable` / `disable` / `register`）・`memory`（`query` サブコマンドで過去のログ・セッション履歴を検索）・`progress`（`set_plan` / `update_step` でユーザー向けの意図とライブのステップ計画をスーパーバイザー待機枠内に表示）を搭載。
+- **コマンド提案と危険コマンド承認**：エージェントが危険な `bash` コマンドを実行しようとすると自動実行せず、chat 上にコマンドカードを表示します。**許可して実行**・**常に許可**・**拒否**・**コピー** を選べ、**常に許可** は `<data_dir>/command-allowlist.json` に保存されます。`suggest_command` ツールで AI が推薦したコマンドも同じカードから **実行** / **コピー** でき、実行結果はカード内に表示されます。
 - **ハーネス切替とトピック切替提案**：
   - セッションごとにハーネス（`supervisor` / `design` / `coding`）を選び、システムプロンプト・ツール集合・権限・圧縮方針・ループ上限を JSON の定義データで切り替えます（組み込み定義＋`<data_dir>/harnesses/` で上書き）。セッション内で切り替えても同じ会話履歴を継続でき、RPC および GUI のハーネス切替から利用可能です。
   - トピック切替検知（`session.topic_shift_proposed`）時はチャット上に **TOPIC SHIFT SUGGESTED** カードを表示し、現セッションで続行（`Continue here`）または新規子セッション作成（`New session`）を選べます。
@@ -64,7 +65,7 @@ cmake --build build --config Release
 ## Windows インストーラの作成（Inno Setup 6）
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Version 0.0.4
+powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Version 0.0.6
 ```
 
 または `dist\win64\` へバイナリを配置した状態で `ISCC.exe` を直接実行します：

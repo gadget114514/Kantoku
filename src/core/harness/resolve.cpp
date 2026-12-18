@@ -128,6 +128,8 @@ constexpr CanonicalTool kCanonicalTools[] = {
     {"progress",
      "report user-facing intent and step-by-step plan/progress with action "
      "'set_plan' or 'update_step'."},
+    {"suggest_command",
+     "recommend a shell command for the user to run from a chat card."},
     {"skill_load", "load a skill's full instructions by name."},
     {"session",
      "publish session output to the graph with action 'publish'."},

@@ -36,6 +36,8 @@ const char* agent_event_type(agent::AgentEventType type) {
       return "agent.tool_call";
     case AgentEventType::ToolResult:
       return "agent.tool_result";
+    case AgentEventType::CommandSuggestion:
+      return "agent.command_suggestion";
     case AgentEventType::Progress:
       return "agent.progress";
     case AgentEventType::Notice:
@@ -577,6 +579,9 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
     }
   }
   run_options.approve_outside_path = request.approve_outside_path;
+  run_options.is_command_allowed = request.is_command_allowed;
+  run_options.allow_command = request.allow_command;
+  run_options.request_command_decision = request.request_command_decision;
   if (session_mode == "plan") {
     std::filesystem::path plan_dir =
         request.plan_dir.empty()
@@ -738,6 +743,15 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
                 params["tool"] = event.name;
                 params["detail"] = event.detail;
                 params["text"] = event.text;
+                break;
+              case agent::AgentEventType::CommandSuggestion:
+                params["suggestionId"] = event.suggestion_id;
+                params["command"] = event.command;
+                params["cwd"] = event.cwd;
+                params["reason"] = event.reason;
+                params["tool"] = event.name;
+                params["requiresApproval"] = event.requires_approval;
+                params["text"] = event.command;
                 break;
               case agent::AgentEventType::Progress: {
                 nlohmann::json progress =

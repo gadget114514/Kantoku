@@ -28,6 +28,8 @@ constexpr std::string_view kTypeContextEdit = "context_edit";
 constexpr std::string_view kTypeTaskLink = "task_link";
 constexpr std::string_view kTypeUsage = "usage";
 constexpr std::string_view kTypeLabel = "label";
+constexpr std::string_view kTypeCommandSuggestion = "command_suggestion";
+constexpr std::string_view kTypeCommandDecision = "command_decision";
 
 // Session files must always be valid UTF-8 even when a tool captured output
 // in the Windows ANSI codepage. Invalid bytes are replaced, never thrown.
@@ -118,6 +120,10 @@ std::string_view entry_type_name(EntryType type) {
       return kTypeUsage;
     case EntryType::Label:
       return kTypeLabel;
+    case EntryType::CommandSuggestion:
+      return kTypeCommandSuggestion;
+    case EntryType::CommandDecision:
+      return kTypeCommandDecision;
     case EntryType::Unknown:
       break;
   }
@@ -139,6 +145,8 @@ EntryType entry_type_from_string(std::string_view name) {
   if (name == kTypeTaskLink) return EntryType::TaskLink;
   if (name == kTypeUsage) return EntryType::Usage;
   if (name == kTypeLabel) return EntryType::Label;
+  if (name == kTypeCommandSuggestion) return EntryType::CommandSuggestion;
+  if (name == kTypeCommandDecision) return EntryType::CommandDecision;
   return EntryType::Unknown;
 }
 
@@ -732,6 +740,40 @@ std::string Session::append_label(const std::string& targetId,
       {"type", std::string(kTypeLabel)},
       {"targetId", targetId},
       {"note", note},
+  };
+  return append_entry(std::move(value));
+}
+
+std::string Session::append_command_suggestion(const std::string& command,
+                                               const std::string& cwd,
+                                               const std::string& reason,
+                                               const std::string& tool,
+                                               bool requires_approval) {
+  nlohmann::json value = {
+      {"type", std::string(kTypeCommandSuggestion)},
+      {"command", command},
+  };
+  if (!cwd.empty()) {
+    value["cwd"] = cwd;
+  }
+  if (!reason.empty()) {
+    value["reason"] = reason;
+  }
+  if (!tool.empty()) {
+    value["tool"] = tool;
+  }
+  if (requires_approval) {
+    value["requiresApproval"] = true;
+  }
+  return append_entry(std::move(value));
+}
+
+std::string Session::append_command_decision(
+    const std::string& suggestion_id, const std::string& decision) {
+  nlohmann::json value = {
+      {"type", std::string(kTypeCommandDecision)},
+      {"suggestionId", suggestion_id},
+      {"decision", decision},
   };
   return append_entry(std::move(value));
 }

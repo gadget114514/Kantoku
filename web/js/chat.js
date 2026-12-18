@@ -173,6 +173,8 @@ export class ChatView {
     onApprovalDecide = null,
     onApprovalAllowFolder = null,
     onTopicShiftResolve = null,
+    onCommandRun = null,
+    onCommandDecide = null,
     harnessLabel = null,
     providerLabel = null,
     modelLabel = null,
@@ -188,6 +190,8 @@ export class ChatView {
     this.onApprovalDecide = onApprovalDecide;
     this.onApprovalAllowFolder = onApprovalAllowFolder;
     this.onTopicShiftResolve = onTopicShiftResolve;
+    this.onCommandRun = onCommandRun;
+    this.onCommandDecide = onCommandDecide;
     this.harnessLabel = harnessLabel;
     this.providerLabel = providerLabel;
     this.modelLabel = modelLabel;
@@ -211,6 +215,7 @@ export class ChatView {
     this.escalationIds = new Set();
     this.approvalIds = new Set();
     this.topicProposalIds = new Set();
+    this.commandIds = new Set();
     this.timeline.addEventListener("click", (event) => this.handleClick(event));
   }
 
@@ -342,6 +347,7 @@ export class ChatView {
     this.escalationIds.clear();
     this.approvalIds.clear();
     this.topicProposalIds.clear();
+    this.commandIds.clear();
   }
 
   setHideRepeatedHeaders(enabled) {
@@ -425,13 +431,17 @@ export class ChatView {
       if (model.kind === "message") {
         return model.category === "activity";
       }
-      return model.kind !== "harness";
+      return model.kind !== "harness" && model.kind !== "command_suggestion";
     };
     this.resetVirtualParent();
     this.lastChatNode = null;
     for (const entry of entries) {
       const model = entryToModel(entry);
       if (!model) continue;
+      if (model.kind === "command_decision") {
+        this.resolveCommandCard(model.suggestionId, model.decision);
+        continue;
+      }
       if (isNonConversationEntry(model)) {
         const node = this.buildModelNode(model);
         if (!node) continue;
@@ -565,6 +575,8 @@ export class ChatView {
         return this.renderUsage(model);
       case "harness":
         return this.renderHarnessChange(model);
+      case "command_suggestion":
+        return this.renderCommandSuggestion(model);
       default:
         return fold({
           className: "raw",
@@ -752,7 +764,7 @@ export class ChatView {
     this.clearEmpty();
     const node = this.buildModelNode(model);
     if (!node) return null;
-    if (model.kind === "harness") {
+    if (model.kind === "harness" || model.kind === "command_suggestion") {
       this.resetVirtualParent();
       this.timeline.append(node);
       this.lastChatNode = node;
@@ -2046,6 +2058,269 @@ export class ChatView {
     });
     this.timeline.append(card);
     this.follow();
+  }
+
+  applyCommandDecisionToCard(card, decision) {
+    if (!card) return;
+    const labels = {
+      approved: ["chat.command.approved", "Approved"],
+      always: ["chat.command.alwaysAllowed", "Always allowed in this workspace"],
+      denied: ["chat.command.denied", "Denied"],
+      cancelled: ["chat.command.cancelled", "Cancelled"],
+      expired: ["chat.command.expired", "Approval expired"],
+    };
+    const [key, fallback] =
+      labels[String(decision || "")] ||
+      ["chat.command.expired", "Approval expired"];
+    const actions = card.querySelector(".card-actions");
+    if (actions) {
+      actions.replaceChildren(
+        h("span", { class: "resolved-note", text: t(key, fallback) }),
+      );
+    }
+    card.classList.add("resolved");
+    if (decision) card.dataset.decision = String(decision);
+  }
+
+  resolveCommandCard(suggestionId, decision) {
+    const id = String(suggestionId || "");
+    if (!id) return null;
+    const escaped = window.CSS?.escape ? CSS.escape(id) : id.replace(/"/g, '\\"');
+    const card = this.timeline.querySelector(
+      `.command-suggestion[data-suggestion-id="${escaped}"]`,
+    );
+    if (card) this.applyCommandDecisionToCard(card, decision);
+    return card;
+  }
+
+  renderCommandSuggestion(model = {}) {
+    const id = String(model.id || model.suggestionId || "");
+    if (id && this.commandIds) this.commandIds.add(id);
+    const command = String(model.command || "");
+    const cwd = String(model.cwd || "");
+    const reason = String(model.reason || "");
+    const tool = String(model.tool || "");
+    const requiresApproval =
+      Boolean(model.requiresApproval) && Boolean(this.onCommandDecide);
+    const status = h("div", { class: "command-status", hidden: true });
+    const outputText = h("pre", { class: "command-output-text", hidden: true });
+    const outputWrap = h("div", { class: "command-output", hidden: true }, outputText);
+    const errorBox = h("div", { class: "card-error", hidden: true });
+    const copyBtn = h("button", {
+      type: "button",
+      class: "ghost small",
+      text: t("chat.command.copy", "Copy"),
+    });
+    copyBtn.addEventListener("click", async () => {
+      const ok = await copyText(command);
+      if (ok) {
+        copyBtn.textContent = t("chat.command.copied", "Copied");
+        showToast(t("chat.command.copiedToast", "Command copied"));
+        window.setTimeout(() => {
+          copyBtn.textContent = t("chat.command.copy", "Copy");
+        }, 1400);
+      } else {
+        showToast(t("chat.copyFailed", "Copy failed"), { kind: "error" });
+      }
+    });
+
+    let actions = [];
+    if (requiresApproval) {
+      const approveBtn = h("button", {
+        type: "button",
+        class: "primary small",
+        text: t("chat.command.approve", "Approve and run"),
+      });
+      const alwaysBtn = h("button", {
+        type: "button",
+        class: "ghost small",
+        text: t("chat.command.alwaysAllow", "Always allow"),
+      });
+      const denyBtn = h("button", {
+        type: "button",
+        class: "ghost small",
+        text: t("chat.command.deny", "Deny"),
+      });
+      const decisionButtons = [approveBtn, alwaysBtn, denyBtn];
+      const decide = async (decision) => {
+        errorBox.hidden = true;
+        decisionButtons.forEach((button) => {
+          button.disabled = true;
+        });
+        try {
+          await this.onCommandDecide({ suggestionId: id, decision });
+          this.applyCommandDecisionToCard(article, decision);
+        } catch (error) {
+          errorBox.hidden = false;
+          errorBox.textContent = error?.message || String(error);
+          decisionButtons.forEach((button) => {
+            button.disabled = false;
+          });
+        }
+      };
+      approveBtn.addEventListener("click", () => decide("approved"));
+      alwaysBtn.addEventListener("click", () => decide("always"));
+      denyBtn.addEventListener("click", () => decide("denied"));
+      actions = [approveBtn, alwaysBtn, denyBtn, copyBtn];
+    } else {
+      const runBtn = h("button", {
+        type: "button",
+        class: "primary small",
+        text: t("chat.command.run", "Run"),
+      });
+      runBtn.addEventListener("click", async () => {
+        if (runBtn.disabled) return;
+        errorBox.hidden = true;
+        if (!this.onCommandRun) {
+          errorBox.hidden = false;
+          errorBox.textContent = t("chat.command.failed", "Failed to run command");
+          return;
+        }
+        runBtn.disabled = true;
+        const originalLabel = runBtn.textContent;
+        runBtn.textContent = t("chat.command.running", "Running…");
+        status.hidden = false;
+        status.textContent = t("chat.command.running", "Running…");
+        try {
+          const result = await this.onCommandRun({
+            suggestionId: id,
+            command,
+            cwd,
+          });
+          const summary = [];
+          const spawned = result?.spawned !== false;
+          const timedOut = Boolean(result?.timedOut);
+          const exitCode = result?.exitCode;
+          if (!spawned) {
+            summary.push(
+              String(
+                result?.error ||
+                  t("chat.command.failed", "Failed to run command"),
+              ),
+            );
+          } else if (timedOut) {
+            summary.push(t("chat.command.timedOut", "Timed out"));
+          } else if (exitCode != null && Number.isFinite(Number(exitCode))) {
+            summary.push(
+              t("chat.command.exitCode", "exit code {code}").replace(
+                "{code}",
+                String(exitCode),
+              ),
+            );
+          }
+          if (result?.truncated) {
+            summary.push(t("chat.command.truncated", "output truncated"));
+          }
+          status.textContent = summary.join(" · ");
+          outputText.textContent =
+            String(result?.output ?? "") ||
+            t("chat.command.noOutput", "(no output)");
+          outputText.hidden = false;
+          outputWrap.hidden = false;
+          article.classList.add("ran");
+          article.classList.toggle(
+            "command-failed",
+            spawned && !timedOut && result?.ok === false,
+          );
+        } catch (error) {
+          status.hidden = true;
+          errorBox.hidden = false;
+          errorBox.textContent =
+            error?.message ||
+            String(error) ||
+            t("chat.command.failed", "Failed to run command");
+        } finally {
+          runBtn.disabled = false;
+          runBtn.textContent = originalLabel;
+        }
+      });
+      actions = [runBtn, copyBtn];
+    }
+
+    const guidance = requiresApproval
+      ? t(
+          "chat.command.guidanceApproval",
+          "This command may be destructive. Approve to let the AI run it, or deny it.",
+        )
+      : tool === "suggest_command"
+        ? t(
+            "chat.command.guidanceRecommendation",
+            "The AI recommends running this command. Use Run or Copy.",
+          )
+        : t(
+            "chat.command.guidance",
+            "Not run automatically because it may be destructive. Review and run it yourself.",
+          );
+    const article = h(
+      "article",
+      {
+        class: "card command-suggestion",
+        dataset: {
+          suggestionId: id,
+          ...(requiresApproval ? { requiresApproval: "true" } : {}),
+        },
+      },
+      h(
+        "header",
+        { class: "card-head" },
+        h("span", {
+          class: "card-title",
+          text: t("chat.command.title", "COMMAND SUGGESTION"),
+        }),
+        tool ? h("span", { class: "chip", text: tool }) : null,
+        model.ts
+          ? h("time", { class: "time", text: formatClock(model.ts) })
+          : null,
+      ),
+      h("div", {
+        class: "card-question command-question",
+        text: guidance,
+      }),
+      reason
+        ? h("div", {
+            class: "command-reason",
+            text: `${t("chat.command.reason", "Reason")}: ${reason}`,
+          })
+        : null,
+      h(
+        "div",
+        { class: "command-block" },
+        h("pre", { class: "command-text" }, h("code", { text: command })),
+        cwd
+          ? h("div", {
+              class: "command-cwd",
+              title: cwd,
+              text: `${t("chat.command.workdir", "Working directory")}: ${cwd}`,
+            })
+          : null,
+      ),
+      h("div", { class: "card-actions" }, actions),
+      status,
+      outputWrap,
+      errorBox,
+    );
+    return article;
+  }
+
+  addCommandSuggestion(params = {}) {
+    const id = String(params.suggestionId || params.id || "");
+    if (id && this.commandIds.has(id)) return null;
+    if (id) this.commandIds.add(id);
+    const card = this.renderCommandSuggestion({
+      id,
+      command: params.command ?? params.text ?? "",
+      cwd: params.cwd || "",
+      reason: params.reason || "",
+      tool: params.tool || "",
+      requiresApproval: Boolean(params.requiresApproval),
+      ts: params.ts || "",
+    });
+    this.resetVirtualParent();
+    this.timeline.append(card);
+    this.lastChatNode = card;
+    this.applyRepeatedHeaderVisibility();
+    this.follow();
+    return card;
   }
 
   addApproval(request) {

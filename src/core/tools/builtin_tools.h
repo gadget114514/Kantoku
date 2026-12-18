@@ -29,6 +29,8 @@ std::vector<std::string> skill_index_lines(
 ToolResult skill_load_tool(const nlohmann::json& arguments,
                            const ToolContext& context,
                            const BuiltinToolOptions& options);
+nlohmann::json progress_parameters();
+ToolResult progress_tool(const nlohmann::json& arguments);
 
 std::vector<ToolDefinition> make_builtin_tools(
     const BuiltinToolOptions& options);

@@ -277,6 +277,25 @@ export function entryToModel(entry) {
         reason: String(entry.reason || ""),
         ts: entry.ts || "",
       };
+    case "command_suggestion":
+      return {
+        kind: "command_suggestion",
+        id: entry.id || "",
+        command: String(entry.command || ""),
+        cwd: String(entry.cwd || entry.workdir || ""),
+        reason: String(entry.reason || ""),
+        tool: String(entry.tool || ""),
+        requiresApproval: Boolean(entry.requiresApproval),
+        ts: entry.ts || "",
+      };
+    case "command_decision":
+      return {
+        kind: "command_decision",
+        id: entry.id || "",
+        suggestionId: String(entry.suggestionId || ""),
+        decision: String(entry.decision || ""),
+        ts: entry.ts || "",
+      };
     case "agent_error":
       return {
         kind: "notice",

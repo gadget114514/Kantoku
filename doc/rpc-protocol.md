@@ -137,6 +137,8 @@
 | `session.list` | `projectId?`, `parentSessionId?`, `includeArchived?` | `sessions[]`, `count`。各要素は `sessionId`, `parentSessionId`, `projectId`, `purpose`, `status`, `statusSymbol`, `statusLabel`, `unread`, `attention`, `taskIds`, `scope`, `depth`, `outputVersion`, `lastSeenOutputVersion`, `children`, `path`。 |
 | `session.get` | `sessionId?` | `session`（ヘッダ）, `path`, `entryCount`, `activeLeaf`, `leafCount`, `usage`, `node?`, `info?`。 |
 | `session.read` | `sessionId?`, `types?`, `limit?`（既定 50・末尾から）, `fromStart?` | `entries[]`（生エントリ）, `matched`, `total`, `activeLeaf`。 |
+| `session.command.run` | `sessionId?`, `suggestionId`, `timeoutMs?`（既定 60000・最大 300000） | セッション内の `command_suggestion` エントリ（同じ `suggestionId`）をユーザー操作として実行する。`{ok, suggestionId, command, cwd, exitCode, output, timedOut, spawned, truncated, error?}`。存在しない ID や提案以外のエントリは `not_found`。 |
+| `session.command.decide` | `suggestionId`, `decision`（`approved` / `always` / `denied`） | 危険コマンド承認待ち（`requiresApproval:true` の `command_suggestion`）に回答する。`approved` は今回だけ AI に実行を許可、`always` は `<data_dir>/command-allowlist.json` にコマンドを保存して今後も許可、`denied` は拒否。`{suggestionId, decision}` を返し `command.decided` イベントを発行する。待機中の提案が無ければ `not_found`。 |
 | `session.output` | `sessionId?` | 最新の `session_output` エントリ: `found`, `entryId`, `version`, `output`。 |
 | `session.use` | `sessionId` | 既定 Session を確立し未読を解除する。`{sessionId, path, default:true}`。 |
 | `session.create` | `purpose`, `parentSessionId?`, `projectId?`, `scope?`, `ports?`, `taskIds?`, `message?`, `harness?` | 作成した Session が既定になる。`harness` はヘッダ既定として保存される。 |
@@ -211,6 +213,7 @@ Task JSON は設計書 6.2 節の形式（`id`, `projectId`, `parentId`, `title`
 | `agent.text_delta` | `runId`, `sessionId`, `text` |
 | `agent.tool_call` | `runId`, `sessionId`, `tool`, `arguments` |
 | `agent.tool_result` | `runId`, `sessionId`, `tool`, `detail`, `text` |
+| `agent.command_suggestion` | `runId`, `sessionId`, `suggestionId`, `command`, `cwd`, `reason`, `tool`, `requiresApproval`。危険な `bash` コマンドは `requiresApproval:true` で承認カードを表示し、`suggest_command` ツールによる推薦コマンドは `requiresApproval:false` の実行／コピーカードを表示する。 |
 | `agent.notice` | `runId`, `sessionId`, `name`, `detail`, `text` |
 | `agent.compaction` | `runId`, `sessionId`, `summary`, `tokensBefore`, `tokensAfter`, `text` |
 | `agent.usage` | `runId`, `sessionId`, `usage`（`inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `totalTokens`） |
@@ -396,6 +399,7 @@ Supervisor ループが破壊的操作で承認待ちになると `pending` に�
 | Triage | `triage.created` / `triage.resolved` | `triage.create` / `triage.resolve`。 |
 | Catalog | `catalog.progress` | `catalog.load` 実行中。params は `name`, `index`, `total`, `state`（`running` / `done` / `failed`）, `ok`, `error`, `providerCount`。 |
 | Approval | `approval.decided` | `approval.decide`。 |
+| Command | `command.decided` | `session.command.decide`。params は `suggestionId`, `decision`。 |
 | Supervisor | `supervisor.job_succeeded` / `supervisor.job_failed` / `supervisor.escalation_arrived` / `supervisor.triage_arrived` / `supervisor.approval_requested` / `supervisor.approval_decided` / `supervisor.user_message` / `supervisor.session_output` / `supervisor.timer_tick` | `RpcDispatcher::pump_events(source)` が `IEventSource`（`TaskWorkerRuntime` など）から転送。params は `eventId`, `taskId`, `jobId`, `detail`, `data`。 |
 
 ---

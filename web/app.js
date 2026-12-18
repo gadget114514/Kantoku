@@ -9688,6 +9688,14 @@ function subscribeEvents() {
     }
     refreshEscalationsDebounced();
   });
+  rpc.on("command.decided", (params) => {
+    if (
+      params?.suggestionId &&
+      (!params.sessionId || params.sessionId === state.activeSessionId)
+    ) {
+      chat.resolveCommandCard(params.suggestionId, params.decision);
+    }
+  });
   rpc.on("agent.*", handleAgentEvent);
 }
 
@@ -9788,6 +9796,9 @@ function handleAgentEvent(params) {
       break;
     case "agent.tool_result":
       chat.appendToolResult(params);
+      break;
+    case "agent.command_suggestion":
+      chat.addCommandSuggestion(params);
       break;
     case "agent.notice":
       chat.appendNoticeEvent(params);
@@ -9908,6 +9919,25 @@ const chat = new ChatView({
   onTopicShiftResolve: async ({ proposalId, accept }) => {
     await resolveTopicShiftProposal(proposalId, accept);
   },
+  onCommandRun: async ({ suggestionId }) => {
+    const sessionId = state.activeSessionId;
+    if (!sessionId) {
+      throw new Error(t("chat.noSession", "No session selected"));
+    }
+    return await call(
+      "session.command.run",
+      { sessionId, suggestionId },
+      { timeoutMs: 5 * 60 * 1000 },
+    );
+  },
+  onCommandDecide: async ({ suggestionId, decision }) => {
+    const sessionId = state.activeSessionId;
+    return await call("session.command.decide", {
+      ...(sessionId ? { sessionId } : {}),
+      suggestionId,
+      decision,
+    });
+  },
   harnessLabel: (id) => harnessDisplayLabel(id),
   providerLabel: () => sessionProviderLabel(),
   modelLabel: () => sessionModelLabel(),
@@ -9958,6 +9988,7 @@ const resourcesView = new ResourcesView({
   },
   onSelectSession: (id) => selectSession(id),
   onOpenPty: (session) => ptyPanel.openForSession(session),
+  // Command suggestions are executed explicitly from the chat card.
 });
 
 const graphView = new GraphView({

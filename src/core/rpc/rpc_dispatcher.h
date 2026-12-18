@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -202,6 +203,11 @@ class RpcDispatcher {
   nlohmann::json session_get(const nlohmann::json& params);
   nlohmann::json session_use(const nlohmann::json& params);
   nlohmann::json session_read(const nlohmann::json& params);
+  nlohmann::json session_command_run(const nlohmann::json& params);
+  nlohmann::json session_command_decide(const nlohmann::json& params);
+  void ensure_command_allowlist_loaded_locked();
+  bool command_is_allowlisted(const std::string& command);
+  bool allowlist_command(const std::string& command);
   nlohmann::json session_output(const nlohmann::json& params);
   nlohmann::json session_pin(const nlohmann::json& params);
   nlohmann::json session_set_status(const nlohmann::json& params);
@@ -353,6 +359,14 @@ class RpcDispatcher {
   std::condition_variable approval_cv_;
   std::map<std::string, std::vector<std::filesystem::path>>
       approved_outside_dirs_;
+  // Dangerous-command approval state. Pending decisions are keyed by the
+  // command_suggestion entry id and protected by state_mutex_ (waiters use
+  // approval_cv_). The "always allow" list is persisted in
+  // <data_dir>/command-allowlist.json.
+  std::map<std::string, std::string> pending_command_decisions_;
+  std::mutex command_allowlist_mutex_;
+  bool command_allowlist_loaded_ = false;
+  std::set<std::string> command_allowlist_;
   mutable std::mutex event_mutex_;
   RpcNotificationSink event_sink_;
   std::int64_t event_seq_ = 0;

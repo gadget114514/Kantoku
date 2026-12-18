@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(Kantoku VERSION 0.0.5 LANGUAGES CXX)
+project(Kantoku VERSION 0.0.6 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -73,6 +73,7 @@ endif()
 
 add_library(kantoku_core STATIC
   ${KANTOKU_PLATFORM_SOURCES}
+  src/core/exec/command_risk.cpp
   src/core/exec/json_transfer.cpp
   src/core/exec/json_utf8.cpp
   src/core/exec/log_store.cpp
@@ -150,6 +151,7 @@ add_library(kantoku_core STATIC
   src/core/tools/tool.cpp
   src/core/tools/tool_registry.cpp
   src/core/tools/builtin_tools.cpp
+  src/core/tools/progress_tool.cpp
   src/core/tools/comfyui_tools.cpp
   src/core/tools/session_tools.cpp
   src/core/tools/supervisor_tools.cpp

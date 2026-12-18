@@ -7,6 +7,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -20,6 +21,7 @@
 
 #include "core/exec/json_utf8.h"
 #include "core/exec/process.h"
+#include "core/exec/text.h"
 #include "core/git/worktree.h"
 #include "core/agent/context_assembler.h"
 #include "core/mcp/mcp_config.h"
@@ -51,6 +53,11 @@ struct RpcFailure {
   failure.error.message = std::move(message);
   failure.error.data = std::move(data);
   throw failure;
+}
+
+std::string command_decision_key(const std::string& session_id,
+                                 const std::string& suggestion_id) {
+  return session_id + "\x1f" + suggestion_id;
 }
 
 std::string require_string(const nlohmann::json& params, const char* key) {
@@ -917,6 +924,12 @@ void RpcDispatcher::register_methods() {
                   [this](const auto& p) { return session_get(p); });
   register_method("session.read",
                   [this](const auto& p) { return session_read(p); });
+  register_method("session.command.run", [this](const auto& p) {
+    return session_command_run(p);
+  });
+  register_method("session.command.decide", [this](const auto& p) {
+    return session_command_decide(p);
+  });
   register_method("session.output",
                   [this](const auto& p) { return session_output(p); });
   register_method("session.use",
@@ -1661,6 +1674,249 @@ nlohmann::json RpcDispatcher::session_read(const nlohmann::json& params) {
           {"matched", matched.size()},
           {"total", loaded->entries().size()},
           {"activeLeaf", loaded->active_leaf()}};
+}
+
+nlohmann::json RpcDispatcher::session_command_run(
+    const nlohmann::json& params) {
+  const std::string id = session_id_param(params);
+  if (id.empty()) {
+    fail(ErrorCode::InvalidParams, "sessionId is required");
+  }
+  const std::string suggestion_id = require_string(params, "suggestionId");
+  std::optional<session::Session> loaded;
+  {
+    std::lock_guard<std::mutex> guard(state_mutex_);
+    std::string error;
+    loaded = load_session(id, &error);
+    if (!loaded.has_value()) {
+      fail(ErrorCode::NotFound,
+           error.empty() ? "session not found: " + id : error);
+    }
+  }
+  const session::SessionEntry* suggestion = nullptr;
+  for (const auto& entry : loaded->entries()) {
+    if (entry.type == session::EntryType::CommandSuggestion &&
+        entry.id() == suggestion_id) {
+      suggestion = &entry;
+      break;
+    }
+  }
+  if (suggestion == nullptr) {
+    fail(ErrorCode::NotFound,
+         "command suggestion not found: " + suggestion_id,
+         {{"suggestionId", suggestion_id}});
+  }
+  const auto string_value = [&](const char* key) -> std::string {
+    const auto it = suggestion->value.find(key);
+    if (it == suggestion->value.end() || !it->is_string()) {
+      return {};
+    }
+    return it->get<std::string>();
+  };
+  const std::string command = string_value("command");
+  if (command.empty()) {
+    fail(ErrorCode::InvalidParams, "command suggestion has no command");
+  }
+  if (platform::text_mentions_private_dir(command)) {
+    fail(ErrorCode::InvalidParams,
+         "command mentions the private secrets folder");
+  }
+
+  std::filesystem::path workspace = options_.workspace;
+  if (!loaded->header().cwd.empty()) {
+    std::filesystem::path candidate =
+        platform::path_from_utf8(loaded->header().cwd);
+    if (candidate.is_relative()) {
+      candidate = options_.workspace / candidate;
+    }
+    std::error_code cwd_error;
+    if (std::filesystem::is_directory(candidate, cwd_error)) {
+      workspace = candidate;
+    }
+  }
+  std::filesystem::path cwd =
+      platform::canonicalize_for_security(workspace);
+  const std::string stored_cwd = string_value("cwd");
+  if (!stored_cwd.empty()) {
+    std::filesystem::path candidate = platform::path_from_utf8(stored_cwd);
+    if (candidate.is_relative()) {
+      candidate = workspace / candidate;
+    }
+    std::error_code cwd_error;
+    if (!platform::path_is_in_private_dir(candidate) &&
+        std::filesystem::is_directory(candidate, cwd_error)) {
+      cwd = platform::canonicalize_for_security(candidate);
+    }
+  }
+
+  auto runner = exec::make_process_runner();
+  if (!runner) {
+    fail(ErrorCode::Unsupported, "process runner unavailable");
+  }
+  const int timeout_ms = std::clamp(param_int(params, "timeoutMs", 60000),
+                                    1000, 300000);
+  exec::ProcessRequest request;
+#if defined(_WIN32)
+  const std::filesystem::path ps = exec::find_powershell();
+  const std::string ps_command =
+      "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+      "$OutputEncoding = [System.Text.Encoding]::UTF8; " +
+      command;
+  request.argv = {ps.empty() ? std::string("powershell.exe")
+                             : platform::path_to_utf8(ps),
+                  "-NoProfile", "-NonInteractive", "-Command", ps_command};
+#else
+  request.argv = {"/bin/sh", "-c", command};
+#endif
+  request.working_directory = cwd;
+  request.timeout_ms = timeout_ms;
+  request.create_no_window = true;
+
+  const exec::ProcessResult result = runner->run(request);
+  std::string combined = exec::ensure_valid_utf8(result.std_out);
+  if (!result.std_err.empty()) {
+    if (!combined.empty() && combined.back() != '\n') {
+      combined.push_back('\n');
+    }
+    combined += "--- stderr ---\n" + exec::ensure_valid_utf8(result.std_err);
+  }
+  constexpr std::size_t kMaxOutputBytes = 32768;
+  const bool truncated = combined.size() > kMaxOutputBytes;
+  if (truncated) {
+    combined = exec::truncate_utf8_head(combined, kMaxOutputBytes) +
+               "\n... [truncated]";
+  }
+
+  nlohmann::json response = {
+      {"ok", result.spawned() && !result.timed_out() && result.exit_code == 0},
+      {"suggestionId", suggestion_id},
+      {"command", command},
+      {"cwd", platform::path_to_utf8(cwd)},
+      {"exitCode", result.exit_code},
+      {"output", combined},
+      {"timedOut", result.timed_out()},
+      {"spawned", result.spawned()},
+      {"truncated", truncated},
+  };
+  if (!result.spawned()) {
+    response["error"] =
+        result.error.empty() ? "failed to spawn shell" : result.error;
+  }
+  return response;
+}
+
+void RpcDispatcher::ensure_command_allowlist_loaded_locked() {
+  if (command_allowlist_loaded_) {
+    return;
+  }
+  command_allowlist_loaded_ = true;
+  const std::filesystem::path path =
+      options_.data_dir / "command-allowlist.json";
+  std::ifstream input(path, std::ios::binary);
+  if (!input) {
+    return;
+  }
+  const nlohmann::json document = nlohmann::json::parse(input, nullptr, false);
+  if (document.is_discarded()) {
+    return;
+  }
+  const nlohmann::json* commands = nullptr;
+  if (document.is_object() && document.contains("commands")) {
+    commands = &document.at("commands");
+  } else if (document.is_array()) {
+    commands = &document;
+  }
+  if (commands == nullptr || !commands->is_array()) {
+    return;
+  }
+  for (const auto& item : *commands) {
+    if (item.is_string()) {
+      command_allowlist_.insert(item.get<std::string>());
+    }
+  }
+}
+
+bool RpcDispatcher::command_is_allowlisted(const std::string& command) {
+  if (command.empty()) {
+    return false;
+  }
+  std::lock_guard<std::mutex> guard(command_allowlist_mutex_);
+  ensure_command_allowlist_loaded_locked();
+  return command_allowlist_.count(command) != 0;
+}
+
+bool RpcDispatcher::allowlist_command(const std::string& command) {
+  if (command.empty()) {
+    return false;
+  }
+  std::lock_guard<std::mutex> guard(command_allowlist_mutex_);
+  ensure_command_allowlist_loaded_locked();
+  if (!command_allowlist_.insert(command).second) {
+    return true;
+  }
+  nlohmann::json document = {{"commands", nlohmann::json::array()}};
+  for (const auto& item : command_allowlist_) {
+    document["commands"].push_back(item);
+  }
+  std::error_code code;
+  std::filesystem::create_directories(options_.data_dir, code);
+  std::string error;
+  const bool ok = platform::write_file_atomic(
+      options_.data_dir / "command-allowlist.json",
+      document.dump(2) + "\n", &error);
+  if (!ok) {
+    command_allowlist_.erase(command);
+  }
+  return ok;
+}
+
+nlohmann::json RpcDispatcher::session_command_decide(
+    const nlohmann::json& params) {
+  const std::string session_id = session_id_param(params);
+  if (session_id.empty()) {
+    fail(ErrorCode::InvalidParams, "sessionId is required");
+  }
+  const std::string suggestion_id = require_string(params, "suggestionId");
+  std::string raw_decision = require_string(params, "decision");
+  std::transform(raw_decision.begin(), raw_decision.end(),
+                 raw_decision.begin(), [](unsigned char c) {
+                   return static_cast<char>(std::tolower(c));
+                 });
+  std::string decision;
+  if (raw_decision == "approved" || raw_decision == "approve" ||
+      raw_decision == "allow" || raw_decision == "yes") {
+    decision = "approved";
+  } else if (raw_decision == "always" || raw_decision == "always_allow" ||
+             raw_decision == "allow_always") {
+    decision = "always";
+  } else if (raw_decision == "denied" || raw_decision == "deny" ||
+             raw_decision == "reject" || raw_decision == "no") {
+    decision = "denied";
+  } else {
+    fail(ErrorCode::InvalidParams,
+         "decision must be approved, always or denied");
+  }
+  bool found = false;
+  const std::string key = command_decision_key(session_id, suggestion_id);
+  {
+    std::lock_guard<std::mutex> guard(state_mutex_);
+    const auto it = pending_command_decisions_.find(key);
+    if (it != pending_command_decisions_.end()) {
+      it->second = decision;
+      found = true;
+    }
+  }
+  if (!found) {
+    fail(ErrorCode::NotFound,
+         "no pending command approval: " + suggestion_id,
+         {{"suggestionId", suggestion_id}, {"sessionId", session_id}});
+  }
+  approval_cv_.notify_all();
+  const nlohmann::json result = {{"sessionId", session_id},
+                                 {"suggestionId", suggestion_id},
+                                 {"decision", decision}};
+  emit_event("command.decided", result);
+  return result;
 }
 
 SessionTitleOptions RpcDispatcher::text_llm_options(
@@ -3108,6 +3364,50 @@ nlohmann::json RpcDispatcher::agent_prompt(const nlohmann::json& params) {
       approval_cv_.wait_for(wait_lock, std::chrono::milliseconds(250));
     }
     return false;
+  };
+
+  request.is_command_allowed = [this](const std::string& command) {
+    return command_is_allowlisted(command);
+  };
+  request.allow_command = [this](const std::string& command) {
+    return allowlist_command(command);
+  };
+  request.request_command_decision =
+      [this, id](const std::string& suggestion_id,
+                 const std::function<bool()>& cancelled) -> std::string {
+    const std::string key = command_decision_key(id, suggestion_id);
+    {
+      std::lock_guard<std::mutex> guard(state_mutex_);
+      pending_command_decisions_[key] = "";
+    }
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::minutes(10);
+    std::unique_lock<std::mutex> wait_lock(approval_wait_mutex_);
+    while (std::chrono::steady_clock::now() < deadline && !stop_.load()) {
+      if (cancelled && cancelled()) {
+        std::lock_guard<std::mutex> guard(state_mutex_);
+        pending_command_decisions_.erase(key);
+        return std::string("cancelled");
+      }
+      {
+        std::lock_guard<std::mutex> guard(state_mutex_);
+        const auto it = pending_command_decisions_.find(key);
+        if (it != pending_command_decisions_.end() && !it->second.empty()) {
+          const std::string decision = it->second;
+          pending_command_decisions_.erase(it);
+          return decision;
+        }
+      }
+      approval_cv_.wait_for(wait_lock, std::chrono::milliseconds(200));
+    }
+    {
+      std::lock_guard<std::mutex> guard(state_mutex_);
+      pending_command_decisions_.erase(key);
+    }
+    if (stop_.load()) {
+      return std::string("cancelled");
+    }
+    return std::string();
   };
 
   // Topic-shift check (harness-switching spec §6.4): the agent service decides

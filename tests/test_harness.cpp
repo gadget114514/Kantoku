@@ -449,7 +449,7 @@ void test_builtin_tool_sets() {
   const ToolRegistry registry =
       make_registry({"read", "write", "edit", "bash", "mcp", "memory",
                      "skill_load", "exec", "dispatch", "session_manage",
-                     "session", "comfyui", "progress"});
+                     "session", "comfyui", "progress", "suggest_command"});
   ResolveInputs inputs;
   inputs.all_tools = &registry;
   inputs.workspace = unique_dir("builtin_tools");
@@ -479,6 +479,7 @@ void test_builtin_tool_sets() {
   const ResolvedHarness design =
       kantoku::harness::resolve(builtin("design"), inputs);
   CHECK(has_tool(design.tools, "bash"));
+  CHECK(has_tool(design.tools, "suggest_command"));
   CHECK(has_tool(design.tools, "write"));
   CHECK(has_tool(design.tools, "edit"));
   CHECK(has_tool(design.tools, "session"));

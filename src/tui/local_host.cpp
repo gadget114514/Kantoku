@@ -438,6 +438,16 @@ void LocalTuiHost::load_timeline_from_session() {
         view.title = "label";
         view.body = value_string(value, "note");
         break;
+      case EntryType::CommandSuggestion:
+        view.kind = TimelineKind::Notice;
+        view.title = "command suggestion";
+        view.body = value_string(value, "command");
+        break;
+      case EntryType::CommandDecision:
+        view.kind = TimelineKind::Notice;
+        view.title = "command decision";
+        view.body = value_string(value, "decision");
+        break;
       case EntryType::Usage:
         continue;
       case EntryType::Session:

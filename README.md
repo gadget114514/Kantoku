@@ -20,7 +20,8 @@
   - API keys are stored in the user's private folder (`%USERPROFILE%\.kantoku\private\api_keys.json`) and referenced as `key:<provider>` (`env:` / `cred:` references still work); every agent tool is always denied access to that folder.
   - Active provider/model is selected from the left **Providers** tab with collapsible groups and pinned display.
 - **Local LLM Endpoint**: Optional localhost-only HTTP endpoint (`127.0.0.1`) that serves an OpenAI / Anthropic compatible LLM backed by your configured provider/model, with automatic fallback to other usable free providers on error.
-- **Minimal Core Toolset**: `read`, `write`, `edit`, `bash` (with UTF-8 output handling, raw log capture, and tail-first projection), `session` (`publish` structured output to the session graph), `comfyui` (local image generation), `mcp` (`list` / `enable` / `disable` / `register`), `memory` (`query` subcommand searches past logs and session history), and `progress` (`set_plan` / `update_step` reports the LLM's user-facing intent and live step plan inside the Supervisor waiting box).
+- **Minimal Core Toolset**: `read`, `write`, `edit`, `bash` (with UTF-8 output handling, raw log capture, and tail-first projection), `suggest_command` (shows a user-runnable command suggestion card), `session` (`publish` structured output to the session graph), `comfyui` (local image generation), `mcp` (`list` / `enable` / `disable` / `register`), `memory` (`query` subcommand searches past logs and session history), and `progress` (`set_plan` / `update_step` reports the LLM's user-facing intent and live step plan inside the Supervisor waiting box).
+- **Command Suggestions & Dangerous Command Approval**: When the agent attempts a dangerous `bash` command, Kantoku does not run it automatically and instead shows a command card in chat with **Approve and run**, **Always allow**, **Deny**, and **Copy**. **Always allow** persists the command in `<data_dir>/command-allowlist.json`. Commands recommended by the AI via the `suggest_command` tool use the same card with **Run** / **Copy** buttons, and execution output is shown inline in the card.
 - **Switchable Harnesses & Topic-Shift Detection**:
   - Each session runs under a harness (`supervisor` / `design` / `coding`) defining its system prompt, tool set, permissions, compaction, and loop limits as JSON data (built-ins plus overrides in `<data_dir>/harnesses/`), switchable from both RPC and the GUI harness switcher while preserving conversation history.
   - Topic-shift detection (`session.topic_shift_proposed`) renders an interactive **TOPIC SHIFT SUGGESTED** card in chat (`Continue here` or `New session`).
@@ -64,7 +65,7 @@ cmake --build build --config Release
 ## Building the Windows Installer (Inno Setup 6)
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Version 0.0.4
+powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Version 0.0.6
 ```
 
 Or directly with Inno Setup 6 (`ISCC.exe`) after staging binaries into `dist\win64\`:
