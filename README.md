@@ -65,7 +65,7 @@ cmake --build build --config Release
 ## Building the Windows Installer (Inno Setup 6)
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Version 0.0.6
+powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Version 0.0.7
 ```
 
 Or directly with Inno Setup 6 (`ISCC.exe`) after staging binaries into `dist\win64\`:
