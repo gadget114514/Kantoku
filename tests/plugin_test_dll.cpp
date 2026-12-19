@@ -26,26 +26,25 @@ char* allocate_response(const json& payload) {
 
 bool host_call_json(const TestPlugin& plugin, const std::string& method,
                     const json& params, json* result) {
-  if (plugin.host.call == nullptr || result == nullptr) {
+  if (plugin.host.call == nullptr || plugin.host.free_string == nullptr ||
+      result == nullptr) {
     return false;
   }
   const std::string params_text =
       params.dump(-1, ' ', false,
                   nlohmann::json::error_handler_t::replace);
-  uint32_t needed = 0;
-  int32_t rc = plugin.host.call(
-      plugin.host.host_ctx, method.c_str(), params_text.c_str(), nullptr, 0,
-      &needed);
-  if (rc != 1 || needed == 0 || needed > 16u * 1024u * 1024u) {
+  char* response_text = nullptr;
+  const int32_t rc = plugin.host.call(
+      plugin.host.host_ctx, method.c_str(), params_text.c_str(),
+      &response_text);
+  if (rc != 0 || response_text == nullptr) {
+    if (response_text != nullptr) {
+      plugin.host.free_string(plugin.host.host_ctx, response_text);
+    }
     return false;
   }
-  std::vector<char> buffer(needed, '\0');
-  rc = plugin.host.call(plugin.host.host_ctx, method.c_str(),
-                        params_text.c_str(), buffer.data(), needed, &needed);
-  if (rc != 0) {
-    return false;
-  }
-  json parsed = json::parse(buffer.data(), nullptr, false);
+  json parsed = json::parse(response_text, nullptr, false);
+  plugin.host.free_string(plugin.host.host_ctx, response_text);
   if (parsed.is_discarded() || !parsed.is_object()) {
     return false;
   }
@@ -62,7 +61,7 @@ extern "C" KANTOKU_PLUGIN_EXPORT uint32_t kantoku_plugin_abi_version(void) {
 extern "C" KANTOKU_PLUGIN_EXPORT void* kantoku_plugin_create(
     const kantoku_host_api* host) {
   if (host == nullptr || host->abi_version != KANTOKU_PLUGIN_ABI_VERSION ||
-      host->call == nullptr) {
+      host->call == nullptr || host->free_string == nullptr) {
     return nullptr;
   }
   try {

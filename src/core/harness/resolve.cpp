@@ -357,23 +357,6 @@ ResolvedHarness resolve(const HarnessDefinition& definition,
   resolved.driver = definition.driver;
   resolved.model_role = definition.model_role;
 
-  if (inputs.all_tools != nullptr) {
-    for (const auto& tool : inputs.all_tools->tools()) {
-      if (!tool_allowed(definition.tools, tool.name)) {
-        continue;
-      }
-      if (definition.permissions.exec == ExecPermission::None &&
-          tool.name == "bash") {
-        continue;
-      }
-      if (definition.permissions.write == WritePermission::None &&
-          (tool.name == "write" || tool.name == "edit")) {
-        continue;
-      }
-      resolved.tools.add(tool);
-    }
-  }
-
   resolved.permissions.read_dirs = inputs.session_read_dirs;
   resolved.permissions.denied_dirs = inputs.session_denied_dirs;
   // The private secrets folder is denied for every run and harness, no matter
@@ -395,6 +378,26 @@ ResolvedHarness resolve(const HarnessDefinition& definition,
       resolved.permissions.write_scope_empty =
           resolved.permissions.write_dirs.empty();
       break;
+  }
+
+  const bool write_disabled =
+      definition.permissions.write == WritePermission::None ||
+      resolved.permissions.write_scope_empty;
+  if (inputs.all_tools != nullptr) {
+    for (const auto& tool : inputs.all_tools->tools()) {
+      if (!tool_allowed(definition.tools, tool.name)) {
+        continue;
+      }
+      if (definition.permissions.exec == ExecPermission::None &&
+          tool.name == "bash") {
+        continue;
+      }
+      if (write_disabled &&
+          (tool.writes_files || tool.name == "write" || tool.name == "edit")) {
+        continue;
+      }
+      resolved.tools.add(tool);
+    }
   }
 
   resolved.compaction.trigger_ratio = definition.compaction.trigger_ratio;

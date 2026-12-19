@@ -752,8 +752,8 @@ void LlmProxyServer::accept_loop() {
         std::lock_guard<std::mutex> lock(clients_mutex_);
         client_sockets_.erase(static_cast<std::uintptr_t>(client));
         --active_clients_;
+        clients_cv_.notify_all();
       }
-      clients_cv_.notify_all();
     }).detach();
   }
 }

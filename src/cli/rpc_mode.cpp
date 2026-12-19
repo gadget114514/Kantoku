@@ -104,7 +104,6 @@ int run_rpc_mode(const std::string& data_dir_arg,
   std::shared_ptr<llm::ILlmProvider> provider;
   std::shared_ptr<llm::ILlmProvider> compaction_provider;
   std::unique_ptr<agent::HybridCompactor> compactor;
-  std::unique_ptr<rpc::SessionAgentService> agent_service;
   tools::ToolRegistry tool_registry;
 
   if (config_error.empty()) {
@@ -192,6 +191,7 @@ int run_rpc_mode(const std::string& data_dir_arg,
   options.workspace_trusted = workspace_trusted;
   options.harness_registry = harness_registry;
   rpc::RpcDispatcher dispatcher(options);
+  std::unique_ptr<rpc::SessionAgentService> agent_service;
 
   if (provider != nullptr) {
     std::filesystem::path skills_dir = config.tools.skills_dir;
@@ -210,6 +210,7 @@ int run_rpc_mode(const std::string& data_dir_arg,
     plugin_options.config_dir = platform::resolve_config_dir();
     plugin_options.data_dir = data_dir;
     plugin_options.workspace = workspace;
+    plugin_options.workspace_trusted = workspace_trusted;
     plugin_options.http = http.get();
     auto plugin_host =
         std::make_unique<plugins::PluginHost>(std::move(plugin_options));
@@ -249,7 +250,9 @@ int run_rpc_mode(const std::string& data_dir_arg,
                           {{"message", config_error},
                            {"agentConfigured", provider != nullptr}});
   }
-  return server.run();
+  const int exit_code = server.run();
+  dispatcher.set_agent_service(nullptr);
+  return exit_code;
 }
 
 }  // namespace kantoku::cli

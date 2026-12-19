@@ -1206,18 +1206,24 @@ static void parseDimension(const std::wstring& s, int cellSize, int viewportSize
 
     outAuto = false;
 
-    if (s.size() >= 3 && s.substr(s.size() - 2) == L"px") {
-        // Npx
-        outPixels = std::stoi(s.substr(0, s.size() - 2));
-    } else if (s.back() == L'%') {
-        // N%
-        std::wstring numStr = s.substr(0, s.size() - 1);
-        int pct = std::stoi(numStr);
-        outPixels = viewportSize * pct / 100;
-    } else {
-        // N (character cells)
-        int cells = std::stoi(s);
-        outPixels = cells * cellSize;
+    try {
+        if (s.size() >= 3 && s.substr(s.size() - 2) == L"px") {
+            // Npx
+            outPixels = std::stoi(s.substr(0, s.size() - 2));
+        } else if (s.back() == L'%') {
+            // N%
+            std::wstring numStr = s.substr(0, s.size() - 1);
+            int pct = std::stoi(numStr);
+            outPixels = viewportSize * pct / 100;
+        } else {
+            // N (character cells)
+            int cells = std::stoi(s);
+            outPixels = cells * cellSize;
+        }
+    } catch (...) {
+        outPixels = 0;
+        outAuto = true;
+        return;
     }
     if (outPixels < 1) outPixels = 1;
 }

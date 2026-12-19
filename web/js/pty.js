@@ -99,6 +99,7 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
   let writeChain = Promise.resolve();
   let fitTimer = 0;
   let startPromise = null;
+  let spawning = false;
 
   let tabBar = null;
   let status = null;
@@ -144,7 +145,17 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
                 },
               },
               h("span", { class: "pty-tab-label", text: label }),
-              h("span", { class: "pty-tab-state", text: info.running ? "" : "×" }),
+              h("span", {
+                class: "pty-tab-close",
+                role: "button",
+                title: `Close ${label}`,
+                "aria-label": `Close ${label}`,
+                text: "×",
+                onclick: (event) => {
+                  event.stopPropagation();
+                  killPty(info.ptyId);
+                },
+              }),
             ),
           );
         });
@@ -157,7 +168,9 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
       }
     }
     if (killButton) killButton.disabled = !activeId;
-    if (newButton) newButton.disabled = !rpc?.available || available === false;
+    if (newButton) {
+      newButton.disabled = !rpc?.available || available === false || spawning;
+    }
     if (active && !active.running && activeId && !attaching) {
       setStatus(`exited (${active.exitCode})`, active.exitCode === 0 ? "" : "bad");
     }
@@ -333,15 +346,21 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
       if (token !== attachToken) return;
       attaching = false;
       pendingOutputs = [];
+      activeId = "";
+      lastSeq = 0;
       setStatus(describeError(error), "bad");
+      syncControls();
     }
   };
 
   const spawnPty = async () => {
+    if (spawning) return "";
     if (!rpc?.available || available === false) {
       showToast("PTY is not available in this host", { kind: "error" });
       return "";
     }
+    spawning = true;
+    syncControls();
     build();
     ensureTerminal();
     fitTerminal();
@@ -370,6 +389,9 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
       setStatus(describeError(error), "bad");
       showToast(describeError(error), { kind: "error" });
       return "";
+    } finally {
+      spawning = false;
+      syncControls();
     }
   };
 
@@ -412,24 +434,35 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
     return activeId;
   };
 
-  const killActive = async () => {
-    if (!activeId || !rpc?.available) return;
-    const id = activeId;
+  const killPty = async (id) => {
+    if (!id || !rpc?.available) return;
+    const wasActive = id === activeId;
     try {
       await rpc.request("pty.kill", { ptyId: id, exitCode: 0 });
-      ++attachToken;
-      attaching = false;
-      pendingOutputs = [];
-      activeId = "";
-      lastSeq = 0;
-      term?.reset();
+      if (wasActive) {
+        ++attachToken;
+        attaching = false;
+        pendingOutputs = [];
+        activeId = "";
+        lastSeq = 0;
+        term?.reset();
+      }
       await refresh();
-      setStatus("killed");
+      if (wasActive && ptys.length > 0) {
+        const next = ptys.find((item) => item.running) || ptys[0];
+        await attachTo(next.ptyId);
+        return;
+      }
+      if (wasActive) {
+        setStatus("killed");
+      }
       syncControls();
     } catch (error) {
       setStatus(describeError(error), "bad");
     }
   };
+
+  const killActive = () => killPty(activeId);
 
   const setVisible = (next) => {
     build();

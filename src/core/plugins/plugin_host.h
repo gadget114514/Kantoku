@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "core/agent/agent_config.h"
 #include "core/exec/process.h"
 #include "core/plugins/tool_plugin.h"
 #include "core/tools/tool_registry.h"
@@ -20,6 +21,8 @@ struct PluginHostOptions {
   // Workspace/project data-dir plugins: <data-dir>/plugins.
   Path data_dir;
   Path workspace;
+  // Only scan <data-dir>/plugins when the workspace is explicitly trusted.
+  bool workspace_trusted = false;
   // HTTP client exposed to DLL plugins through the host service API.
   platform::IHttpClient* http = nullptr;
   // Optional process runner used by .exe plugins. When null the host creates
@@ -64,5 +67,10 @@ class PluginHost {
   struct State;
   std::shared_ptr<State> state_;
 };
+
+// Drops tools whose owning plugin is disabled by config.json
+// `plugins.<id>.enabled` (falling back to the plugin's default).
+tools::ToolRegistry without_disabled_plugins(const tools::ToolRegistry& source,
+                                             const agent::AgentConfig& config);
 
 }  // namespace kantoku::plugins

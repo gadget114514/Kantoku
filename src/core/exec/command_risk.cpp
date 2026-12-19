@@ -264,7 +264,7 @@ CommandRisk inspect_segment(const Segment& tokens, int depth,
     std::string subcommand;
     while (cursor < tokens.size()) {
       const std::string token = lowercase(tokens[cursor]);
-      if (token == "-c" || token == "-C" || token == "--git-dir" ||
+      if (token == "-c" || token == "--git-dir" ||
           token == "--work-tree" || token == "--namespace" ||
           token == "--config-env") {
         cursor += 2;
@@ -451,7 +451,7 @@ CommandRisk classify_command_risk(std::string_view command) {
   for (const std::string_view needle :
        {"drop table", "drop database", "drop schema", "truncate table",
         "invoke-expression", "remove-item", "shutil.rmtree", "os.removetree",
-        "fs.rmSync", "fs.rm("}) {
+        "fs.rmsync", "fs.rm("}) {
     if (lowered.find(needle) != std::string::npos) {
       if (needle == "drop table" || needle == "drop database" ||
           needle == "drop schema" || needle == "truncate table") {

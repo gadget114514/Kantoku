@@ -36,26 +36,25 @@ struct ComfyUiToolDeps {
 
 bool host_call_json(const kantoku_host_api* host, const std::string& method,
                     const nlohmann::json& params, nlohmann::json* result) {
-  if (host == nullptr || host->call == nullptr || result == nullptr) {
+  if (host == nullptr || host->call == nullptr || host->free_string == nullptr ||
+      result == nullptr) {
     return false;
   }
   const std::string params_text =
       params.dump(-1, ' ', false,
                   nlohmann::json::error_handler_t::replace);
-  uint32_t needed = 0;
-  int32_t rc = host->call(host->host_ctx, method.c_str(), params_text.c_str(),
-                          nullptr, 0, &needed);
-  if (rc != 1 || needed == 0 || needed > 64u * 1024u * 1024u) {
-    return false;
-  }
-  std::vector<char> buffer(needed, '\0');
-  rc = host->call(host->host_ctx, method.c_str(), params_text.c_str(),
-                  buffer.data(), needed, &needed);
-  if (rc != 0) {
+  char* response_text = nullptr;
+  const int32_t rc = host->call(host->host_ctx, method.c_str(),
+                                params_text.c_str(), &response_text);
+  if (rc != 0 || response_text == nullptr) {
+    if (response_text != nullptr) {
+      host->free_string(host->host_ctx, response_text);
+    }
     return false;
   }
   const nlohmann::json parsed =
-      nlohmann::json::parse(buffer.data(), nullptr, false);
+      nlohmann::json::parse(response_text, nullptr, false);
+  host->free_string(host->host_ctx, response_text);
   if (parsed.is_discarded() || !parsed.is_object()) {
     return false;
   }
@@ -131,6 +130,11 @@ double number_field(const nlohmann::json& value, const char* key,
 }
 
 bool is_loopback_url(std::string_view url) {
+  for (const unsigned char c : url) {
+    if (c <= 0x1F || c == 0x7F) {
+      return false;
+    }
+  }
   const std::string lowered = lower(std::string(url));
   const auto starts = [&](std::string_view prefix) {
     return lowered.rfind(prefix, 0) == 0;
@@ -143,24 +147,54 @@ bool is_loopback_url(std::string_view url) {
   } else {
     return false;
   }
-  const auto slash = rest.find('/');
-  if (slash != std::string_view::npos) {
-    rest = rest.substr(0, slash);
+  const auto delim = rest.find_first_of("/?#\\");
+  if (delim != std::string_view::npos) {
+    rest = rest.substr(0, delim);
   }
-  const auto at = rest.rfind('@');
-  if (at != std::string_view::npos) {
-    rest = rest.substr(at + 1);
+  if (rest.empty() || rest.find('@') != std::string_view::npos) {
+    return false;
   }
   std::string_view host;
-  if (!rest.empty() && rest.front() == '[') {
+  std::string_view port;
+  if (rest.front() == '[') {
     const auto end = rest.find(']');
     if (end == std::string_view::npos) {
       return false;
     }
     host = rest.substr(1, end - 1);
+    const std::string_view after = rest.substr(end + 1);
+    if (!after.empty()) {
+      if (after.front() != ':') {
+        return false;
+      }
+      port = after.substr(1);
+    }
   } else {
     const auto colon = rest.find(':');
-    host = rest.substr(0, colon);
+    if (colon != std::string_view::npos) {
+      host = rest.substr(0, colon);
+      port = rest.substr(colon + 1);
+      if (port.find(':') != std::string_view::npos) {
+        return false;
+      }
+    } else {
+      host = rest;
+    }
+  }
+  if (!port.empty()) {
+    unsigned int port_num = 0;
+    for (const char c : port) {
+      if (c < '0' || c > '9') {
+        return false;
+      }
+      port_num = port_num * 10u + static_cast<unsigned int>(c - '0');
+      if (port_num > 65535u) {
+        return false;
+      }
+    }
+    if (port_num == 0u) {
+      return false;
+    }
   }
   return host == "127.0.0.1" || host == "localhost" || host == "::1";
 }
@@ -697,7 +731,7 @@ tools::ToolResult comfyui_action(const nlohmann::json& arguments,
   while (std::chrono::steady_clock::now() < deadline) {
     platform::HttpRequest poll;
     poll.method = "GET";
-    poll.url = join_url(base_url, "/history/" + prompt_id);
+    poll.url = join_url(base_url, "/history/" + url_encode(prompt_id));
     poll.timeout_ms = 15000;
     const platform::HttpResponse response = deps.http->send(poll);
     if (response.ok()) {

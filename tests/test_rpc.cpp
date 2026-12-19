@@ -752,7 +752,9 @@ void test_session_io_regression(rpc::RpcDispatcher& dispatcher,
 
 void test_session_read_all_entries() {
   Workspace ws = make_workspace("session-read-all");
-  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  auto disp_options = dispatcher_options(ws);
+  disp_options.catalog_config_dir = ws.root / "config";
+  rpc::RpcDispatcher dispatcher(std::move(disp_options));
   RpcClient client(dispatcher);
 
   kantoku::session::Session session =
@@ -1212,7 +1214,9 @@ void test_file_browser_rpc() {
     std::ofstream out(ws.workspace / "pixel.png", std::ios::binary);
     out << std::string("\x89PNG\r\n\x1a\n", 8);
   }
-  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  auto disp_options = dispatcher_options(ws);
+  disp_options.catalog_config_dir = ws.root / "config";
+  rpc::RpcDispatcher dispatcher(std::move(disp_options));
   RpcClient client(dispatcher);
 
   const json roots = result_of(client.call("gui.fs.roots"));
@@ -1280,7 +1284,9 @@ void test_file_browser_rpc() {
 
 void test_session_generate_title_rpc() {
   Workspace ws = make_workspace("session_title");
-  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  auto disp_options = dispatcher_options(ws);
+  disp_options.catalog_config_dir = ws.root / "config";
+  rpc::RpcDispatcher dispatcher(std::move(disp_options));
   RpcClient client(dispatcher);
   MockProvider provider;
   rpc::SessionAgentServiceOptions options;
@@ -1319,7 +1325,9 @@ void test_session_generate_title_rpc() {
 
 void test_session_translate_text_async_rpc() {
   Workspace ws = make_workspace("session_translate");
-  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  auto disp_options = dispatcher_options(ws);
+  disp_options.catalog_config_dir = ws.root / "config";
+  rpc::RpcDispatcher dispatcher(std::move(disp_options));
   MockProvider provider;
   rpc::SessionAgentServiceOptions options;
   options.data_dir = ws.data_dir;
@@ -1678,7 +1686,9 @@ void test_translation_cancel_on_shutdown() {
 
 void test_session_summarize_context_rpc() {
   Workspace ws = make_workspace("session_summarize");
-  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  auto disp_options = dispatcher_options(ws);
+  disp_options.catalog_config_dir = ws.root / "config";
+  rpc::RpcDispatcher dispatcher(std::move(disp_options));
   RpcClient client(dispatcher);
   MockProvider provider;
   agent::HybridCompactionConfig compaction_config;
@@ -1741,7 +1751,9 @@ void test_session_summarize_context_rpc() {
 
 void test_topic_shift_rpc() {
   Workspace ws = make_workspace("topic");
-  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  auto disp_options = dispatcher_options(ws);
+  disp_options.catalog_config_dir = ws.root / "config";
+  rpc::RpcDispatcher dispatcher(std::move(disp_options));
   RpcClient client(dispatcher);
 
   std::vector<std::string> harness_errors;
@@ -1946,7 +1958,9 @@ void test_approvals_and_mcp(rpc::RpcDispatcher& dispatcher,
 
 void test_session_command_run_rpc() {
   Workspace ws = make_workspace("command-run");
-  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  auto disp_options = dispatcher_options(ws);
+  disp_options.catalog_config_dir = ws.root / "config";
+  rpc::RpcDispatcher dispatcher(std::move(disp_options));
   RpcClient client(dispatcher);
 
   auto session = kantoku::session::Session::create_in(
@@ -1998,7 +2012,9 @@ void test_session_command_approval_rpc() {
   const std::string delete_command = "rm -rf victim.txt";
 #endif
 
-  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  auto disp_options = dispatcher_options(ws);
+  disp_options.catalog_config_dir = ws.root / "config";
+  rpc::RpcDispatcher dispatcher(std::move(disp_options));
   MockProvider provider;
   provider.tool_calls.push_back(
       {"call-rm", "bash", json{{"command", delete_command}}.dump()});
@@ -2144,11 +2160,21 @@ void test_session_command_approval_rpc() {
     CHECK_EQ(decisions, 1);
   }
   {
-    std::ifstream allowlist(ws.data_dir / "command-allowlist.json");
+    CHECK(!fs::exists(ws.data_dir / "command-allowlist.json"));
+    std::ifstream allowlist(ws.root / "config" / "command-allowlist.json");
     CHECK(allowlist.good());
     const json document = json::parse(allowlist);
-    CHECK_EQ(document.at("commands").size(), std::size_t{1});
-    CHECK_EQ(document.at("commands").at(0).get<std::string>(), delete_command);
+    CHECK(document.contains("workspaces") &&
+          document.at("workspaces").is_object());
+    bool found_command = false;
+    for (const auto& [ws_key, cmds] : document.at("workspaces").items()) {
+      (void)ws_key;
+      if (cmds.is_array() && cmds.size() == 1 &&
+          cmds.at(0).get<std::string>() == delete_command) {
+        found_command = true;
+      }
+    }
+    CHECK(found_command);
   }
 
   // Once always-allowed, the same command runs without an approval card.
@@ -3019,7 +3045,9 @@ void test_agent_prompt_catalog_provider() {
 
 void test_event_pump() {
   Workspace ws = make_workspace("events");
-  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  auto disp_options = dispatcher_options(ws);
+  disp_options.catalog_config_dir = ws.root / "config";
+  rpc::RpcDispatcher dispatcher(std::move(disp_options));
   std::vector<json> events;
   dispatcher.set_event_sink(
       [&](const json& event) { events.push_back(event); });
@@ -3043,7 +3071,9 @@ void test_event_pump() {
 
 void test_full_jsonl_run() {
   Workspace ws = make_workspace("stream");
-  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  auto disp_options = dispatcher_options(ws);
+  disp_options.catalog_config_dir = ws.root / "config";
+  rpc::RpcDispatcher dispatcher(std::move(disp_options));
 
   std::istringstream input(
       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.ping\",\"params\":{}}\n"
@@ -3290,7 +3320,9 @@ void test_worktree_rpc() {
       test_git_output(ws.workspace, {"rev-parse", "--abbrev-ref", "HEAD"});
   CHECK(!initial_branch.empty());
 
-  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  auto disp_options = dispatcher_options(ws);
+  disp_options.catalog_config_dir = ws.root / "config";
+  rpc::RpcDispatcher dispatcher(std::move(disp_options));
   RpcClient client(dispatcher);
 
   const json detect = result_of(client.call(
@@ -3565,7 +3597,9 @@ void test_worktree_review_fixes_rpc() {
   CHECK(!base_sha.empty());
   CHECK(run_test_git_ok(ws.workspace, {"checkout", "--detach", "HEAD"}));
 
-  rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+  auto disp_options = dispatcher_options(ws);
+  disp_options.catalog_config_dir = ws.root / "config";
+  rpc::RpcDispatcher dispatcher(std::move(disp_options));
   RpcClient client(dispatcher);
 
   const json detect = result_of(client.call(
@@ -3815,7 +3849,9 @@ void test_agent_background_run() {
 int main() {
   {
     Workspace ws = make_workspace("basic");
-    rpc::RpcDispatcher dispatcher(dispatcher_options(ws));
+    auto disp_options = dispatcher_options(ws);
+  disp_options.catalog_config_dir = ws.root / "config";
+  rpc::RpcDispatcher dispatcher(std::move(disp_options));
     RpcClient client(dispatcher);
 
     test_envelope_and_errors(dispatcher, client);

@@ -50,6 +50,7 @@ class ConPtyApi {
       return true;
     }
 
+#ifndef NDEBUG
     wchar_t configured[MAX_PATH];
     const DWORD length =
         GetEnvironmentVariableW(L"KANTOKU_CONPTY_DLL", configured, MAX_PATH);
@@ -74,6 +75,7 @@ class ConPtyApi {
       }
       return true;
     }
+#endif
 
     HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
     if (kernel == nullptr) {
@@ -153,17 +155,24 @@ std::string hresult_error(const char* stage, HRESULT result) {
 bool create_pipe_pair(bool server_reads, HANDLE* server, HANDLE* client,
                       std::string* error) {
   static std::atomic<unsigned long long> sequence{0};
-  wchar_t name[160];
-  std::swprintf(name, 160, L"\\\\.\\pipe\\kantoku-pty-%lu-%llu-%s",
+  LARGE_INTEGER qpc{};
+  QueryPerformanceCounter(&qpc);
+  const unsigned long long token =
+      (static_cast<unsigned long long>(GetTickCount64()) << 32) ^
+      static_cast<unsigned long long>(qpc.QuadPart) ^
+      (static_cast<unsigned long long>(GetCurrentThreadId()) << 16);
+  wchar_t name[192];
+  std::swprintf(name, 192, L"\\\\.\\pipe\\kantoku-pty-%lu-%llu-%llx-%s",
                 static_cast<unsigned long>(GetCurrentProcessId()),
-                sequence.fetch_add(1), server_reads ? L"out" : L"in");
+                sequence.fetch_add(1), token, server_reads ? L"out" : L"in");
 
   const DWORD server_access =
       server_reads ? PIPE_ACCESS_INBOUND : PIPE_ACCESS_OUTBOUND;
   HANDLE server_handle = CreateNamedPipeW(
       name, server_access | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 64 * 1024,
-      64 * 1024, 0, nullptr);
+      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
+          PIPE_REJECT_REMOTE_CLIENTS,
+      1, 64 * 1024, 64 * 1024, 0, nullptr);
   if (server_handle == INVALID_HANDLE_VALUE) {
     *error = win_error("CreateNamedPipeW");
     return false;
@@ -333,8 +342,26 @@ class ConPtyHost final : public ITerminalHost {
       return false;
     }
 
-    const std::string command_text =
+    std::string command_text =
         options.command.empty() ? std::string("cmd.exe") : options.command;
+    for (const auto& arg : options.args) {
+      if (!command_text.empty()) {
+        command_text += ' ';
+      }
+      const bool quote = arg.find_first_of(" \t\"") != std::string::npos;
+      if (!quote) {
+        command_text += arg;
+        continue;
+      }
+      command_text += '"';
+      for (const char ch : arg) {
+        if (ch == '"') {
+          command_text += '\\';
+        }
+        command_text += ch;
+      }
+      command_text += '"';
+    }
     std::wstring command = utf8_to_wide(command_text);
     std::vector<wchar_t> command_buffer(command.begin(), command.end());
     command_buffer.push_back(L'\0');
@@ -400,6 +427,7 @@ class ConPtyHost final : public ITerminalHost {
     job_ = job;
     input_pipe_ = input_server;
     output_pipe_ = output_server;
+    enable_vt_buffer_ = options.enable_vt_buffer;
     exit_code_.store(-1);
     running_.store(true);
     io_thread_ = std::thread(&ConPtyHost::io_loop, this);
@@ -412,6 +440,10 @@ class ConPtyHost final : public ITerminalHost {
     }
     {
       std::lock_guard<std::mutex> lock(write_mutex_);
+      if (pending_write_bytes_ + data.size() > kMaxPendingWriteBytes) {
+        return false;
+      }
+      pending_write_bytes_ += data.size();
       pending_writes_.emplace_back(data);
     }
     SetEvent(write_request_event_);
@@ -495,14 +527,20 @@ class ConPtyHost final : public ITerminalHost {
   }
 
  private:
+  static constexpr std::size_t kMaxEventQueue = 4096;
+  static constexpr std::size_t kMaxPendingWriteBytes = 4u * 1024u * 1024u;
+
   void publish_output(DWORD size) {
     std::string chunk(read_buffer_, read_buffer_ + size);
-    {
+    if (enable_vt_buffer_) {
       std::lock_guard<std::mutex> lock(buffer_mutex_);
       vt_.feed(chunk);
     }
     {
       std::lock_guard<std::mutex> lock(event_mutex_);
+      if (events_.size() >= kMaxEventQueue) {
+        events_.pop_front();
+      }
       events_.push_back(
           TerminalEvent{TerminalEventType::Output, std::move(chunk), -1});
     }
@@ -511,6 +549,11 @@ class ConPtyHost final : public ITerminalHost {
 
   void complete_write(DWORD written) {
     std::lock_guard<std::mutex> lock(write_mutex_);
+    if (pending_write_bytes_ >= written) {
+      pending_write_bytes_ -= written;
+    } else {
+      pending_write_bytes_ = 0;
+    }
     write_offset_ += written;
     if (write_offset_ >= current_write_.size()) {
       current_write_.clear();
@@ -647,6 +690,18 @@ class ConPtyHost final : public ITerminalHost {
       const int which = static_cast<int>(wait - WAIT_OBJECT_0);
 
       if (which == index_stop) {
+        if (read_pending) {
+          CancelIoEx(output_pipe_, &read_overlapped_);
+          DWORD ignored = 0;
+          GetOverlappedResult(output_pipe_, &read_overlapped_, &ignored, TRUE);
+          read_pending = false;
+        }
+        if (write_pending) {
+          CancelIoEx(input_pipe_, &write_overlapped_);
+          DWORD ignored = 0;
+          GetOverlappedResult(input_pipe_, &write_overlapped_, &ignored, TRUE);
+          write_pending = false;
+        }
         finalize(exit_code_.load());
         break;
       }
@@ -670,8 +725,17 @@ class ConPtyHost final : public ITerminalHost {
             }
           } else {
             CancelIoEx(output_pipe_, &read_overlapped_);
+            DWORD ignored = 0;
+            GetOverlappedResult(output_pipe_, &read_overlapped_, &ignored,
+                                TRUE);
           }
           read_pending = false;
+        }
+        if (write_pending) {
+          CancelIoEx(input_pipe_, &write_overlapped_);
+          DWORD ignored = 0;
+          GetOverlappedResult(input_pipe_, &write_overlapped_, &ignored, TRUE);
+          write_pending = false;
         }
         finalize(reported_code);
         break;
@@ -750,6 +814,8 @@ class ConPtyHost final : public ITerminalHost {
   std::atomic<bool> running_{false};
   std::atomic<int> exit_code_{-1};
   std::atomic<bool> attached_{true};
+  bool enable_vt_buffer_ = true;
+  std::size_t pending_write_bytes_ = 0;
 
   std::thread io_thread_;
 

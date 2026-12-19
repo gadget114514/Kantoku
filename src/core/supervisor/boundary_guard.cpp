@@ -77,14 +77,38 @@ std::vector<std::vector<std::string>> split_segments(std::string_view command) {
   return segments;
 }
 
-// True when an unquoted redirection appears in the raw command.
+// True when an unquoted redirection or command/process substitution appears.
 bool has_redirection(std::string_view command, std::string* reason) {
   char quote = 0;
+  bool escaped = false;
   for (std::size_t i = 0; i < command.size(); ++i) {
     const char c = command[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (c == '\\' && quote != '\'') {
+      escaped = true;
+      continue;
+    }
     if (quote != 0) {
       if (c == quote) {
         quote = 0;
+        continue;
+      }
+      if (quote == '"') {
+        if (c == '`') {
+          if (reason != nullptr) {
+            *reason = "command substitution is not allowed in supervisor exec";
+          }
+          return true;
+        }
+        if (c == '$' && i + 1 < command.size() && command[i + 1] == '(') {
+          if (reason != nullptr) {
+            *reason = "command substitution is not allowed in supervisor exec";
+          }
+          return true;
+        }
       }
       continue;
     }
@@ -93,8 +117,32 @@ bool has_redirection(std::string_view command, std::string* reason) {
       continue;
     }
     if (c == '>') {
+      if (i + 1 < command.size() && command[i + 1] == '(') {
+        if (reason != nullptr) {
+          *reason = "process substitution is not allowed in supervisor exec";
+        }
+        return true;
+      }
       if (reason != nullptr) {
         *reason = "output redirection is not allowed in supervisor exec";
+      }
+      return true;
+    }
+    if (c == '<' && i + 1 < command.size() && command[i + 1] == '(') {
+      if (reason != nullptr) {
+        *reason = "process substitution is not allowed in supervisor exec";
+      }
+      return true;
+    }
+    if (c == '`') {
+      if (reason != nullptr) {
+        *reason = "command substitution is not allowed in supervisor exec";
+      }
+      return true;
+    }
+    if (c == '$' && i + 1 < command.size() && command[i + 1] == '(') {
+      if (reason != nullptr) {
+        *reason = "command substitution is not allowed in supervisor exec";
       }
       return true;
     }
@@ -221,6 +269,14 @@ std::string inspect_segment(const std::vector<std::string>& tokens) {
       }
       return "git config writes are not allowed in supervisor exec";
     }
+    if (subcommand == "diff") {
+      for (std::size_t i = index + 2; i < tokens.size(); ++i) {
+        if (tokens[i] == "--output" ||
+            tokens[i].rfind("--output=", 0) == 0) {
+          return "git diff --output writes a file";
+        }
+      }
+    }
     return {};
   }
 
@@ -263,11 +319,10 @@ std::string inspect_segment(const std::vector<std::string>& tokens) {
       program == "gl" || program == "get-date" || program == "get-help" ||
       program == "get-member" || program == "gm" || program == "hostname" ||
       program == "whoami" || program == "systeminfo" || program == "ver" ||
-      program == "env" || program == "printenv" || program == "uname" ||
-      program == "id" || program == "ps" || program == "df" ||
-      program == "free" || program == "ipconfig" || program == "netstat" ||
-      program == "tasklist" || program == "ping" || program == "nslookup" ||
-      program == "mount" || program == "getmac" || program == "set" ||
+      program == "uname" || program == "id" || program == "ps" ||
+      program == "df" || program == "free" || program == "ipconfig" ||
+      program == "netstat" || program == "tasklist" || program == "ping" ||
+      program == "nslookup" || program == "mount" || program == "getmac" ||
       program == "date") {
     if (program == "find") {
       for (const auto& token : tokens) {
@@ -286,17 +341,31 @@ std::string inspect_segment(const std::vector<std::string>& tokens) {
     return {};
   }
 
-  if (program == "sed" || program == "perl") {
-    for (const auto& token : tokens) {
+  if (program == "sed") {
+    for (std::size_t i = index + 1; i < tokens.size(); ++i) {
+      const std::string& token = tokens[i];
       if (token == "-i" || token.rfind("-i", 0) == 0 ||
           token == "--in-place") {
-        return program + " in-place editing writes files";
+        return "sed in-place editing writes files";
+      }
+      if (token == "-f" || token.rfind("-f", 0) == 0 ||
+          token == "--file" || token.rfind("--file=", 0) == 0) {
+        return "sed -f script files are not allowed in supervisor exec";
+      }
+      if (token.find('w') != std::string::npos ||
+          token.find('e') != std::string::npos) {
+        if (token == "-e" || token.rfind("-e", 0) == 0 ||
+            token.rfind("--expression=", 0) == 0 ||
+            (!token.empty() && token[0] != '-')) {
+          if (token.find('/') != std::string::npos ||
+              token.find(';') != std::string::npos || token == "w" ||
+              token == "e" || token.rfind("w ", 0) == 0 ||
+              token.rfind("e ", 0) == 0) {
+            return "sed w/e commands are not allowed in supervisor exec";
+          }
+        }
       }
     }
-    return {};
-  }
-
-  if (program == "awk" || program == "gawk") {
     return {};
   }
 

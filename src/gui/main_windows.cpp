@@ -1177,6 +1177,7 @@ std::unique_ptr<GuiRuntime> build_gui_runtime(
   plugin_options.config_dir = kantoku::platform::resolve_config_dir();
   plugin_options.data_dir = data_dir;
   plugin_options.workspace = workspace;
+  plugin_options.workspace_trusted = workspace_trusted;
   plugin_options.http = runtime->http.get();
   runtime->plugin_host = std::make_unique<kantoku::plugins::PluginHost>(
       std::move(plugin_options));
@@ -1455,14 +1456,19 @@ void switch_workspace(AppState& state, HWND hwnd,
   }
   kantoku::platform::ensure_directory(next_data_dir);
 
-  const auto observer = make_bridge_observer(state, hwnd);
-
   // Leaving a workspace with a running turn: keep the runtime and its worker
   // threads alive, but stop routing its messages to the newly loaded page.
   if (state.bridge) {
     state.bridge->detach();
     state.detached.push_back(
         {std::move(state.runtime), std::move(state.bridge)});
+    constexpr std::size_t kMaxDetachedRuntimes = 4;
+    while (state.detached.size() > kMaxDetachedRuntimes) {
+      if (state.detached.front().bridge) {
+        state.detached.front().bridge->stop();
+      }
+      state.detached.erase(state.detached.begin());
+    }
   } else if (state.runtime) {
     state.runtime.reset();
   }
@@ -1479,6 +1485,7 @@ void switch_workspace(AppState& state, HWND hwnd,
     state.runtime = std::move(resumed.runtime);
     state.bridge = std::move(resumed.bridge);
     state.data_dir = state.runtime->data_dir;
+    const auto observer = make_bridge_observer(state, hwnd);
     if (state.bridge) {
       state.bridge->reattach(hwnd, observer);
     } else {
@@ -1813,8 +1820,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     DispatchMessageW(&message);
   }
 
-  state.bridge->stop();
-  state.bridge.reset();
+  if (state.bridge) {
+    state.bridge->stop();
+    state.bridge.reset();
+  }
   for (auto& detached : state.detached) {
     if (detached.bridge) {
       detached.bridge->stop();

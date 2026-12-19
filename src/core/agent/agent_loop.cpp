@@ -764,6 +764,9 @@ AgentRunResult AgentLoop::run(const std::string& prompt,
             const std::string suggestion_id = session_.append_command_suggestion(
                 bash_command, cwd_text, risk.reason, call.name,
                 has_decision_callback);
+            if (has_decision_callback && options_.prepare_command_decision) {
+              options_.prepare_command_decision(suggestion_id);
+            }
             emit_command_suggestion(suggestion_id, bash_command, cwd_text,
                                     risk.reason, has_decision_callback);
             if (has_decision_callback) {

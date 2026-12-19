@@ -406,7 +406,10 @@ export class ResourcesView {
           h("span", { class: "muted", text: t("resources.usage.cache", "Cache") }),
           h("span", { class: "mono", text: `${cacheRate(totals)}%` }),
           h("span", { class: "muted", text: t("resources.usage.cost", "Cost") }),
-          h("span", { class: "mono", text: formatCost(totals.cost) }),
+          h("span", {
+            class: "mono",
+            text: totals.costKnown === true ? formatCost(totals.cost) : "–",
+          }),
           h("span", {
             class: "muted",
             text: t("resources.usage.sessions", "Sessions"),

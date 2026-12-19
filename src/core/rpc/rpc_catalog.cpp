@@ -300,25 +300,62 @@ bool is_loopback_http_url(std::string_view value) {
   if (value.size() < kPrefix.size()) {
     return false;
   }
+  for (const unsigned char c : value) {
+    if (c <= 0x1F || c == 0x7F) {
+      return false;
+    }
+  }
   for (std::size_t i = 0; i < kPrefix.size(); ++i) {
     if (std::tolower(static_cast<unsigned char>(value[i])) != kPrefix[i]) {
       return false;
     }
   }
-  std::string rest = std::string(value.substr(kPrefix.size()));
-  const std::size_t authority_end = rest.find_first_of("/?#");
-  std::string authority = rest.substr(0, authority_end);
-  std::string host = authority;
-  if (!authority.empty() && authority.front() == '[') {
+  std::string_view rest = value.substr(kPrefix.size());
+  const std::size_t authority_end = rest.find_first_of("/?#\\");
+  std::string_view authority = rest.substr(0, authority_end);
+  if (authority.empty() || authority.find('@') != std::string_view::npos) {
+    return false;
+  }
+  std::string host;
+  std::string_view port;
+  if (authority.front() == '[') {
     const std::size_t close = authority.find(']');
-    if (close == std::string::npos) {
+    if (close == std::string_view::npos) {
       return false;
     }
-    host = authority.substr(0, close + 1);
+    host = std::string(authority.substr(0, close + 1));
+    const std::string_view after = authority.substr(close + 1);
+    if (!after.empty()) {
+      if (after.front() != ':') {
+        return false;
+      }
+      port = after.substr(1);
+    }
   } else {
-    const std::size_t colon = authority.rfind(':');
-    if (colon != std::string::npos) {
-      host = authority.substr(0, colon);
+    const std::size_t colon = authority.find(':');
+    if (colon != std::string_view::npos) {
+      host = std::string(authority.substr(0, colon));
+      port = authority.substr(colon + 1);
+      if (port.find(':') != std::string_view::npos) {
+        return false;
+      }
+    } else {
+      host = std::string(authority);
+    }
+  }
+  if (!port.empty()) {
+    unsigned int port_num = 0;
+    for (const char c : port) {
+      if (c < '0' || c > '9') {
+        return false;
+      }
+      port_num = port_num * 10u + static_cast<unsigned int>(c - '0');
+      if (port_num > 65535u) {
+        return false;
+      }
+    }
+    if (port_num == 0u) {
+      return false;
     }
   }
   std::transform(host.begin(), host.end(), host.begin(),

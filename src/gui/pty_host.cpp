@@ -136,9 +136,11 @@ class TerminalHostAdapter final : public rpc::IPtyHost {
     pty::TerminalLaunchOptions launch;
     launch.command = options.command.empty() ? default_shell(options.shell)
                                               : options.command;
+    launch.args = options.args;
     launch.working_directory = options.working_directory;
     launch.size = pty::TerminalSize{options.size.columns, options.size.rows};
     launch.scrollback_limit = options.scrollback_limit;
+    launch.enable_vt_buffer = options.enable_vt_buffer;
     return host_->start(launch, error);
   }
 

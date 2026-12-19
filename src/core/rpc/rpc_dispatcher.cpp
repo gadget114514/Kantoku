@@ -307,47 +307,88 @@ class RpcPtyService {
 
   bool available() const { return static_cast<bool>(factory_); }
 
+  static constexpr std::size_t kMaxPtysPerWorkspace = 16;
+
   std::string spawn(const PtyLaunchOptions& options,
-                    const std::string& session_id, std::string* error) {
+                    const std::string& session_id, std::string* error,
+                    bool reuse = false, bool* out_reused = nullptr) {
+    if (out_reused != nullptr) {
+      *out_reused = false;
+    }
     if (!factory_) {
       if (error != nullptr) {
         *error = "PTY backend is not available in this build";
       }
       return {};
     }
-    // A workspace owns exactly one PTY. Reuse the running shell and discard
-    // stale exited entries before creating a new one.
-    (void)session_id;  // PTYs are workspace-scoped, not per-session.
+    std::string reserved_id;
     std::vector<std::shared_ptr<Entry>> stale;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       for (auto it = entries_.begin(); it != entries_.end();) {
-        if (!it->second->host || !it->second->host->running()) {
-          stale.push_back(it->second);
+        if (!it->second) {
           it = entries_.erase(it);
           continue;
         }
-        return it->first;
+        if (it->second->host && it->second->host->running()) {
+          if (reuse) {
+            if (out_reused != nullptr) {
+              *out_reused = true;
+            }
+            return it->first;
+          }
+          ++it;
+          continue;
+        }
+        // Keep exited entries only if we have room; otherwise prune them.
+        if (entries_.size() >= kMaxPtysPerWorkspace) {
+          stale.push_back(it->second);
+          it = entries_.erase(it);
+        } else {
+          ++it;
+        }
       }
+      if (entries_.size() >= kMaxPtysPerWorkspace) {
+        if (error != nullptr) {
+          *error = "maximum number of PTYs per workspace reached";
+        }
+        return {};
+      }
+      reserved_id = "pty-" + std::to_string(++next_id_);
+      entries_[reserved_id] = nullptr;
     }
     stale.clear();
+
+    const auto release_reservation = [&]() {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = entries_.find(reserved_id);
+      if (it != entries_.end() && !it->second) {
+        entries_.erase(it);
+      }
+    };
+
     std::unique_ptr<IPtyHost> host;
     try {
       host = factory_();
     } catch (const std::exception& failure) {
+      release_reservation();
       if (error != nullptr) {
         *error = failure.what();
       }
       return {};
     }
     if (!host) {
+      release_reservation();
       if (error != nullptr) {
         *error = "PTY backend could not create a terminal";
       }
       return {};
     }
+    PtyLaunchOptions launch_options = options;
+    launch_options.enable_vt_buffer = false;
     std::string start_error;
-    if (!host->start(options, &start_error)) {
+    if (!host->start(launch_options, &start_error)) {
+      release_reservation();
       if (error != nullptr) {
         *error = start_error.empty() ? "failed to start PTY" : start_error;
       }
@@ -357,19 +398,19 @@ class RpcPtyService {
     host->detach();
 
     auto entry = std::make_shared<Entry>();
+    entry->id = reserved_id;
     entry->command = options.command;
-    // PTYs are workspace-scoped; session_id is kept for legacy diagnostics.
+    entry->session_id = session_id;
     entry->created_at = pty_now_ms();
     entry->columns = options.size.columns;
     entry->rows = options.size.rows;
     entry->host = std::move(host);
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      entry->id = "pty-" + std::to_string(++next_id_);
-      entries_[entry->id] = entry;
+      entries_[reserved_id] = entry;
     }
     wakeup_.notify_all();
-    return entry->id;
+    return reserved_id;
   }
 
   bool write(const std::string& id, std::string_view data, std::string* error) {
@@ -575,8 +616,24 @@ class RpcPtyService {
         entry.history_bytes -= front.size();
         entry.history_chunks.pop_front();
       } else {
-        front.erase(0, excess);
-        entry.history_bytes -= excess;
+        std::size_t cut = excess;
+        // Advance past UTF-8 continuation bytes so we don't split a character.
+        while (cut < front.size() &&
+               (static_cast<unsigned char>(front[cut]) & 0xC0) == 0x80) {
+          ++cut;
+        }
+        // Prefer cutting at a newline boundary to avoid splitting ANSI escapes.
+        const std::size_t nl = front.find('\n', cut);
+        if (nl != std::string::npos && nl + 1 - cut <= 4096) {
+          cut = nl + 1;
+        }
+        if (cut >= front.size()) {
+          entry.history_bytes -= front.size();
+          entry.history_chunks.pop_front();
+        } else {
+          front.erase(0, cut);
+          entry.history_bytes -= cut;
+        }
       }
       entry.history_truncated = true;
     }
@@ -690,6 +747,70 @@ class RpcPtyService {
   bool stop_ = false;
   std::thread thread_;
 };
+
+namespace {
+
+bool is_path_within_root(const std::filesystem::path& root,
+                         const std::filesystem::path& candidate) {
+  const std::filesystem::path canonical_root =
+      platform::canonicalize_for_security(root);
+  const std::filesystem::path canonical_candidate =
+      platform::canonicalize_for_security(candidate);
+  if (canonical_root.empty() || canonical_candidate.empty()) {
+    return false;
+  }
+  std::string root_text = platform::path_to_utf8(canonical_root);
+  std::string cand_text = platform::path_to_utf8(canonical_candidate);
+  std::replace(root_text.begin(), root_text.end(), '\\', '/');
+  std::replace(cand_text.begin(), cand_text.end(), '\\', '/');
+  if (platform::os_name() == "windows") {
+    std::transform(root_text.begin(), root_text.end(), root_text.begin(),
+                   [](unsigned char c) {
+                     return static_cast<char>(std::tolower(c));
+                   });
+    std::transform(cand_text.begin(), cand_text.end(), cand_text.begin(),
+                   [](unsigned char c) {
+                     return static_cast<char>(std::tolower(c));
+                   });
+  }
+  if (cand_text == root_text) {
+    return true;
+  }
+  if (!root_text.empty() && root_text.back() != '/') {
+    root_text.push_back('/');
+  }
+  return cand_text.rfind(root_text, 0) == 0;
+}
+
+std::string workspace_allowlist_key(const std::filesystem::path& workspace,
+                                    const std::filesystem::path& data_dir) {
+  const std::filesystem::path target =
+      workspace.empty() ? data_dir : workspace;
+  const std::filesystem::path canonical =
+      platform::canonicalize_for_security(target);
+  std::string key = platform::path_to_utf8(canonical.empty() ? target : canonical);
+  std::replace(key.begin(), key.end(), '\\', '/');
+  if (platform::os_name() == "windows") {
+    std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+  }
+  return key.empty() ? std::string("default") : key;
+}
+
+std::filesystem::path user_command_allowlist_path(
+    const kantoku::rpc::RpcDispatcherOptions& options) {
+  if (!options.catalog_config_dir.empty()) {
+    return options.catalog_config_dir / "command-allowlist.json";
+  }
+  const std::filesystem::path config_dir = platform::resolve_config_dir();
+  if (!config_dir.empty()) {
+    return config_dir / "command-allowlist.json";
+  }
+  return options.data_dir / "command-allowlist.json";
+}
+
+}  // namespace
 
 RpcDispatcher::RpcDispatcher(RpcDispatcherOptions options)
     : options_(std::move(options)),
@@ -1756,6 +1877,7 @@ nlohmann::json RpcDispatcher::session_command_run(
     }
     std::error_code cwd_error;
     if (!platform::path_is_in_private_dir(candidate) &&
+        is_path_within_root(workspace, candidate) &&
         std::filesystem::is_directory(candidate, cwd_error)) {
       cwd = platform::canonicalize_for_security(candidate);
     }
@@ -1823,7 +1945,8 @@ void RpcDispatcher::ensure_command_allowlist_loaded_locked() {
   }
   command_allowlist_loaded_ = true;
   const std::filesystem::path path =
-      options_.data_dir / "command-allowlist.json";
+      user_command_allowlist_path(options_);
+  std::lock_guard<std::mutex> file_guard(platform::config_file_mutex());
   std::ifstream input(path, std::ios::binary);
   if (!input) {
     return;
@@ -1832,8 +1955,14 @@ void RpcDispatcher::ensure_command_allowlist_loaded_locked() {
   if (document.is_discarded()) {
     return;
   }
+  const std::string key =
+      workspace_allowlist_key(options_.workspace, options_.data_dir);
   const nlohmann::json* commands = nullptr;
-  if (document.is_object() && document.contains("commands")) {
+  if (document.is_object() && document.contains("workspaces") &&
+      document.at("workspaces").is_object() &&
+      document.at("workspaces").contains(key)) {
+    commands = &document.at("workspaces").at(key);
+  } else if (document.is_object() && document.contains("commands")) {
     commands = &document.at("commands");
   } else if (document.is_array()) {
     commands = &document;
@@ -1866,16 +1995,34 @@ bool RpcDispatcher::allowlist_command(const std::string& command) {
   if (!command_allowlist_.insert(command).second) {
     return true;
   }
-  nlohmann::json document = {{"commands", nlohmann::json::array()}};
-  for (const auto& item : command_allowlist_) {
-    document["commands"].push_back(item);
+  const std::filesystem::path path =
+      user_command_allowlist_path(options_);
+  const std::string key =
+      workspace_allowlist_key(options_.workspace, options_.data_dir);
+  std::lock_guard<std::mutex> file_guard(platform::config_file_mutex());
+  nlohmann::json document = {{"workspaces", nlohmann::json::object()}};
+  {
+    std::ifstream input(path, std::ios::binary);
+    if (input) {
+      const nlohmann::json parsed = nlohmann::json::parse(input, nullptr, false);
+      if (parsed.is_object()) {
+        document = parsed;
+      }
+    }
   }
-  std::error_code code;
-  std::filesystem::create_directories(options_.data_dir, code);
+  if (!document.contains("workspaces") ||
+      !document.at("workspaces").is_object()) {
+    document["workspaces"] = nlohmann::json::object();
+  }
+  nlohmann::json list = nlohmann::json::array();
+  for (const auto& item : command_allowlist_) {
+    list.push_back(item);
+  }
+  document["workspaces"][key] = std::move(list);
+  platform::ensure_directory(path.parent_path());
   std::string error;
   const bool ok = platform::write_file_atomic(
-      options_.data_dir / "command-allowlist.json",
-      document.dump(2) + "\n", &error);
+      path, document.dump(2) + "\n", &error);
   if (!ok) {
     command_allowlist_.erase(command);
   }
@@ -2478,23 +2625,34 @@ nlohmann::json RpcDispatcher::worktree_orphans(const nlohmann::json& params) {
 
 nlohmann::json RpcDispatcher::worktree_prune(const nlohmann::json& params) {
   auto runner = exec::make_process_runner();
+  const std::vector<git::OrphanWorktree> detected =
+      git::find_orphan_worktrees(options_.data_dir, options_.workspace,
+                                 *runner);
   std::vector<git::OrphanWorktree> orphans;
   if (params.contains("orphans") && params["orphans"].is_array()) {
     for (const auto& item : params["orphans"]) {
       if (!item.is_object()) {
         continue;
       }
-      git::OrphanWorktree orphan;
-      orphan.repo_root = item.value("repo_root", std::string());
-      orphan.worktree_path = item.value("worktree_path", std::string());
-      orphan.branch_name = item.value("branch_name", std::string());
-      if (!orphan.repo_root.empty() && !orphan.worktree_path.empty()) {
-        orphans.push_back(std::move(orphan));
+      const std::string repo_root = item.value("repo_root", std::string());
+      const std::string worktree_path =
+          item.value("worktree_path", std::string());
+      if (repo_root.empty() || worktree_path.empty()) {
+        continue;
       }
+      const auto found = std::find_if(
+          detected.begin(), detected.end(), [&](const git::OrphanWorktree& d) {
+            return d.repo_root == repo_root &&
+                   d.worktree_path == worktree_path;
+          });
+      if (found == detected.end()) {
+        fail(ErrorCode::InvalidParams,
+             "worktree path is not an orphan worktree: " + worktree_path);
+      }
+      orphans.push_back(*found);
     }
   } else {
-    orphans = git::find_orphan_worktrees(options_.data_dir, options_.workspace,
-                                         *runner);
+    orphans = detected;
   }
   if (orphans.empty()) {
     return {{"ok", true}, {"pruned", 0}};
@@ -3384,21 +3542,32 @@ nlohmann::json RpcDispatcher::agent_prompt(const nlohmann::json& params) {
   request.allow_command = [this](const std::string& command) {
     return allowlist_command(command);
   };
+  request.prepare_command_decision =
+      [this, id](const std::string& suggestion_id) {
+    const std::string key = command_decision_key(id, suggestion_id);
+    std::lock_guard<std::mutex> guard(state_mutex_);
+    pending_command_decisions_.try_emplace(key, "");
+  };
   request.request_command_decision =
       [this, id](const std::string& suggestion_id,
                  const std::function<bool()>& cancelled) -> std::string {
     const std::string key = command_decision_key(id, suggestion_id);
     {
       std::lock_guard<std::mutex> guard(state_mutex_);
-      pending_command_decisions_[key] = "";
+      pending_command_decisions_.try_emplace(key, "");
     }
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::minutes(10);
     std::unique_lock<std::mutex> wait_lock(approval_wait_mutex_);
     while (std::chrono::steady_clock::now() < deadline && !stop_.load()) {
       if (cancelled && cancelled()) {
-        std::lock_guard<std::mutex> guard(state_mutex_);
-        pending_command_decisions_.erase(key);
+        {
+          std::lock_guard<std::mutex> guard(state_mutex_);
+          pending_command_decisions_.erase(key);
+        }
+        emit_event("command.decided", {{"sessionId", id},
+                                       {"suggestionId", suggestion_id},
+                                       {"decision", "cancelled"}});
         return std::string("cancelled");
       }
       {
@@ -3416,6 +3585,10 @@ nlohmann::json RpcDispatcher::agent_prompt(const nlohmann::json& params) {
       std::lock_guard<std::mutex> guard(state_mutex_);
       pending_command_decisions_.erase(key);
     }
+    const std::string status = stop_.load() ? "cancelled" : "expired";
+    emit_event("command.decided", {{"sessionId", id},
+                                   {"suggestionId", suggestion_id},
+                                   {"decision", status}});
     if (stop_.load()) {
       return std::string("cancelled");
     }
@@ -3992,7 +4165,7 @@ nlohmann::json RpcDispatcher::usage_get(const nlohmann::json& params) {
   std::lock_guard<std::mutex> guard(state_mutex_);
   const std::string id = session_id_param(params);
   session::UsageTotals totals;
-  nlohmann::json by_role = nlohmann::json::object();
+  std::map<std::string, session::UsageTotals> by_role_totals;
   int session_count = 0;
 
   const auto collect = [&](const session::Session& item) {
@@ -4012,17 +4185,7 @@ nlohmann::json RpcDispatcher::usage_get(const nlohmann::json& params) {
       if (value.contains("role") && value.at("role").is_string()) {
         role = value.at("role").get<std::string>();
       }
-      session::UsageTotals current;
-      if (by_role.contains(role)) {
-        current = session::UsageTotals{
-            by_role[role].value("inputTokens", 0),
-            by_role[role].value("outputTokens", 0),
-            by_role[role].value("cacheReadTokens", 0),
-            by_role[role].value("cacheWriteTokens", 0),
-            by_role[role].value("cost", 0.0)};
-      }
-      current += usage;
-      by_role[role] = usage_totals_to_json(current);
+      by_role_totals[role] += usage;
     }
   };
 
@@ -4054,6 +4217,10 @@ nlohmann::json RpcDispatcher::usage_get(const nlohmann::json& params) {
     }
   }
 
+  nlohmann::json by_role = nlohmann::json::object();
+  for (const auto& [role, role_totals] : by_role_totals) {
+    by_role[role] = usage_totals_to_json(role_totals);
+  }
   return {{"sessionId", id},
           {"sessions", session_count},
           {"totals", usage_totals_to_json(totals)},
@@ -4243,29 +4410,20 @@ void require_pty_backend(const std::unique_ptr<RpcPtyService>& pty) {
 nlohmann::json RpcDispatcher::pty_spawn(const nlohmann::json& params) {
   require_pty_backend(pty_);
 
-  // `command` is a full command line; `args` are appended as quoted tokens.
   std::string command_line = param_string(params, "command");
-  for (const auto& arg : param_strings(params, "args")) {
-    if (!command_line.empty()) {
-      command_line += ' ';
-    }
-    const bool quote = arg.find_first_of(" \t\"") != std::string::npos;
-    if (!quote) {
-      command_line += arg;
-      continue;
-    }
-    command_line += '"';
-    for (const char character : arg) {
-      if (character == '"') {
-        command_line += '\\';
-      }
-      command_line += character;
-    }
-    command_line += '"';
+  std::vector<std::string> args = param_strings(params, "args");
+  const bool trusted =
+      options_.workspace_trusted ||
+      mcp::WorkspaceTrustStore(platform::resolve_config_dir())
+          .is_trusted(options_.workspace);
+  if (!trusted && (!command_line.empty() || !args.empty())) {
+    fail(ErrorCode::InvalidParams,
+         "custom PTY commands require a trusted workspace");
   }
 
   PtyLaunchOptions options;
   options.command = std::move(command_line);
+  options.args = std::move(args);
   options.shell = param_string(params, "shell");
   const std::string session_id = param_string(params, "sessionId");
   std::string cwd = param_string(params, "cwd");
@@ -4288,13 +4446,46 @@ nlohmann::json RpcDispatcher::pty_spawn(const nlohmann::json& params) {
     fail(ErrorCode::InvalidParams,
          "working directory is in the private secrets folder");
   }
-  if (!std::filesystem::is_directory(working_directory, path_error)) {
+  const std::filesystem::path canonical_ws =
+      kantoku::platform::canonicalize_for_security(options_.workspace);
+  const std::filesystem::path canonical_cwd =
+      kantoku::platform::canonicalize_for_security(working_directory);
+  if (canonical_ws.empty() || canonical_cwd.empty()) {
+    fail(ErrorCode::InvalidParams,
+         "working directory not found: " +
+             kantoku::platform::path_to_utf8(working_directory));
+  }
+  {
+    std::string ws_text = kantoku::platform::path_to_utf8(canonical_ws);
+    std::string cwd_text = kantoku::platform::path_to_utf8(canonical_cwd);
+    std::replace(ws_text.begin(), ws_text.end(), '\\', '/');
+    std::replace(cwd_text.begin(), cwd_text.end(), '\\', '/');
+    if (kantoku::platform::os_name() == "windows") {
+      std::transform(ws_text.begin(), ws_text.end(), ws_text.begin(),
+                     [](unsigned char c) {
+                       return static_cast<char>(std::tolower(c));
+                     });
+      std::transform(cwd_text.begin(), cwd_text.end(), cwd_text.begin(),
+                     [](unsigned char c) {
+                       return static_cast<char>(std::tolower(c));
+                     });
+    }
+    if (!ws_text.empty() && ws_text.back() != '/') {
+      ws_text.push_back('/');
+    }
+    const std::string ws_bare = ws_text.substr(0, ws_text.size() - 1);
+    if (cwd_text != ws_bare && cwd_text.rfind(ws_text, 0) != 0) {
+      fail(ErrorCode::InvalidParams,
+           "working directory escapes workspace");
+    }
+  }
+  if (!std::filesystem::is_directory(canonical_cwd, path_error)) {
     fail(ErrorCode::InvalidParams,
          "working directory not found: " +
              kantoku::platform::path_to_utf8(working_directory));
   }
   options.working_directory =
-      kantoku::platform::path_to_utf8(working_directory);
+      kantoku::platform::path_to_utf8(canonical_cwd);
   options.size.columns =
       std::clamp(param_int(params, "cols", param_int(params, "columns", 80)),
                  20, 500);
@@ -4302,8 +4493,11 @@ nlohmann::json RpcDispatcher::pty_spawn(const nlohmann::json& params) {
   options.scrollback_limit = static_cast<std::size_t>(
       std::clamp(param_int(params, "scrollback", 1000), 100, 10000));
 
+  const bool reuse = param_bool(params, "reuse", false);
+  bool reused = false;
   std::string error;
-  const std::string id = pty_->spawn(options, session_id, &error);
+  const std::string id =
+      pty_->spawn(options, session_id, &error, reuse, &reused);
   if (id.empty()) {
     fail(ErrorCode::ApplicationError,
          error.empty() ? "failed to start PTY" : error);
@@ -4315,7 +4509,7 @@ nlohmann::json RpcDispatcher::pty_spawn(const nlohmann::json& params) {
           {"rows", options.size.rows},
           {"running", true},
           {"attached", false},
-          {"reused", false}};
+          {"reused", reused}};
 }
 
 nlohmann::json RpcDispatcher::pty_write(const nlohmann::json& params) {
@@ -4476,6 +4670,13 @@ nlohmann::json RpcDispatcher::gui_fs_reveal(const nlohmann::json& params) {
     return {{"ok", false}, {"error", "path is required"}};
   }
   const std::filesystem::path target = fs::resolve_path(workspace, raw);
+  const std::filesystem::path canonical =
+      platform::canonicalize_for_security(target);
+  if (platform::path_is_in_private_dir(target) ||
+      (!canonical.empty() && platform::path_is_in_private_dir(canonical))) {
+    return {{"ok", false},
+            {"error", "path is in the private secrets folder"}};
+  }
   std::string error;
   const bool ok = platform::reveal_in_file_manager(target, &error);
   nlohmann::json result = {{"ok", ok}, {"path", platform::path_to_utf8(target)}};

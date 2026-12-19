@@ -16,12 +16,10 @@ extern "C" {
 
 // Host service callback used by DLL plugins.
 //
-// Calls a host service named `method` with JSON `params_json`. On success the
-// JSON result is written (NUL-terminated) into out_buf. Returns:
-//   0  success
-//   1  out_buf is too small or null; out_len receives the required size
-//      (including the terminating NUL)
-//  <0  internal error
+// Calls a host service named `method` with JSON `params_json`. On success,
+// returns 0 and stores a newly allocated JSON result string in *response_json
+// (freed with host->free_string(host->host_ctx, *response_json)).
+// Returns <0 on internal error.
 //
 // Supported methods:
 //   "http.send"
@@ -29,22 +27,24 @@ extern "C" {
 //              timeoutMs}
 //     result: {ok, status, bodyBase64, error}
 //   "config.get"
-//     params: {dataDir}
+//     params: {}
 //     result: {ok, document}
 //   "config.update"
-//     params: {dataDir, patch}
+//     params: {patch}
 //     result: {ok, error?}
 //   "path.canonicalize"
 //     params: {path}
 //     result: {ok, path, error?}
 typedef int32_t (*kantoku_host_call_fn)(void* host_ctx, const char* method,
-                                         const char* params_json, char* out_buf,
-                                         uint32_t out_cap, uint32_t* out_len);
+                                         const char* params_json,
+                                         char** response_json);
+typedef void (*kantoku_host_free_string_fn)(void* host_ctx, char* text);
 
 typedef struct kantoku_host_api {
   uint32_t abi_version;
   void* host_ctx;
   kantoku_host_call_fn call;
+  kantoku_host_free_string_fn free_string;
 } kantoku_host_api;
 
 // A .dll/.so/.dylib tool plugin must export the following C symbols:

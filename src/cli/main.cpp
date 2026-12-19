@@ -18,6 +18,7 @@
 #include "core/exec/projection.h"
 #include "core/exec/text.h"
 #include "core/llm/provider.h"
+#include "core/mcp/mcp_config.h"
 #include "core/plugins/plugin_host.h"
 #include "core/project/graph.h"
 #include "core/project/ports.h"
@@ -259,9 +260,13 @@ int run_agent(const std::string& data_dir_arg, const std::string& workspace_arg,
   plugin_options.config_dir = kantoku::platform::resolve_config_dir();
   plugin_options.data_dir = data_dir;
   plugin_options.workspace = workspace;
+  plugin_options.workspace_trusted =
+      kantoku::mcp::WorkspaceTrustStore(plugin_options.config_dir)
+          .is_trusted(workspace);
   plugin_options.http = http.get();
   kantoku::plugins::PluginHost plugin_host(std::move(plugin_options));
   plugin_host.register_tools(tools);
+  tools = kantoku::plugins::without_disabled_plugins(tools, config);
   for (const auto& warning : plugin_host.warnings()) {
     std::cerr << "plugin warning: " << warning << "\n";
   }
@@ -529,9 +534,13 @@ int run_supervise(const std::string& data_dir_arg,
   plugin_options.config_dir = kantoku::platform::resolve_config_dir();
   plugin_options.data_dir = data_dir;
   plugin_options.workspace = workspace;
+  plugin_options.workspace_trusted =
+      kantoku::mcp::WorkspaceTrustStore(plugin_options.config_dir)
+          .is_trusted(workspace);
   plugin_options.http = http.get();
   kantoku::plugins::PluginHost plugin_host(std::move(plugin_options));
   plugin_host.register_tools(tools);
+  tools = kantoku::plugins::without_disabled_plugins(tools, config);
   for (const auto& warning : plugin_host.warnings()) {
     std::cerr << "plugin warning: " << warning << "\n";
   }

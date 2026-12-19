@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "core/harness/resolve.h"
+#include "core/plugins/plugin_host.h"
 #include "core/rpc/rpc_util.h"
 
 namespace kantoku::rpc {
@@ -84,26 +85,6 @@ tools::ToolRegistry without_write_tools(const tools::ToolRegistry& source) {
   for (const auto& tool : source.tools()) {
     if (tool_writes_files(tool)) {
       continue;
-    }
-    filtered.add(tool);
-  }
-  return filtered;
-}
-
-// Drops tools whose owning plugin is disabled by config.json
-// `plugins.<id>.enabled` (falling back to the plugin's default).
-tools::ToolRegistry without_disabled_plugins(const tools::ToolRegistry& source,
-                                             const agent::AgentConfig& config) {
-  tools::ToolRegistry filtered;
-  for (const auto& tool : source.tools()) {
-    if (!tool.plugin.empty()) {
-      const auto found = config.plugin_enabled.find(tool.plugin);
-      const bool enabled = found != config.plugin_enabled.end()
-                               ? found->second
-                               : tool.plugin_enabled_by_default;
-      if (!enabled) {
-        continue;
-      }
     }
     filtered.add(tool);
   }
@@ -475,7 +456,7 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
   const harness::HarnessDefinition* harness_definition =
       options_.harness_registry.find(effective_harness_id);
   tools::ToolRegistry available_tools =
-      without_disabled_plugins(options_.tools, effective_config);
+      plugins::without_disabled_plugins(options_.tools, effective_config);
   std::filesystem::path session_workspace = options_.workspace;
   if (!loaded->header().cwd.empty()) {
     std::filesystem::path candidate =
@@ -483,10 +464,44 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
     if (candidate.is_relative()) {
       candidate = options_.workspace / candidate;
     }
-    candidate = candidate.lexically_normal();
+    const std::filesystem::path canonical_candidate =
+        platform::canonicalize_for_security(candidate);
+    const auto within_root = [&](const std::filesystem::path& root) {
+      if (root.empty() || canonical_candidate.empty()) {
+        return false;
+      }
+      const std::filesystem::path canonical_root =
+          platform::canonicalize_for_security(root);
+      if (canonical_root.empty()) {
+        return false;
+      }
+      std::string root_text = platform::path_to_utf8(canonical_root);
+      std::string cand_text = platform::path_to_utf8(canonical_candidate);
+      std::replace(root_text.begin(), root_text.end(), '\\', '/');
+      std::replace(cand_text.begin(), cand_text.end(), '\\', '/');
+      if (platform::os_name() == "windows") {
+        std::transform(root_text.begin(), root_text.end(), root_text.begin(),
+                       [](unsigned char c) {
+                         return static_cast<char>(std::tolower(c));
+                       });
+        std::transform(cand_text.begin(), cand_text.end(), cand_text.begin(),
+                       [](unsigned char c) {
+                         return static_cast<char>(std::tolower(c));
+                       });
+      }
+      if (cand_text == root_text) {
+        return true;
+      }
+      if (!root_text.empty() && root_text.back() != '/') {
+        root_text.push_back('/');
+      }
+      return cand_text.rfind(root_text, 0) == 0;
+    };
     std::error_code workspace_error;
-    if (std::filesystem::is_directory(candidate, workspace_error)) {
-      session_workspace = std::move(candidate);
+    if (!platform::path_is_in_private_dir(canonical_candidate) &&
+        (within_root(options_.workspace) || within_root(options_.data_dir)) &&
+        std::filesystem::is_directory(canonical_candidate, workspace_error)) {
+      session_workspace = canonical_candidate;
     }
   }
   std::optional<harness::ResolvedHarness> resolved;
@@ -596,6 +611,7 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
   run_options.approve_outside_path = request.approve_outside_path;
   run_options.is_command_allowed = request.is_command_allowed;
   run_options.allow_command = request.allow_command;
+  run_options.prepare_command_decision = request.prepare_command_decision;
   run_options.request_command_decision = request.request_command_decision;
   // The private secrets folder is always denied, harness or not.
   platform::append_private_dir_deny(&run_options.denied_dirs);

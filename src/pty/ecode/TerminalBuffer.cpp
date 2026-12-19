@@ -1182,8 +1182,10 @@ void TerminalBuffer::copyRect(int top, int left, int bottom, int right,
 
     for (int r = rStart; r != rEnd; r += rStep) {
         int dr = dTop + r;
+        if (dr < 0 || dr >= rows_) continue;
         for (int c = cStart; c != cEnd; c += cStep) {
             int dc = dLeft + c;
+            if (dc < 0 || dc >= columns_) continue;
             eraseCell(dr, dc);
             screen_[dr][dc] = src[r][c];
         }

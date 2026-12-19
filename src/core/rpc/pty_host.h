@@ -19,11 +19,15 @@ struct PtySize {
 struct PtyLaunchOptions {
   // Full command line.  Empty means "the platform's interactive shell".
   std::string command;
+  // Optional explicit arguments (used directly on POSIX without /bin/sh -c).
+  std::vector<std::string> args;
   // Preferred default shell when `command` is empty: "powershell" or "bash".
   std::string shell;
   std::string working_directory;
   PtySize size;
   std::size_t scrollback_limit = 1000;
+  // When false, output is only queued as raw bytes and not parsed into VtBuffer.
+  bool enable_vt_buffer = true;
 };
 
 struct PtyRunStyle {

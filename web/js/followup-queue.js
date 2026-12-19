@@ -147,9 +147,11 @@ export function syncFollowUpQueueFromStatus(queueBySession, status) {
       if (id <= 0 && !text) continue;
       const existing = getFollowUpQueue(queueBySession, sessionId).find(
         (entry) =>
-          entry.state === "queued" &&
-          ((id > 0 && entry.id === id) ||
-            (entry.id === 0 && text && entry.text === text)),
+          (id > 0 && entry.id === id) ||
+          (entry.state === "queued" &&
+            entry.id === 0 &&
+            text &&
+            entry.text === text),
       );
       if (existing) continue;
       enqueueFollowUp(queueBySession, sessionId, {

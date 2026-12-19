@@ -233,6 +233,16 @@ nlohmann::json list_roots(const stdfs::path& workspace) {
 }
 
 nlohmann::json list_directory(const stdfs::path& path, int limit) {
+  const stdfs::path canonical =
+      kantoku::platform::canonicalize_for_security(path);
+  if (kantoku::platform::path_is_in_private_dir(path) ||
+      (!canonical.empty() &&
+       kantoku::platform::path_is_in_private_dir(canonical))) {
+    return {{"ok", false},
+            {"path", path_utf8(path)},
+            {"error", "path is in the private secrets folder"},
+            {"entries", nlohmann::json::array()}};
+  }
   std::error_code ec;
   if (!stdfs::exists(path, ec)) {
     return {{"ok", false},
@@ -277,6 +287,13 @@ nlohmann::json list_directory(const stdfs::path& path, int limit) {
     std::error_code item_ec;
     const stdfs::directory_entry& directory_entry = *iterator;
     const stdfs::path& entry_path = directory_entry.path();
+    const stdfs::path entry_canonical =
+        kantoku::platform::canonicalize_for_security(entry_path);
+    if (kantoku::platform::path_is_in_private_dir(entry_path) ||
+        (!entry_canonical.empty() &&
+         kantoku::platform::path_is_in_private_dir(entry_canonical))) {
+      continue;
+    }
     std::string name = path_utf8(entry_path.filename());
     if (name.empty()) {
       continue;
@@ -337,6 +354,15 @@ nlohmann::json list_directory(const stdfs::path& path, int limit) {
 
 nlohmann::json read_file(const stdfs::path& path, std::size_t max_text_bytes,
                          std::size_t max_image_bytes) {
+  const stdfs::path canonical =
+      kantoku::platform::canonicalize_for_security(path);
+  if (kantoku::platform::path_is_in_private_dir(path) ||
+      (!canonical.empty() &&
+       kantoku::platform::path_is_in_private_dir(canonical))) {
+    return {{"ok", false},
+            {"path", path_utf8(path)},
+            {"error", "path is in the private secrets folder"}};
+  }
   std::error_code ec;
   if (!stdfs::exists(path, ec)) {
     return {{"ok", false}, {"path", path_utf8(path)}, {"error", "file not found"}};

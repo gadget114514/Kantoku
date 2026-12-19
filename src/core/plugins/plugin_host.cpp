@@ -36,6 +36,7 @@ using nlohmann::json;
 constexpr int kDefaultPluginTimeoutMs = 60000;
 constexpr int kMinPluginTimeoutMs = 1000;
 constexpr int kMaxPluginTimeoutMs = 3600000;
+constexpr std::size_t kMaxHttpResponseBytes = 32u * 1024u * 1024u;
 
 struct ToolSpec {
   std::string name;
@@ -68,23 +69,70 @@ struct HostServices {
   std::shared_ptr<platform::IHttpClient> http;
 };
 
-int32_t write_host_result(const json& result, char* out_buf, uint32_t out_cap,
-                          uint32_t* out_len) {
+struct HostPluginContext {
+  std::shared_ptr<HostServices> services;
+  std::string plugin_id;
+};
+
+bool is_http_or_https_url(const std::string& url) {
+  if (url.size() < 7) {
+    return false;
+  }
+  std::string prefix;
+  for (std::size_t i = 0; i < std::min<std::size_t>(url.size(), 8); ++i) {
+    prefix.push_back(static_cast<char>(
+        std::tolower(static_cast<unsigned char>(url[i]))));
+  }
+  return prefix.rfind("http://", 0) == 0 || prefix.rfind("https://", 0) == 0;
+}
+
+bool is_path_within(const Path& root, const Path& candidate) {
+  const Path canonical_root = platform::canonicalize_for_security(root);
+  if (canonical_root.empty()) {
+    return false;
+  }
+  const Path canonical_candidate =
+      platform::canonicalize_for_security(candidate);
+  if (canonical_candidate.empty()) {
+    return false;
+  }
+  std::string root_text = platform::path_to_utf8(canonical_root);
+  std::string candidate_text = platform::path_to_utf8(canonical_candidate);
+  std::replace(root_text.begin(), root_text.end(), '\\', '/');
+  std::replace(candidate_text.begin(), candidate_text.end(), '\\', '/');
+  if (platform::os_name() == "windows") {
+    std::transform(root_text.begin(), root_text.end(), root_text.begin(),
+                   [](unsigned char c) {
+                     return static_cast<char>(std::tolower(c));
+                   });
+    std::transform(candidate_text.begin(), candidate_text.end(),
+                   candidate_text.begin(), [](unsigned char c) {
+                     return static_cast<char>(std::tolower(c));
+                   });
+  }
+  if (candidate_text == root_text) {
+    return true;
+  }
+  if (!root_text.empty() && root_text.back() != '/') {
+    root_text.push_back('/');
+  }
+  return candidate_text.rfind(root_text, 0) == 0;
+}
+
+int32_t write_host_result(const json& result, char** response_json) {
+  if (response_json == nullptr) {
+    return -1;
+  }
   const std::string text =
       result.dump(-1, ' ', false, json::error_handler_t::replace);
-  const uint32_t needed = static_cast<uint32_t>(text.size() + 1);
-  if (out_len != nullptr) {
-    *out_len = needed;
-  }
-  if (out_buf == nullptr || out_cap < needed) {
-    return 1;
-  }
-  std::memcpy(out_buf, text.c_str(), needed);
+  char* out = new char[text.size() + 1];
+  std::memcpy(out, text.c_str(), text.size() + 1);
+  *response_json = out;
   return 0;
 }
 
-json host_service(HostServices& services, const std::string& method,
-                  const json& params) {
+json host_service(HostServices& services, const std::string& plugin_id,
+                  const std::string& method, const json& params) {
   if (!params.is_object()) {
     return {{"ok", false}, {"error", "params must be a JSON object"}};
   }
@@ -103,6 +151,12 @@ json host_service(HostServices& services, const std::string& method,
               {"status", 0},
               {"bodyBase64", ""},
               {"error", "url is required"}};
+    }
+    if (!is_http_or_https_url(request.url)) {
+      return {{"ok", false},
+              {"status", 0},
+              {"bodyBase64", ""},
+              {"error", "only http and https URLs are allowed"}};
     }
     if (params.contains("headers") && params.at("headers").is_array()) {
       for (const auto& header : params.at("headers")) {
@@ -123,20 +177,22 @@ json host_service(HostServices& services, const std::string& method,
       request.timeout_ms = timeout_ms;
     }
     const platform::HttpResponse response = services.http->send(request);
+    if (response.body.size() > kMaxHttpResponseBytes) {
+      return {{"ok", false},
+              {"status", response.status_code},
+              {"bodyBase64", ""},
+              {"error", "HTTP response exceeds size limit"}};
+    }
     return {{"ok", response.ok()},
             {"status", response.status_code},
             {"bodyBase64", base64_encode(response.body)},
             {"error", response.error}};
   }
   if (method == "config.get" || method == "config.update") {
-    std::string data_dir_text = params.value("dataDir", std::string());
-    if (data_dir_text.empty()) {
-      data_dir_text = platform::path_to_utf8(services.options.data_dir);
+    const Path& data_dir = services.options.data_dir;
+    if (data_dir.empty()) {
+      return {{"ok", false}, {"error", "dataDir is not configured"}};
     }
-    if (data_dir_text.empty()) {
-      return {{"ok", false}, {"error", "dataDir is required"}};
-    }
-    const Path data_dir = platform::path_from_utf8(data_dir_text);
     const Path path = data_dir / "config.json";
     std::lock_guard<std::mutex> guard(platform::config_file_mutex());
     json document = json::object();
@@ -159,7 +215,46 @@ json host_service(HostServices& services, const std::string& method,
     if (!params.contains("patch") || !params.at("patch").is_object()) {
       return {{"ok", false}, {"error", "patch must be a JSON object"}};
     }
-    document.update(params.at("patch"));
+    const json& patch = params.at("patch");
+    for (const auto& [key, val] : patch.items()) {
+      if (key == "comfyuiBaseUrl") {
+        if (!val.is_string()) {
+          return {{"ok", false}, {"error", "comfyuiBaseUrl must be a string"}};
+        }
+      } else if (key == "plugins") {
+        if (!val.is_object()) {
+          return {{"ok", false}, {"error", "plugins patch must be an object"}};
+        }
+        for (const auto& [pid, pval] : val.items()) {
+          if (pid != plugin_id) {
+            return {{"ok", false},
+                    {"error", "plugin cannot modify another plugin's config"}};
+          }
+          if (!pval.is_object()) {
+            return {{"ok", false},
+                    {"error", "plugin config patch must be an object"}};
+          }
+        }
+      } else {
+        return {{"ok", false},
+                {"error", "config key '" + key + "' is not writable by plugins"}};
+      }
+    }
+    if (patch.contains("comfyuiBaseUrl")) {
+      document["comfyuiBaseUrl"] = patch.at("comfyuiBaseUrl");
+    }
+    if (patch.contains("plugins")) {
+      if (!document.contains("plugins") || !document.at("plugins").is_object()) {
+        document["plugins"] = json::object();
+      }
+      for (const auto& [pid, pval] : patch.at("plugins").items()) {
+        if (!document["plugins"].contains(pid) ||
+            !document["plugins"].at(pid).is_object()) {
+          document["plugins"][pid] = json::object();
+        }
+        document["plugins"][pid].update(pval);
+      }
+    }
     platform::ensure_directory(data_dir);
     std::string write_error;
     if (!platform::write_file_atomic(path, document.dump(2) + "\n",
@@ -186,8 +281,11 @@ json host_service(HostServices& services, const std::string& method,
 }
 
 int32_t host_call(void* host_ctx, const char* method, const char* params_json,
-                  char* out_buf, uint32_t out_cap, uint32_t* out_len) {
-  if (host_ctx == nullptr || method == nullptr) {
+                  char** response_json) {
+  if (response_json != nullptr) {
+    *response_json = nullptr;
+  }
+  if (host_ctx == nullptr || method == nullptr || response_json == nullptr) {
     return -1;
   }
   try {
@@ -196,21 +294,26 @@ int32_t host_call(void* host_ctx, const char* method, const char* params_json,
       params = json::parse(params_json, nullptr, false);
       if (params.is_discarded()) {
         return write_host_result(
-            {{"ok", false}, {"error", "invalid params JSON"}}, out_buf,
-            out_cap, out_len);
+            {{"ok", false}, {"error", "invalid params JSON"}}, response_json);
       }
     }
-    HostServices& services = *static_cast<HostServices*>(host_ctx);
-    return write_host_result(host_service(services, method, params), out_buf,
-                             out_cap, out_len);
+    HostPluginContext& ctx = *static_cast<HostPluginContext*>(host_ctx);
+    if (!ctx.services) {
+      return -1;
+    }
+    return write_host_result(
+        host_service(*ctx.services, ctx.plugin_id, method, params),
+        response_json);
   } catch (const std::exception& exception) {
     return write_host_result({{"ok", false}, {"error", exception.what()}},
-                             out_buf, out_cap, out_len);
+                             response_json);
   } catch (...) {
     return write_host_result({{"ok", false}, {"error", "host call failed"}},
-                             out_buf, out_cap, out_len);
+                             response_json);
   }
 }
+
+void host_free_string(void* /*host_ctx*/, char* text) { delete[] text; }
 
 std::string trim_output(std::string value) {
   const auto first = value.find_first_not_of(" \t\r\n");
@@ -623,6 +726,15 @@ bool parse_manifest(const Path& manifest_path, const std::string& source,
 
   const std::string entry_extension =
       lower_ascii(manifest->entry_path.extension().string());
+  const Path canonical_manifest =
+      platform::canonicalize_for_security(manifest_path);
+  const Path canonical_entry =
+      platform::canonicalize_for_security(manifest->entry_path);
+  if (!is_path_within(manifest->manifest_dir, manifest->entry_path) ||
+      (!canonical_manifest.empty() && !canonical_entry.empty() &&
+       canonical_entry == canonical_manifest)) {
+    return fail("entry path escapes plugin directory");
+  }
   std::string type = "auto";
   if (!read_string(document, "type", &type)) {
     return fail("type must be a string");
@@ -739,6 +851,14 @@ bool parse_manifest(const Path& manifest_path, const std::string& source,
                      path_text + ": cwd");
     manifest->working_directory =
         resolve_relative(manifest->manifest_dir, expanded);
+    const bool in_plugin_dir =
+        is_path_within(manifest->manifest_dir, manifest->working_directory);
+    const bool in_workspace =
+        !options.workspace.empty() &&
+        is_path_within(options.workspace, manifest->working_directory);
+    if (!in_plugin_dir && !in_workspace) {
+      return fail("workingDirectory escapes plugin directory and workspace");
+    }
   }
 
   if (!read_int(document, "timeoutMs", &manifest->timeout_ms)) {
@@ -856,6 +976,8 @@ tools::ToolResult invoke_external_tool(
   process.argv = manifest.launch_prefix;
   process.argv.insert(process.argv.end(), manifest.args.begin(),
                       manifest.args.end());
+  process.filter_environment = true;
+  process.env_allowlist = exec::default_env_allowlist();
   process.env_extra = manifest.env;
   process.working_directory = manifest.working_directory;
   process.timeout_ms = manifest.timeout_ms;
@@ -904,7 +1026,8 @@ struct DllPlugin {
   kantoku_plugin_invoke_fn invoke = nullptr;
   kantoku_plugin_free_string_fn free_string = nullptr;
   // Keeps the host service context alive as long as the loaded plugin.
-  std::shared_ptr<HostServices> services;
+  std::unique_ptr<HostPluginContext> host_ctx;
+  std::mutex invoke_mutex;
 
   ~DllPlugin() {
     if (destroy != nullptr && instance != nullptr) {
@@ -1029,9 +1152,6 @@ PluginHost::PluginHost(PluginHostOptions options)
         std::shared_ptr<exec::IProcessRunner>(exec::make_process_runner());
   }
 
-  const kantoku_host_api host_api = {KANTOKU_PLUGIN_ABI_VERSION,
-                                     state_->services.get(), &host_call};
-
   auto add_entry = [&](State::Entry entry) {
     const auto existing =
         std::find_if(state_->entries.begin(), state_->entries.end(),
@@ -1039,10 +1159,25 @@ PluginHost::PluginHost(PluginHostOptions options)
                        return candidate.info.id == entry.info.id;
                      });
     if (existing != state_->entries.end()) {
+      if (existing->info.source == "bundled" && entry.info.source == "data") {
+        state_->warnings.push_back(
+            "workspace plugin '" + entry.info.id +
+            "' cannot override bundled plugin");
+        return;
+      }
       *existing = std::move(entry);
     } else {
       state_->entries.push_back(std::move(entry));
     }
+  };
+
+  struct LazyDllState {
+    Manifest manifest;
+    std::shared_ptr<HostServices> services;
+    std::mutex load_mutex;
+    bool attempted = false;
+    std::shared_ptr<DllPlugin> plugin;
+    std::string error;
   };
 
   const auto load_directory = [&](const Path& root, const std::string& source) {
@@ -1056,20 +1191,12 @@ PluginHost::PluginHost(PluginHostOptions options)
       State::Entry entry;
       entry.info = manifest.info;
       if (manifest.is_dll) {
-        // Build a shared plugin wrapper. The manifest is copied into the
-        // invocation handlers so each tool can route to its own entry.
-        auto plugin = load_dll_plugin(manifest, &state_->warnings);
-        if (!plugin) {
-          continue;
-        }
-        plugin->services = state_->services;
-        plugin->instance = plugin->create(&host_api);
-        if (plugin->instance == nullptr) {
-          state_->warnings.push_back(
-              platform::path_to_utf8(manifest.entry_path) +
-              ": kantoku_plugin_create returned null");
-          continue;
-        }
+        // Defer LoadLibraryW/dlopen and kantoku_plugin_create() until the
+        // first invocation of an enabled tool so disabled or unused DLLs
+        // are never loaded into the process.
+        auto lazy = std::make_shared<LazyDllState>();
+        lazy->manifest = manifest;
+        lazy->services = state_->services;
         for (const auto& tool_spec : manifest.tools) {
           tools::ToolDefinition definition;
           definition.name = tool_spec.name;
@@ -1088,7 +1215,7 @@ PluginHost::PluginHost(PluginHostOptions options)
           const std::string tool_name = tool_spec.name;
           const std::string plugin_id = manifest.info.id;
           const Path manifest_dir = manifest.manifest_dir;
-          definition.handler = [plugin, tool_name, plugin_id, manifest_dir](
+          definition.handler = [lazy, tool_name, plugin_id, manifest_dir](
                                    const json& arguments,
                                    const tools::ToolContext& context)
               -> tools::ToolResult {
@@ -1098,26 +1225,65 @@ PluginHost::PluginHost(PluginHostOptions options)
                       "' expects a JSON object of arguments",
                   "invalid_arguments");
             }
+            std::shared_ptr<DllPlugin> plugin;
+            std::string load_error;
+            {
+              std::lock_guard<std::mutex> lock(lazy->load_mutex);
+              if (!lazy->attempted) {
+                lazy->attempted = true;
+                std::vector<std::string> load_warnings;
+                auto loaded = load_dll_plugin(lazy->manifest, &load_warnings);
+                if (!loaded) {
+                  lazy->error = load_warnings.empty()
+                                    ? "failed to load plugin DLL"
+                                    : load_warnings.front();
+                } else {
+                  loaded->host_ctx = std::make_unique<HostPluginContext>();
+                  loaded->host_ctx->services = lazy->services;
+                  loaded->host_ctx->plugin_id = plugin_id;
+                  const kantoku_host_api host_api = {
+                      KANTOKU_PLUGIN_ABI_VERSION, loaded->host_ctx.get(),
+                      &host_call, &host_free_string};
+                  loaded->instance = loaded->create(&host_api);
+                  if (loaded->instance == nullptr) {
+                    lazy->error = "kantoku_plugin_create returned null";
+                  } else {
+                    lazy->plugin = std::move(loaded);
+                  }
+                }
+              }
+              plugin = lazy->plugin;
+              load_error = lazy->error;
+            }
+            if (!plugin) {
+              return tools::ToolResult::failure(
+                  "plugin '" + plugin_id + "' failed to load: " + load_error,
+                  "plugin_unavailable");
+            }
             const json ctx = context_json(context, manifest_dir);
             const std::string args_text = arguments.dump(
                 -1, ' ', false, json::error_handler_t::replace);
             const std::string ctx_text = ctx.dump(
                 -1, ' ', false, json::error_handler_t::replace);
             char* response = nullptr;
-            const int32_t rc = plugin->invoke(
-                plugin->instance, tool_name.c_str(), args_text.c_str(),
-                ctx_text.c_str(), &response);
-            if (rc != 0 || response == nullptr) {
+            std::string response_text;
+            int32_t rc = -1;
+            {
+              std::lock_guard<std::mutex> invoke_lock(plugin->invoke_mutex);
+              rc = plugin->invoke(
+                  plugin->instance, tool_name.c_str(), args_text.c_str(),
+                  ctx_text.c_str(), &response);
               if (response != nullptr) {
+                response_text.assign(response);
                 plugin->free_string(response);
               }
+            }
+            if (rc != 0 || response_text.empty()) {
               return tools::ToolResult::failure(
                   "plugin '" + plugin_id + "' tool '" + tool_name +
                       "' failed to invoke",
                   "plugin_error");
             }
-            std::string response_text(response);
-            plugin->free_string(response);
             return parse_plugin_response(response_text, plugin_id, tool_name);
           };
           entry.tools.push_back(std::move(definition));
@@ -1170,7 +1336,8 @@ PluginHost::PluginHost(PluginHostOptions options)
     loaded_roots.push_back(root.lexically_normal());
     load_directory(root, "config");
   }
-  if (!state_->options.data_dir.empty()) {
+  if (state_->options.workspace_trusted &&
+      !state_->options.data_dir.empty()) {
     const Path root = state_->options.data_dir / "plugins";
     const bool duplicate =
         std::any_of(loaded_roots.begin(), loaded_roots.end(),
@@ -1211,6 +1378,24 @@ std::vector<PluginInfo> PluginHost::list() const {
 
 const std::vector<std::string>& PluginHost::warnings() const {
   return state_->warnings;
+}
+
+tools::ToolRegistry without_disabled_plugins(const tools::ToolRegistry& source,
+                                             const agent::AgentConfig& config) {
+  tools::ToolRegistry filtered;
+  for (const auto& tool : source.tools()) {
+    if (!tool.plugin.empty()) {
+      const auto found = config.plugin_enabled.find(tool.plugin);
+      const bool enabled = found != config.plugin_enabled.end()
+                               ? found->second
+                               : tool.plugin_enabled_by_default;
+      if (!enabled) {
+        continue;
+      }
+    }
+    filtered.add(tool);
+  }
+  return filtered;
 }
 
 }  // namespace kantoku::plugins

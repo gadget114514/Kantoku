@@ -779,7 +779,8 @@ std::vector<OrphanWorktree> find_orphan_worktrees(
       if (ec) {
         break;
       }
-      if (!entry.is_regular_file(ec) ||
+      std::error_code item_ec;
+      if (!entry.is_regular_file(item_ec) || item_ec ||
           entry.path().extension() != ".jsonl") {
         continue;
       }

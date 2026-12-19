@@ -213,8 +213,17 @@ class PosixPtyHost final : public ITerminalHost {
     }
     wake_read_ = wake_pipe[0];
     wake_write_ = wake_pipe[1];
+    ::fcntl(wake_read_, F_SETFD, FD_CLOEXEC);
+    ::fcntl(wake_write_, F_SETFD, FD_CLOEXEC);
     ::fcntl(wake_read_, F_SETFL, ::fcntl(wake_read_, F_GETFL, 0) | O_NONBLOCK);
     ::fcntl(wake_write_, F_SETFL, ::fcntl(wake_write_, F_GETFL, 0) | O_NONBLOCK);
+
+    std::vector<std::string> exec_args;
+    if (!options.args.empty() && !options.command.empty()) {
+      exec_args.push_back(options.command);
+      exec_args.insert(exec_args.end(), options.args.begin(),
+                       options.args.end());
+    }
 
     winsize window{};
     window.ws_col = static_cast<unsigned short>(columns);
@@ -233,12 +242,26 @@ class PosixPtyHost final : public ITerminalHost {
           ::chdir(options.working_directory.c_str()) != 0) {
         ::_exit(127);
       }
-      const std::string command =
-          options.command.empty() ? std::string("/bin/sh") : options.command;
-      ::execl("/bin/sh", "sh", "-c", command.c_str(),
+      if (!exec_args.empty()) {
+        std::vector<char*> argv;
+        argv.reserve(exec_args.size() + 1);
+        for (auto& arg : exec_args) {
+          argv.push_back(arg.data());
+        }
+        argv.push_back(nullptr);
+        ::execvp(argv[0], argv.data());
+        ::_exit(127);
+      }
+      if (options.command.empty()) {
+        ::execl("/bin/sh", "sh", static_cast<char*>(nullptr));
+        ::_exit(127);
+      }
+      ::execl("/bin/sh", "sh", "-c", options.command.c_str(),
               static_cast<char*>(nullptr));
       ::_exit(127);
     }
+
+    enable_vt_buffer_ = options.enable_vt_buffer;
 
     master_fd_ = master;
     ::fcntl(master_fd_, F_SETFL,
@@ -266,6 +289,13 @@ class PosixPtyHost final : public ITerminalHost {
     }
     {
       std::lock_guard<std::mutex> lock(write_mutex_);
+      std::size_t queued = 0;
+      for (const auto& item : pending_writes_) {
+        queued += item.size();
+      }
+      if (queued + data.size() > kMaxPendingWriteBytes) {
+        return false;
+      }
       pending_writes_.emplace_back(data);
     }
     wake();
@@ -347,13 +377,19 @@ class PosixPtyHost final : public ITerminalHost {
     }
   }
 
+  static constexpr std::size_t kMaxEventQueue = 4096;
+  static constexpr std::size_t kMaxPendingWriteBytes = 4u * 1024u * 1024u;
+
   void publish_output(std::string chunk) {
-    {
+    if (enable_vt_buffer_) {
       std::lock_guard<std::mutex> lock(buffer_mutex_);
       vt_.feed(chunk);
     }
     {
       std::lock_guard<std::mutex> lock(event_mutex_);
+      if (events_.size() >= kMaxEventQueue) {
+        events_.pop_front();
+      }
       events_.push_back(
           TerminalEvent{TerminalEventType::Output, std::move(chunk), -1});
     }
@@ -527,6 +563,7 @@ class PosixPtyHost final : public ITerminalHost {
   std::atomic<int> requested_exit_{-1};
   std::atomic<bool> child_reaped_{false};
   std::atomic<bool> attached_{true};
+  bool enable_vt_buffer_ = true;
 
   std::thread io_thread_;
 

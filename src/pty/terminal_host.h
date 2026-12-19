@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "pty/vt_buffer.h"
 
@@ -12,9 +13,11 @@ namespace kantoku::pty {
 
 struct TerminalLaunchOptions {
   std::string command = "cmd.exe";
+  std::vector<std::string> args;
   std::string working_directory;
   TerminalSize size;
   std::size_t scrollback_limit = 5000;
+  bool enable_vt_buffer = true;
 };
 
 enum class TerminalEventType { Output, Exit };

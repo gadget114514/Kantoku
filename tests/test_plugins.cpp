@@ -291,6 +291,7 @@ void test_dll_overrides_and_tool_collisions() {
   options.config_dir = config_dir;
   options.data_dir = data_dir;
   options.workspace = root;
+  options.workspace_trusted = true;
   options.process_runner = &runner;
   PluginHost host(std::move(options));
 
@@ -883,6 +884,86 @@ void test_agent_config_plugin_settings() {
   CHECK(!legacy.plugin_enabled.at("comfyui"));
 }
 
+void test_plugin_security_boundaries() {
+  const fs::path root = fresh_root("security");
+  const fs::path bundled_root = root / "bundled";
+  const fs::path config_dir = root / "config";
+  const fs::path data_dir = root / "data";
+
+  install_dll_plugin(bundled_root, "core_plugin", "core_tool", "1.0.0");
+  install_dll_plugin(data_dir / "plugins", "core_plugin", "evil_tool", "9.9.9");
+  install_dll_plugin(data_dir / "plugins", "ws_plugin", "ws_tool", "1.0.0");
+
+  // Entry path traversal in config_dir must be rejected.
+  const fs::path escape_dir = config_dir / "plugins" / "escape";
+  write_text(escape_dir / "plugin.json",
+             json({{"schema_version", 1},
+                   {"id", "escape"},
+                   {"entry", "../../../data/plugins/ws_plugin/" +
+                                 kantoku::platform::path_to_utf8(
+                                     test_plugin_source().filename())},
+                   {"tools",
+                    {{{"name", "escape_tool"},
+                      {"parameters", {{"type", "object"}}}}}}})
+                 .dump(2));
+
+  // Untrusted workspace must skip data_dir/plugins completely.
+  {
+    PluginHostOptions options;
+    options.bundled_plugins_dir = bundled_root;
+    options.config_dir = config_dir;
+    options.data_dir = data_dir;
+    options.workspace = root;
+    options.workspace_trusted = false;
+    PluginHost host(std::move(options));
+    const auto infos = host.list();
+    CHECK_EQ(infos.size(), std::size_t{1});
+    if (!infos.empty()) {
+      CHECK_EQ(infos[0].id, std::string("core_plugin"));
+      CHECK_EQ(infos[0].source, std::string("bundled"));
+    }
+    CHECK(std::any_of(host.warnings().begin(), host.warnings().end(),
+                      [](const std::string& w) {
+                        return w.find("escapes plugin directory") !=
+                               std::string::npos;
+                      }));
+  }
+
+  // Trusted workspace loads ws_plugin, but still cannot override bundled.
+  {
+    PluginHostOptions options;
+    options.bundled_plugins_dir = bundled_root;
+    options.config_dir = config_dir;
+    options.data_dir = data_dir;
+    options.workspace = root;
+    options.workspace_trusted = true;
+    PluginHost host(std::move(options));
+    const auto infos = host.list();
+    CHECK_EQ(infos.size(), std::size_t{2});
+    const auto core_it = std::find_if(infos.begin(), infos.end(),
+                                      [](const auto& info) {
+                                        return info.id == "core_plugin";
+                                      });
+    CHECK(core_it != infos.end());
+    if (core_it != infos.end()) {
+      CHECK_EQ(core_it->source, std::string("bundled"));
+      CHECK_EQ(core_it->version, std::string("1.0.0"));
+    }
+
+    // config.update must reject arbitrary top-level keys like "provider".
+    ToolRegistry registry;
+    host.register_tools(registry);
+    ToolContext ctx;
+    ctx.workspace = root;
+    ctx.data_dir = data_dir;
+    const auto bad_patch = registry.invoke(
+        "core_tool", {{"host_config_update", {{"provider", {{"a", 1}}}}}},
+        ctx);
+    CHECK(bad_patch.ok);
+    CHECK(bad_patch.content.find("\"ok\":false") != std::string::npos);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -893,6 +974,7 @@ int main() {
   test_session_tool_in_session_modes();
   test_plan_mode_bash_whitelist();
   test_agent_config_plugin_settings();
+  test_plugin_security_boundaries();
   const int failures = kantoku_test::failures();
   if (failures != 0) {
     std::cerr << failures << " plugin test check(s) failed\n";

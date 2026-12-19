@@ -306,7 +306,10 @@ UsageTotals usage_from_json(const nlohmann::json& value) {
     return totals;
   }
   const nlohmann::json* source = &value;
-  if (value.contains("usage") && value["usage"].is_object()) {
+  if (value.contains("usage")) {
+    if (!value["usage"].is_object()) {
+      return totals;
+    }
     source = &value["usage"];
   }
   totals.hasUsage = true;
@@ -322,9 +325,13 @@ UsageTotals usage_from_json(const nlohmann::json& value) {
   totals.cacheWriteTokens =
       int_field(*source, {"cacheWrite", "cacheWriteTokens", "cache_write",
                           "cache_creation_input_tokens"});
-  const bool hasCostField =
-      source->contains("cost") || source->contains("costUsd") ||
-      source->contains("cost_usd") || source->contains("totalCost");
+  bool hasCostField = false;
+  for (const char* key : {"cost", "costUsd", "cost_usd", "totalCost"}) {
+    if (source->contains(key) && source->at(key).is_number()) {
+      hasCostField = true;
+      break;
+    }
+  }
   totals.costKnown = hasCostField;
   if (hasCostField) {
     totals.cost =
