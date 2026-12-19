@@ -2028,13 +2028,16 @@ function renderHeader() {
     const total = sessionUsage ? Number(sessionUsage.totalTokens) || 0 : 0;
     chatUsageEl.hidden = !state.activeSessionId || total <= 0;
     if (!chatUsageEl.hidden) {
+      const hasCost = sessionUsage && Object.prototype.hasOwnProperty.call(sessionUsage, "cost") && sessionUsage.cost !== null && sessionUsage.cost !== "";
+      const costText = hasCost ? formatCost(Number(sessionUsage.cost) || 0) : "–";
       chatUsageEl.textContent = `${formatTokens(total)} tokens`;
       chatUsageEl.title =
-        `Session tokens: total ${formatTokens(total)}` +
-        ` · in ${formatTokens(sessionUsage.inputTokens || 0)}` +
-        ` · out ${formatTokens(sessionUsage.outputTokens || 0)}` +
-        ` · cache read ${formatTokens(sessionUsage.cacheReadTokens || 0)}` +
-        ` · cache write ${formatTokens(sessionUsage.cacheWriteTokens || 0)}`;
+        `${t("chat.usage.sessionTitle", "Session usage (cumulative, recorded)")}: ${t("topbar.context.total", "Total")} ${formatTokens(total)}` +
+        ` · ${t("topbar.context.input", "In")} ${formatTokens(sessionUsage.inputTokens || 0)}` +
+        ` · ${t("topbar.context.output", "Out")} ${formatTokens(sessionUsage.outputTokens || 0)}` +
+        ` · ${t("topbar.context.cacheRead", "C.Read")} ${formatTokens(sessionUsage.cacheReadTokens || 0)}` +
+        ` · ${t("topbar.context.cacheWrite", "C.Write")} ${formatTokens(sessionUsage.cacheWriteTokens || 0)}` +
+        ` · ${t("topbar.context.cost", "Cost")} ${costText}`;
     } else {
       chatUsageEl.title = "";
     }
@@ -2058,13 +2061,59 @@ function renderHeader() {
   $("context-fill").classList.toggle("hot", context.ratio >= 90);
   $("context-value").textContent = `${formatTokens(context.used)} / ${formatContextMax(context.max)}`;
   $("context-value").classList.toggle("over", context.over);
-  $("context-bar").title = t(
-    "topbar.context.valueTitle",
-    "Context usage: {used} / {max} ({ratio}%)",
-  )
-    .replace("{used}", formatTokens(context.used))
-    .replace("{max}", formatContextMax(context.max))
-    .replace("{ratio}", String(context.ratio));
+
+  // Session cumulative token/cost breakdown (sensitive: show actual recorded values only).
+  // Context occupancy (prompt-side estimate) = Input + CacheRead + CacheWrite.
+  // Output is generated tokens (not prompt occupancy). Cost is shown only as recorded.
+  const sessionUsage = state.activeSession?.usage || {};
+  const uInput = Number(sessionUsage.inputTokens ?? sessionUsage.input ?? 0) || 0;
+  const uOutput = Number(sessionUsage.outputTokens ?? sessionUsage.output ?? 0) || 0;
+  const uCacheRead = Number(sessionUsage.cacheReadTokens ?? sessionUsage.cacheRead ?? 0) || 0;
+  const uCacheWrite = Number(sessionUsage.cacheWriteTokens ?? sessionUsage.cacheWrite ?? 0) || 0;
+  const uTotal = Number(sessionUsage.totalTokens ?? (uInput + uOutput + uCacheRead + uCacheWrite)) || 0;
+  const hasCost = sessionUsage && Object.prototype.hasOwnProperty.call(sessionUsage, "cost") && sessionUsage.cost !== null && sessionUsage.cost !== "";
+  const uCost = hasCost ? Number(sessionUsage.cost) || 0 : null;
+  const costText = uCost == null ? "–" : formatCost(uCost);
+  const detailEl = $("context-detail");
+  if (detailEl) {
+    if (state.activeSessionId) {
+      detailEl.hidden = false;
+      detailEl.textContent = [
+        `${t("topbar.context.input", "In")} ${formatTokens(uInput)}`,
+        `${t("topbar.context.output", "Out")} ${formatTokens(uOutput)}`,
+        `${t("topbar.context.cacheRead", "C.Read")} ${formatTokens(uCacheRead)}`,
+        `${t("topbar.context.cacheWrite", "C.Write")} ${formatTokens(uCacheWrite)}`,
+        `${t("topbar.context.total", "Total")} ${formatTokens(uTotal)}`,
+        `${t("topbar.context.cost", "Cost")} ${costText}`,
+      ].join(" · ");
+      detailEl.title = t("topbar.context.breakdownTitle", "Session tokens/cost (cumulative, recorded):");
+    } else {
+      detailEl.hidden = true;
+      detailEl.textContent = "";
+      detailEl.title = "";
+    }
+  }
+
+  const contextTitle = [
+    t("topbar.context.valueTitle", "Context occupancy (estimate): {used} / {max} ({ratio}%)")
+      .replace("{used}", formatTokens(context.used))
+      .replace("{max}", formatContextMax(context.max))
+      .replace("{ratio}", String(context.ratio)),
+    "",
+    t("topbar.context.breakdownTitle", "Session tokens/cost (cumulative, recorded):"),
+    `${t("topbar.context.input", "In")}: ${uInput.toLocaleString()}`,
+    `${t("topbar.context.output", "Out")}: ${uOutput.toLocaleString()}`,
+    `${t("topbar.context.cacheRead", "C.Read")}: ${uCacheRead.toLocaleString()}`,
+    `${t("topbar.context.cacheWrite", "C.Write")}: ${uCacheWrite.toLocaleString()}`,
+    `${t("topbar.context.total", "Total")}: ${uTotal.toLocaleString()}`,
+    `${t("topbar.context.cost", "Cost")}: ${uCost == null ? "–" : formatCost(uCost)}`,
+    "",
+    t(
+      "topbar.context.note",
+      "Context occupancy (prompt) ≈ Input + CacheRead + CacheWrite. Output is generated tokens. Values are session cumulative as recorded (not a price quote).",
+    ),
+  ].join("\n");
+  $("context-bar").title = contextTitle;
 
   const totalsTree = state.leftTree?.totals || { attention: 0, unread: 0 };
   const attentionChip = $("attention-chip");

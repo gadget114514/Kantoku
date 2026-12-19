@@ -318,6 +318,22 @@ button:disabled {
   font-weight: 600;
 }
 
+.context-detail {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 9px;
+  white-space: nowrap;
+  opacity: 0.9;
+  margin-left: 4px;
+  max-width: 520px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.context-detail[hidden] {
+  display: none !important;
+}
+
 .count-chip {
   padding: 1px 8px;
   border: 1px solid var(--border);

@@ -63,16 +63,16 @@
         </span>
       </div>
       <div class="topbar-meta">
-        <span class="meta-item" data-i18n-title="topbar.usage.title" title="Supervisor + Workers token usage">
-          <span class="meta-key" data-i18n="topbar.usage.label">Usage</span>
+        <span class="meta-item" data-i18n-title="topbar.usage.title" title="Workspace cumulative token usage (recorded)">
+          <span class="meta-key" data-i18n="topbar.usage.label">Tokens</span>
           <b id="header-usage">–</b>
         </span>
         <span class="meta-item" data-i18n-title="topbar.cache.title" title="Prompt cache hit rate">
           <span class="meta-key" data-i18n="topbar.cache.label">Cache</span>
           <b id="header-cache">–</b>
         </span>
-        <span class="meta-item" data-i18n-title="topbar.total.title" title="Total cost">
-          <span class="meta-key" data-i18n="topbar.total.label">Total</span>
+        <span class="meta-item" data-i18n-title="topbar.total.title" title="Recorded total cost (may be unreported by provider)">
+          <span class="meta-key" data-i18n="topbar.total.label">Cost</span>
           <b id="header-cost">–</b>
         </span>
         <span class="context" id="context-bar" data-i18n-title="topbar.context.title" title="Context usage / limit">
@@ -81,6 +81,7 @@
             <span class="context-fill" id="context-fill"></span>
           </span>
           <span class="context-value" id="context-value">–</span>
+          <span class="context-detail" id="context-detail" aria-label="Session token breakdown"></span>
         </span>
         <button type="button" class="count-chip attention" id="attention-chip" data-i18n-title="topbar.attention.title" title="確認・対応が必要なセッションへジャンプ">
           ! 0
