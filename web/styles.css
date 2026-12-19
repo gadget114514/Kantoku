@@ -2907,6 +2907,57 @@ pre.json {
   font-size: 11px;
 }
 
+.pty-tabs {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: nowrap;
+}
+
+.pty-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.pty-tab:hover {
+  color: var(--text);
+  border-color: var(--border-strong, var(--accent));
+}
+
+.pty-tab.active {
+  color: var(--text);
+  background: var(--panel-3, var(--panel));
+  border-color: var(--accent);
+}
+
+.pty-tab.exited .pty-tab-state {
+  color: var(--bad);
+}
+
+.pty-tab-empty {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.pty-new {
+  flex: 0 0 auto;
+  min-width: 28px;
+  font-weight: 600;
+}
+
 .pty-status-line {
   display: flex;
   gap: 8px;

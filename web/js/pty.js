@@ -100,7 +100,7 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
   let fitTimer = 0;
   let startPromise = null;
 
-  let select = null;
+  let tabBar = null;
   let status = null;
   let killButton = null;
   let newButton = null;
@@ -116,32 +116,45 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
 
   const syncControls = () => {
     const active = ptys.find((item) => item.ptyId === activeId) || null;
-    if (select) {
-      select.replaceChildren();
+    if (tabBar) {
+      tabBar.replaceChildren();
       if (ptys.length === 0) {
-        select.append(
-          h("option", {
-            value: "",
+        tabBar.append(
+          h("span", {
+            class: "pty-tab-empty",
             text: available === false ? "PTY unavailable" : "No PTY",
           }),
         );
       } else {
-        for (const info of ptys) {
+        ptys.forEach((info, index) => {
+          const label = `#${index + 1}`;
           const suffix = info.running ? "" : " (exited)";
-          const session = info.sessionId ? ` · ${info.sessionId}` : "";
-          select.append(
-            h("option", {
-              value: info.ptyId,
-              text: `${info.ptyId}${session}${suffix}`,
-            }),
+          const title = `${info.ptyId}${info.sessionId ? ` · ${info.sessionId}` : ""}${suffix}`;
+          const isActive = info.ptyId === activeId;
+          tabBar.append(
+            h(
+              "button",
+              {
+                type: "button",
+                class: `pty-tab${isActive ? " active" : ""}${info.running ? "" : " exited"}`,
+                title,
+                "aria-pressed": isActive ? "true" : "false",
+                onclick: () => {
+                  if (info.ptyId !== activeId) attachTo(info.ptyId);
+                },
+              },
+              h("span", { class: "pty-tab-label", text: label }),
+              h("span", { class: "pty-tab-state", text: info.running ? "" : "×" }),
+            ),
           );
-        }
-        select.value =
-          activeId && ptys.some((item) => item.ptyId === activeId)
-            ? activeId
-            : ptys[0].ptyId;
+        });
       }
-      select.disabled = ptys.length === 0;
+      // Keep activeId valid when list changed.
+      if (activeId && !ptys.some((item) => item.ptyId === activeId)) {
+        // refresh() handles reset; just don't fight it here.
+      } else if (!activeId && ptys.length > 0) {
+        // leave selection to refresh/startWorkspace
+      }
     }
     if (killButton) killButton.disabled = !activeId;
     if (newButton) newButton.disabled = !rpc?.available || available === false;
@@ -443,27 +456,23 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
     if (built) return;
     built = true;
 
-    select = h("select", { class: "pty-select", "aria-label": "PTY session" });
-    select.addEventListener("change", () => {
-      if (select.value) attachTo(select.value);
-    });
+    tabBar = h("div", { class: "pty-tabs", "aria-label": "PTY tabs" });
     status = h("span", { class: "pty-status", text: "not attached" });
     killButton = h("button", {
       type: "button",
       class: "small ghost pty-kill",
       text: "Kill",
-      title: "Terminate the workspace PTY",
+      title: "Terminate the active PTY",
     });
     killButton.addEventListener("click", () => killActive());
     newButton = h("button", {
       type: "button",
       class: "small ghost pty-new",
       text: "+",
-      title: "Start a new shell",
+      title: "New PTY tab",
+      "aria-label": "New PTY tab",
     });
     newButton.addEventListener("click", () => spawnPty());
-    // Workspace PTY: '+' restarts only when the current shell exited; a
-    // running shell is reused by the backend.
 
     xtermHost = h("div", { class: "pty-xterm" });
     screenWrap = h(
@@ -491,7 +500,7 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
 
     hint = h("div", {
       class: "pty-note",
-      text: "Workspace terminal (one PTY per workspace) rendered by xterm.js. The shell is configured in Settings → PTY; Kill and reopen this tab to start a new shell.",
+      text: "Workspace PTY terminals. '+' opens a new tab. The shell is configured in Settings → PTY.",
     });
 
     container.replaceChildren(
@@ -502,7 +511,7 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
           "div",
           { class: "pty-head" },
           h("span", { class: "chip", text: "PTY" }),
-          select,
+          tabBar,
           newButton,
           killButton,
         ),
