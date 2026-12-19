@@ -28,7 +28,8 @@ inline nlohmann::json usage_totals_to_json(const session::UsageTotals& totals) {
           {"cacheReadTokens", totals.cacheReadTokens},
           {"cacheWriteTokens", totals.cacheWriteTokens},
           {"totalTokens", totals.total_tokens()},
-          {"cost", totals.cost}};
+          {"cost", totals.cost},
+          {"costKnown", totals.costKnown}};
 }
 
 // Locates `<data-dir>/sessions/<ts>_<session-id>.jsonl`.  An empty id selects

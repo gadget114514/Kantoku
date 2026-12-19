@@ -105,6 +105,10 @@ struct UsageTotals {
   std::int64_t cacheReadTokens = 0;
   std::int64_t cacheWriteTokens = 0;
   double cost = 0.0;
+  bool hasUsage = false;
+  // True only when every contributing usage record explicitly reported cost.
+  // If any record is missing cost, the aggregate cost is considered unknown.
+  bool costKnown = false;
 
   std::int64_t total_tokens() const {
     return inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;

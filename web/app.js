@@ -1885,6 +1885,16 @@ function currentContextWindowTokens() {
   return DEFAULT_CONTEXT_WINDOW_TOKENS;
 }
 
+function costDisplay(usage) {
+  if (!usage || typeof usage !== "object") return "–";
+  // Sensitive: if any contributing record did not report cost, show unknown.
+  // costKnown===true means all contributing usage records explicitly reported cost.
+  if (usage.costKnown !== true) return "–";
+  const value = Number(usage.cost);
+  if (!Number.isFinite(value)) return "–";
+  return formatCost(value);
+}
+
 function currentContextUsage() {
   const activeUsage = state.activeSession?.usage || null;
   const trackedContext =
@@ -2028,8 +2038,7 @@ function renderHeader() {
     const total = sessionUsage ? Number(sessionUsage.totalTokens) || 0 : 0;
     chatUsageEl.hidden = !state.activeSessionId || total <= 0;
     if (!chatUsageEl.hidden) {
-      const hasCost = sessionUsage && Object.prototype.hasOwnProperty.call(sessionUsage, "cost") && sessionUsage.cost !== null && sessionUsage.cost !== "";
-      const costText = hasCost ? formatCost(Number(sessionUsage.cost) || 0) : "–";
+      const costText = costDisplay(sessionUsage);
       chatUsageEl.textContent = `${formatTokens(total)} tokens`;
       chatUsageEl.title =
         `${t("chat.usage.sessionTitle", "Session usage (cumulative, recorded)")}: ${t("topbar.context.total", "Total")} ${formatTokens(total)}` +
@@ -2046,13 +2055,13 @@ function renderHeader() {
   const totals = state.usage?.totals || null;
   $("header-usage").textContent = totals ? formatTokens(totals.totalTokens) : "–";
   $("header-cache").textContent = totals ? `${cacheRate(totals)}%` : "–";
-  $("header-cost").textContent = totals ? formatCost(totals.cost) : "–";
+  $("header-cost").textContent = costDisplay(totals);
   const roles = state.usage?.byRole || {};
   const breakdown = Object.entries(roles)
     .map(([role, value]) => `${role} ${formatTokens(value.totalTokens)}`)
     .join(" · ");
   $("header-usage").parentElement.title = totals
-    ? `Supervisor + Workers: ${formatTokens(totals.totalTokens)} tokens · cache ${cacheRate(totals)}% · ${formatCost(totals.cost)}${breakdown ? `\n${breakdown}` : ""}`
+    ? `Supervisor + Workers: ${formatTokens(totals.totalTokens)} tokens · cache ${cacheRate(totals)}% · ${t("topbar.total.label", "Cost")} ${costDisplay(totals)}${breakdown ? `\n${breakdown}` : ""}`
     : "Token usage";
 
   // Context usage is about the open session, not the whole Workspace.
@@ -2071,9 +2080,7 @@ function renderHeader() {
   const uCacheRead = Number(sessionUsage.cacheReadTokens ?? sessionUsage.cacheRead ?? 0) || 0;
   const uCacheWrite = Number(sessionUsage.cacheWriteTokens ?? sessionUsage.cacheWrite ?? 0) || 0;
   const uTotal = Number(sessionUsage.totalTokens ?? (uInput + uOutput + uCacheRead + uCacheWrite)) || 0;
-  const hasCost = sessionUsage && Object.prototype.hasOwnProperty.call(sessionUsage, "cost") && sessionUsage.cost !== null && sessionUsage.cost !== "";
-  const uCost = hasCost ? Number(sessionUsage.cost) || 0 : null;
-  const costText = uCost == null ? "–" : formatCost(uCost);
+  const costText = costDisplay(sessionUsage);
   const detailEl = $("context-detail");
   if (detailEl) {
     if (state.activeSessionId) {
@@ -2106,7 +2113,7 @@ function renderHeader() {
     `${t("topbar.context.cacheRead", "C.Read")}: ${uCacheRead.toLocaleString()}`,
     `${t("topbar.context.cacheWrite", "C.Write")}: ${uCacheWrite.toLocaleString()}`,
     `${t("topbar.context.total", "Total")}: ${uTotal.toLocaleString()}`,
-    `${t("topbar.context.cost", "Cost")}: ${uCost == null ? "–" : formatCost(uCost)}`,
+    `${t("topbar.context.cost", "Cost")}: ${costText}`,
     "",
     t(
       "topbar.context.note",

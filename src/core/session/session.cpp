@@ -275,11 +275,20 @@ SessionEntry SessionEntry::from_json(const nlohmann::json& value) {
 }
 
 UsageTotals& UsageTotals::operator+=(const UsageTotals& other) {
+  if (!other.hasUsage) {
+    return *this;
+  }
+  if (!hasUsage) {
+    *this = other;
+    return *this;
+  }
   inputTokens += other.inputTokens;
   outputTokens += other.outputTokens;
   cacheReadTokens += other.cacheReadTokens;
   cacheWriteTokens += other.cacheWriteTokens;
   cost += other.cost;
+  costKnown = costKnown && other.costKnown;
+  hasUsage = true;
   return *this;
 }
 
@@ -287,7 +296,8 @@ bool UsageTotals::operator==(const UsageTotals& other) const {
   return inputTokens == other.inputTokens &&
          outputTokens == other.outputTokens &&
          cacheReadTokens == other.cacheReadTokens &&
-         cacheWriteTokens == other.cacheWriteTokens && cost == other.cost;
+         cacheWriteTokens == other.cacheWriteTokens && cost == other.cost &&
+         hasUsage == other.hasUsage && costKnown == other.costKnown;
 }
 
 UsageTotals usage_from_json(const nlohmann::json& value) {
@@ -299,6 +309,7 @@ UsageTotals usage_from_json(const nlohmann::json& value) {
   if (value.contains("usage") && value["usage"].is_object()) {
     source = &value["usage"];
   }
+  totals.hasUsage = true;
   totals.inputTokens =
       int_field(*source, {"input", "inputTokens", "input_tokens",
                           "prompt_tokens", "promptTokens"});
@@ -311,7 +322,14 @@ UsageTotals usage_from_json(const nlohmann::json& value) {
   totals.cacheWriteTokens =
       int_field(*source, {"cacheWrite", "cacheWriteTokens", "cache_write",
                           "cache_creation_input_tokens"});
-  totals.cost = number_field(*source, {"cost", "costUsd", "cost_usd", "totalCost"});
+  const bool hasCostField =
+      source->contains("cost") || source->contains("costUsd") ||
+      source->contains("cost_usd") || source->contains("totalCost");
+  totals.costKnown = hasCostField;
+  if (hasCostField) {
+    totals.cost =
+        number_field(*source, {"cost", "costUsd", "cost_usd", "totalCost"});
+  }
   return totals;
 }
 
