@@ -437,7 +437,7 @@ class RpcPtyService {
       std::lock_guard<std::mutex> lock(mutex_);
       for (const auto& [id, entry] : entries_) {
         (void)id;
-        if (entry->session_id == session_id && entry->host &&
+        if (entry && entry->session_id == session_id && entry->host &&
             entry->host->running() && entry->command.empty()) {
           targets.push_back(entry);
         }
@@ -445,7 +445,7 @@ class RpcPtyService {
     }
     bool sent = false;
     for (const auto& entry : targets) {
-      if (entry->host->write(data)) {
+      if (entry && entry->host && entry->host->write(data)) {
         sent = true;
       }
     }
@@ -557,6 +557,9 @@ class RpcPtyService {
     std::vector<RpcPtyInfo> result;
     result.reserve(entries_.size());
     for (const auto& item : entries_) {
+      if (!item.second) {
+        continue;
+      }
       result.push_back(info_of(*item.second));
     }
     return result;
@@ -645,7 +648,9 @@ class RpcPtyService {
       std::vector<std::shared_ptr<Entry>> entries;
       entries.reserve(entries_.size());
       for (auto& item : entries_) {
-        entries.push_back(item.second);
+        if (item.second) {
+          entries.push_back(item.second);
+        }
       }
       lock.unlock();
       for (auto& entry : entries) {
@@ -711,7 +716,7 @@ class RpcPtyService {
                               std::string* error) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = entries_.find(id);
-    if (it == entries_.end()) {
+    if (it == entries_.end() || !it->second) {
       if (error != nullptr) {
         *error = "PTY not found: " + id;
       }
