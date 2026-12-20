@@ -270,14 +270,14 @@ SessionAgentService::~SessionAgentService() {
     background_threads_.clear();
   }
   {
-    std::lock_guard<std::mutex> guard(translation_threads_mutex_);
-    for (auto& entry : translation_threads_) {
+    std::lock_guard<std::mutex> guard(transform_threads_mutex_);
+    for (auto& entry : transform_threads_) {
       if (entry.cancelled) {
         entry.cancelled->store(true);
       }
       threads.push_back(std::move(entry));
     }
-    translation_threads_.clear();
+    transform_threads_.clear();
   }
   for (auto& entry : threads) {
     if (entry.thread.joinable()) {
@@ -307,15 +307,15 @@ void SessionAgentService::reap_finished_background_threads() {
   }
 }
 
-void SessionAgentService::reap_finished_translation_threads() {
+void SessionAgentService::reap_finished_transform_threads() {
   std::vector<TrackedThread> finished_entries;
   {
-    std::lock_guard<std::mutex> guard(translation_threads_mutex_);
-    auto it = translation_threads_.begin();
-    while (it != translation_threads_.end()) {
+    std::lock_guard<std::mutex> guard(transform_threads_mutex_);
+    auto it = transform_threads_.begin();
+    while (it != transform_threads_.end()) {
       if (it->finished && it->finished->load()) {
         finished_entries.push_back(std::move(*it));
-        it = translation_threads_.erase(it);
+        it = transform_threads_.erase(it);
       } else {
         ++it;
       }
@@ -1636,18 +1636,25 @@ std::string SessionAgentService::suggest_session_title(
 std::string SessionAgentService::translate_text(
     const std::string& text, const std::string& target_language,
     const SessionTitleOptions& options, std::string* error) {
-  return translate_text_impl(text, target_language, options, nullptr, error);
+  return transform_text_impl(TextTransformKind::Translate, text, target_language,
+                             options, nullptr, error);
 }
 
-std::string SessionAgentService::translate_text_impl(
-    const std::string& text, const std::string& target_language,
-    const SessionTitleOptions& options, const std::atomic<bool>* cancelled,
-    std::string* error) {
+std::string SessionAgentService::transform_text_impl(
+    TextTransformKind kind, const std::string& text,
+    const std::string& target_language, const SessionTitleOptions& options,
+    const std::atomic<bool>* cancelled, std::string* error) {
   std::string local_error;
   std::string* target_error = error == nullptr ? &local_error : error;
   target_error->clear();
   if (text.empty()) {
-    *target_error = "translation text is empty";
+    if (kind == TextTransformKind::Translate) {
+      *target_error = "translation text is empty";
+    } else if (kind == TextTransformKind::Paraphrase) {
+      *target_error = "paraphrase text is empty";
+    } else {
+      *target_error = "prompt text is empty";
+    }
     return {};
   }
   std::string target = target_language;
@@ -1679,78 +1686,157 @@ std::string SessionAgentService::translate_text_impl(
   if (!resolve_text_llm(options, &provider, &model, target_error)) {
     return {};
   }
+  const std::string cancelled_message =
+      kind == TextTransformKind::Translate
+          ? "translation cancelled"
+          : (kind == TextTransformKind::Paraphrase
+                 ? "paraphrase cancelled"
+                 : "prompt proofreading cancelled");
+  const std::string empty_message =
+      kind == TextTransformKind::Translate
+          ? "LLM returned an empty translation"
+          : (kind == TextTransformKind::Paraphrase
+                 ? "LLM returned an empty paraphrase"
+                 : "LLM returned an empty corrected prompt");
   try {
     llm::LlmRequest request;
     request.model = model;
-    request.system =
-        "You translate chat messages between languages. Preserve Markdown "
-        "formatting, code blocks, inline code, URLs, lists, and technical "
-        "identifiers. Reply with only the translated text, without preamble "
-        "or quotes.";
-    request.temperature = 0.0;
+    request.temperature = kind == TextTransformKind::Paraphrase ? 0.2 : 0.0;
     request.max_tokens = 4096;
     llm::LlmMessage message;
     message.role = "user";
-    message.content = "Translate the following message into " + target +
-                      ":\n\n" + text;
+    if (kind == TextTransformKind::Translate) {
+      request.system =
+          "You translate chat messages between languages. Preserve Markdown "
+          "formatting, code blocks, inline code, URLs, lists, and technical "
+          "identifiers. Reply with only the translated text, without preamble "
+          "or quotes.";
+      message.content = "Translate the following message into " + target +
+                        ":\n\n" + text;
+    } else if (kind == TextTransformKind::Paraphrase) {
+      request.system =
+          "You translate and paraphrase chat messages. Translate the message "
+          "into the requested language, then rewrite it so it is clearer and "
+          "easier to understand. Keep the original meaning, facts, nuance, "
+          "and technical accuracy. Preserve Markdown formatting, code blocks, "
+          "inline code, URLs, lists, and technical identifiers. Reply with "
+          "only the translated and paraphrased text, without preamble or "
+          "quotes.";
+      message.content = "Translate the following message into " + target +
+                        " and paraphrase it so it is easier to understand:\n\n" +
+                        text;
+    } else {
+      request.system =
+          "You proofread and correct user prompts for an AI coding assistant. "
+          "Fix spelling, grammar, punctuation, and unclear phrasing while "
+          "preserving the user's intent, language, technical terms, file "
+          "paths, URLs, and code. Do not answer the prompt or add new "
+          "instructions. Reply with only the corrected prompt, without "
+          "preamble or quotes.";
+      message.content = "Proofread and correct the following prompt:\n\n" + text;
+    }
     request.messages.push_back(std::move(message));
     const auto is_cancelled = [cancelled]() {
       return cancelled != nullptr && cancelled->load();
     };
     if (is_cancelled()) {
-      *target_error = "translation cancelled";
+      *target_error = cancelled_message;
       return {};
     }
-    std::string translated;
+    std::string result;
     provider->stream(
         request,
-        [&translated](const llm::LlmEvent& event) {
+        [&result](const llm::LlmEvent& event) {
           if (event.type == llm::LlmEventType::TextDelta) {
-            translated += event.text;
+            result += event.text;
           }
         },
         is_cancelled);
     if (is_cancelled()) {
-      *target_error = "translation cancelled";
+      *target_error = cancelled_message;
       return {};
     }
-    const auto first = translated.find_first_not_of(" \t\r\n");
+    const auto first = result.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) {
-      *target_error = "LLM returned an empty translation";
+      *target_error = empty_message;
       return {};
     }
-    const auto last = translated.find_last_not_of(" \t\r\n");
-    translated = translated.substr(first, last - first + 1);
-    return translated;
+    const auto last = result.find_last_not_of(" \t\r\n");
+    result = result.substr(first, last - first + 1);
+    return result;
   } catch (const std::exception& exception) {
     *target_error = exception.what();
     return {};
   }
 }
 
-std::string SessionAgentService::translate_text_async(
-    const std::string& text, const std::string& target_language,
-    const SessionTitleOptions& options, const RpcEventSink& on_event,
-    std::string* error) {
+std::string SessionAgentService::transform_text_async(
+    TextTransformKind kind, const std::string& text,
+    const std::string& target_language, const SessionTitleOptions& options,
+    const RpcEventSink& on_event, std::string* error) {
   std::string local_error;
   std::string* target_error = error == nullptr ? &local_error : error;
   target_error->clear();
   if (text.empty()) {
-    *target_error = "translation text is empty";
+    if (kind == TextTransformKind::Translate) {
+      *target_error = "translation text is empty";
+    } else if (kind == TextTransformKind::Paraphrase) {
+      *target_error = "paraphrase text is empty";
+    } else {
+      *target_error = "prompt text is empty";
+    }
     return {};
   }
-  std::string translation_id;
+  const std::string id_prefix =
+      kind == TextTransformKind::Translate
+          ? "tr-"
+          : (kind == TextTransformKind::Paraphrase ? "pa-" : "pf-");
+  const std::string id_field =
+      kind == TextTransformKind::Translate
+          ? "translationId"
+          : (kind == TextTransformKind::Paraphrase ? "paraphraseId"
+                                                   : "proofreadId");
+  const std::string result_field =
+      kind == TextTransformKind::Translate
+          ? "translation"
+          : (kind == TextTransformKind::Paraphrase ? "paraphrase" : "proofread");
+  const std::string done_event =
+      kind == TextTransformKind::Translate
+          ? "session.translation_done"
+          : (kind == TextTransformKind::Paraphrase
+                 ? "session.paraphrase_done"
+                 : "session.proofread_done");
+  const std::string failed_event =
+      kind == TextTransformKind::Translate
+          ? "session.translation_failed"
+          : (kind == TextTransformKind::Paraphrase
+                 ? "session.paraphrase_failed"
+                 : "session.proofread_failed");
+  const std::string default_error =
+      kind == TextTransformKind::Translate
+          ? "failed to translate text"
+          : (kind == TextTransformKind::Paraphrase
+                 ? "failed to paraphrase text"
+                 : "failed to proofread prompt");
+  const std::string unknown_error =
+      kind == TextTransformKind::Translate
+          ? "translation failed with an unknown exception"
+          : (kind == TextTransformKind::Paraphrase
+                 ? "paraphrase failed with an unknown exception"
+                 : "prompt proofreading failed with an unknown exception");
+  std::string transform_id;
   {
     std::lock_guard<std::mutex> guard(mutex_);
-    translation_id = "tr-" + std::to_string(++translation_seq_);
+    transform_id = id_prefix + std::to_string(++transform_seq_);
   }
   RpcEventSink sink = on_event;
-  reap_finished_translation_threads();
+  reap_finished_transform_threads();
   auto cancelled = std::make_shared<std::atomic<bool>>(false);
   auto finished = std::make_shared<std::atomic<bool>>(false);
-  std::thread worker([this, translation_id, text, target_language, options,
-                      sink = std::move(sink), cancelled,
-                      finished]() mutable {
+  std::thread worker([this, kind, transform_id, id_field, result_field,
+                      done_event, failed_event, default_error, unknown_error,
+                      text, target_language, options, sink = std::move(sink),
+                      cancelled, finished]() mutable {
     struct FinishedGuard {
       std::shared_ptr<std::atomic<bool>> flag;
       ~FinishedGuard() {
@@ -1758,38 +1844,72 @@ std::string SessionAgentService::translate_text_async(
       }
     } finished_guard{finished};
     std::string worker_error;
-    std::string translated;
+    std::string result;
     try {
-      translated = translate_text_impl(text, target_language, options,
-                                       cancelled.get(), &worker_error);
+      result = transform_text_impl(kind, text, target_language, options,
+                                   cancelled.get(), &worker_error);
     } catch (const std::exception& exception) {
       worker_error = exception.what();
     } catch (...) {
-      worker_error = "translation failed with an unknown exception";
+      worker_error = unknown_error;
     }
     if (!sink || cancelled->load()) {
       return;
     }
-    if (translated.empty()) {
-      sink("session.translation_failed",
-           {{"translationId", translation_id},
-            {"error", worker_error.empty() ? "failed to translate text"
-                                           : worker_error},
-            {"targetLanguage", target_language}});
+    if (result.empty()) {
+      nlohmann::json payload = nlohmann::json::object();
+      payload[id_field] = transform_id;
+      payload["error"] =
+          worker_error.empty() ? default_error : worker_error;
+      if (kind == TextTransformKind::Translate ||
+          kind == TextTransformKind::Paraphrase) {
+        payload["targetLanguage"] = target_language;
+      }
+      sink(failed_event, std::move(payload));
     } else {
-      sink("session.translation_done",
-           {{"translationId", translation_id},
-            {"translation", translated},
-            {"text", translated},
-            {"targetLanguage", target_language}});
+      nlohmann::json payload = nlohmann::json::object();
+      payload[id_field] = transform_id;
+      payload[result_field] = result;
+      payload["text"] = result;
+      if (kind == TextTransformKind::Translate ||
+          kind == TextTransformKind::Paraphrase) {
+        payload["targetLanguage"] = target_language;
+      }
+      if (kind == TextTransformKind::Proofread) {
+        payload["corrected"] = result;
+      }
+      sink(done_event, std::move(payload));
     }
   });
   {
-    std::lock_guard<std::mutex> guard(translation_threads_mutex_);
-    translation_threads_.push_back(
+    std::lock_guard<std::mutex> guard(transform_threads_mutex_);
+    transform_threads_.push_back(
         TrackedThread{std::move(worker), finished, cancelled});
   }
-  return translation_id;
+  return transform_id;
+}
+
+std::string SessionAgentService::translate_text_async(
+    const std::string& text, const std::string& target_language,
+    const SessionTitleOptions& options, const RpcEventSink& on_event,
+    std::string* error) {
+  return transform_text_async(TextTransformKind::Translate, text,
+                              target_language, options, on_event, error);
+}
+
+std::string SessionAgentService::paraphrase_text_async(
+    const std::string& text, const std::string& target_language,
+    const SessionTitleOptions& options, const RpcEventSink& on_event,
+    std::string* error) {
+  return transform_text_async(TextTransformKind::Paraphrase, text,
+                              target_language, options, on_event, error);
+}
+
+std::string SessionAgentService::proofread_text_async(
+    const std::string& text, const SessionTitleOptions& options,
+    const RpcEventSink& on_event, std::string* error) {
+  return transform_text_async(TextTransformKind::Proofread, text, "", options,
+                              on_event, error);
 }
 
 }  // namespace kantoku::rpc

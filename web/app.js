@@ -289,8 +289,8 @@ const sendingSessions = new Set();
 const foregroundRunTokens = new Map();
 const backgroundingSessions = new Set();
 const backgroundedRunIds = new Set();
-const pendingTranslations = new Map();
-const earlyTranslationResults = new Map();
+const pendingTransforms = new Map();
+const earlyTransformResults = new Map();
 const sessionProgressBySession = new Map();
 let resourcesRenderTimer = 0;
 let resourcesRenderLastAt = 0;
@@ -301,6 +301,7 @@ const interruptRequestedSessions = new Set();
 // silently discards the queue contents.
 const followUpQueues = new Map();
 let queueing = false;
+let proofreadingComposer = false;
 let autoCreatingSession = false;
 let lastRunningSessionKey = "";
 let docsFiles = [];
@@ -2611,6 +2612,7 @@ function renderBadges() {
     isActiveRunInProgress();
   $("send-button").textContent = isActiveRunInProgress() ? "Sending…" : "Send";
   $("steer-button").disabled = !state.activeSessionId;
+  updateProofreadButtonState();
   const queueButton = $("queue-button");
   if (queueButton) {
     queueButton.disabled =
@@ -3321,46 +3323,55 @@ function renameSessionDialog(session) {
   });
 }
 
-function settleTranslationEvent(params = {}) {
-  const translationId = String(
-    params.translationId || params.translation_id || "",
+function settleTransformEvent(params = {}) {
+  const eventType = String(params.type || "");
+  const transformId = String(
+    params.translationId ||
+      params.translation_id ||
+      params.paraphraseId ||
+      params.paraphrase_id ||
+      params.proofreadId ||
+      params.proofread_id ||
+      "",
   );
-  if (!translationId) return;
-  const failed = String(params.type || "") === "session.translation_failed";
+  if (!transformId) return;
+  const failed = eventType.endsWith("_failed");
   const result = failed
     ? {
         ok: false,
-        error: String(
-          params.error || t("chat.translation.failed", "Translation failed"),
-        ),
+        error: String(params.error || t("chat.translation.failed", "Translation failed")),
       }
     : {
         ok: true,
-        translation: String(params.translation || params.text || ""),
+        text: String(
+          params.text ||
+            params.translation ||
+            params.paraphrase ||
+            params.proofread ||
+            params.corrected ||
+            "",
+        ),
       };
-  const pending = pendingTranslations.get(translationId);
+  const pending = pendingTransforms.get(transformId);
   if (!pending) {
-    earlyTranslationResults.set(translationId, result);
+    earlyTransformResults.set(transformId, result);
     return;
   }
-  pendingTranslations.delete(translationId);
+  pendingTransforms.delete(transformId);
   if (pending.timer) window.clearTimeout(pending.timer);
   if (!result.ok) {
     pending.reject(new Error(result.error));
     return;
   }
-  pending.resolve(result.translation);
+  pending.resolve(result.text);
 }
 
-async function translateChatWithSessionLlm(text) {
-  const value = String(text || "").trim();
-  if (!value) return "";
+function sessionTextLlmParams(extra = {}) {
   const allPrefs = state.sessionPrefs || loadSessionPrefs();
   const pref = allPrefs[state.activeSessionId] || {};
   const params = {
     sessionId: state.activeSessionId,
-    text: value,
-    targetLanguage: loadChatDisplaySettings().translationLanguage,
+    ...extra,
   };
   const provider = pref.provider || state.selectedProvider || "";
   if (provider) params.provider = provider;
@@ -3374,34 +3385,104 @@ async function translateChatWithSessionLlm(text) {
     "";
   if (model && model !== "default") params.model = model;
   if (pref.apiKeySpec) params.apiKeySpec = pref.apiKeySpec;
-  // The RPC starts the translation asynchronously and returns immediately;
-  // the result arrives later as session.translation_done / _failed.
-  const result = await call("session.translate_text", params, {
-    timeoutMs: 15000,
-  });
-  const translationId = String(
-    result?.translationId || result?.translation_id || "",
-  );
-  if (!translationId) {
-    return String(result?.translation || result?.text || "");
+  return params;
+}
+
+async function requestTextTransform(
+  method,
+  idField,
+  idSnakeField,
+  params,
+  { failureMessage, timeoutMessage },
+) {
+  // The RPC starts the text transform asynchronously and returns immediately;
+  // the result arrives later as a session.*_done / *_failed event.
+  const result = await call(method, params, { timeoutMs: 15000 });
+  const transformId = String(result?.[idField] || result?.[idSnakeField] || "");
+  if (!transformId) {
+    return String(
+      result?.text ||
+        result?.translation ||
+        result?.paraphrase ||
+        result?.proofread ||
+        result?.corrected ||
+        "",
+    );
   }
-  const early = earlyTranslationResults.get(translationId);
+  const early = earlyTransformResults.get(transformId);
   if (early) {
-    earlyTranslationResults.delete(translationId);
+    earlyTransformResults.delete(transformId);
     if (!early.ok) throw new Error(early.error);
-    return early.translation;
+    return early.text;
   }
   return await new Promise((resolve, reject) => {
     const timer = window.setTimeout(() => {
-      pendingTranslations.delete(translationId);
-      reject(
-        new Error(
-          t("chat.translation.timeout", "Translation timed out"),
-        ),
-      );
+      pendingTransforms.delete(transformId);
+      reject(new Error(timeoutMessage));
     }, 120000);
-    pendingTranslations.set(translationId, { resolve, reject, timer });
+    pendingTransforms.set(transformId, { resolve, reject, timer });
   });
+}
+
+async function translateChatWithSessionLlm(text) {
+  const value = String(text || "").trim();
+  if (!value) return "";
+  const params = sessionTextLlmParams({
+    text: value,
+    targetLanguage: loadChatDisplaySettings().translationLanguage,
+  });
+  return await requestTextTransform(
+    "session.translate_text",
+    "translationId",
+    "translation_id",
+    params,
+    {
+      failureMessage: t("chat.translation.failed", "Translation failed"),
+      timeoutMessage: t("chat.translation.timeout", "Translation timed out"),
+    },
+  );
+}
+
+async function paraphraseChatWithSessionLlm(text) {
+  const value = String(text || "").trim();
+  if (!value) return "";
+  const params = sessionTextLlmParams({
+    text: value,
+    // The paraphrase also translates the reply into the configured language.
+    targetLanguage: loadChatDisplaySettings().translationLanguage,
+  });
+  return await requestTextTransform(
+    "session.paraphrase_text",
+    "paraphraseId",
+    "paraphrase_id",
+    params,
+    {
+      failureMessage: t("chat.paraphrase.failed", "Paraphrase failed"),
+      timeoutMessage: t("chat.paraphrase.timeout", "Paraphrase timed out"),
+    },
+  );
+}
+
+async function proofreadPromptWithSessionLlm(text) {
+  const value = String(text || "").trim();
+  if (!value) return "";
+  const params = sessionTextLlmParams({ text: value });
+  return await requestTextTransform(
+    "session.proofread_text",
+    "proofreadId",
+    "proofread_id",
+    params,
+    {
+      failureMessage: t(
+        "composer.proofread.failed",
+        "Prompt proofreading failed",
+      ),
+      timeoutMessage: t(
+        "composer.proofread.timeout",
+        "Prompt proofreading timed out",
+      ),
+    },
+  );
 }
 
 async function nameSessionWithLlm(session) {
@@ -9427,6 +9508,71 @@ function toggleHistoryMenu(scope = "global") {
   menu.hidden = false;
 }
 
+function updateProofreadButtonState() {
+  const button = $("proofread-button");
+  if (!button) return;
+  const input = $("composer-input");
+  const hasText = Boolean(input?.value.trim());
+  button.disabled = proofreadingComposer || !hasText;
+  button.textContent = proofreadingComposer
+    ? t("composer.proofreading", "Proofreading…")
+    : t("composer.proofread", "✍ Proofread");
+}
+
+async function proofreadComposerPrompt() {
+  if (proofreadingComposer) return;
+  const input = $("composer-input");
+  if (!input) return;
+  const originalText = input.value;
+  const text = originalText.trim();
+  if (!text) {
+    showToast(
+      t("composer.proofread.empty", "Enter a prompt to proofread first"),
+      { kind: "info" },
+    );
+    return;
+  }
+  proofreadingComposer = true;
+  hideSlashMenu();
+  renderBadges();
+  try {
+    const corrected = String(
+      (await proofreadPromptWithSessionLlm(text)) || "",
+    ).trim();
+    if (!corrected) {
+      throw new Error(
+        t(
+          "composer.proofread.emptyResult",
+          "The LLM returned an empty corrected prompt",
+        ),
+      );
+    }
+    if (input.value.trim() !== text) {
+      showToast(
+        t(
+          "composer.proofread.changed",
+          "The prompt changed while proofreading; result was not applied",
+        ),
+        { kind: "info" },
+      );
+      return;
+    }
+    input.value = corrected;
+    autosizeComposer();
+    renderSlashMenu();
+    saveCurrentSessionUiState();
+    input.focus();
+    showToast(
+      t("composer.proofread.done", "Prompt proofread and updated"),
+    );
+  } catch (error) {
+    showToast(error?.message || String(error), { kind: "error" });
+  } finally {
+    proofreadingComposer = false;
+    renderBadges();
+  }
+}
+
 async function submitComposer(mode = "send") {
   const steer = mode === "steer";
   const queue = mode === "queue";
@@ -9869,10 +10015,22 @@ function subscribeEvents() {
     }
   });
   rpc.on("session.translation_done", (params) =>
-    settleTranslationEvent(params),
+    settleTransformEvent(params),
   );
   rpc.on("session.translation_failed", (params) =>
-    settleTranslationEvent(params),
+    settleTransformEvent(params),
+  );
+  rpc.on("session.paraphrase_done", (params) =>
+    settleTransformEvent(params),
+  );
+  rpc.on("session.paraphrase_failed", (params) =>
+    settleTransformEvent(params),
+  );
+  rpc.on("session.proofread_done", (params) =>
+    settleTransformEvent(params),
+  );
+  rpc.on("session.proofread_failed", (params) =>
+    settleTransformEvent(params),
   );
   rpc.on("project.*", () => refreshSessionsDebounced());
   rpc.on("task.*", () => refreshTasksDebounced());
@@ -10118,6 +10276,8 @@ const chat = new ChatView({
   onLabel: (entryId) => labelEntry(entryId),
   onPrune: (entryId) => pruneEntry(entryId),
   onTranslateMessage: async ({ text }) => translateChatWithSessionLlm(text),
+  onParaphraseMessage: async ({ text }) =>
+    paraphraseChatWithSessionLlm(text),
   onEscalateAnswer: async (params) => {
     await call("escalate.answer", params);
     await refreshEscalationsNow();
@@ -10515,6 +10675,7 @@ async function boot() {
   input.addEventListener("input", () => {
     autosizeComposer();
     renderSlashMenu();
+    updateProofreadButtonState();
     saveCurrentSessionUiState();
   });
   chat.timeline.addEventListener(
@@ -10599,6 +10760,7 @@ async function boot() {
   });
   $("permissions-button")?.addEventListener("click", () => openPermissionsDialog());
   $("attach-button")?.addEventListener("click", () => pickAttachments());
+  $("proofread-button")?.addEventListener("click", () => proofreadComposerPrompt());
   $("harness-pill")?.addEventListener("click", () => openHarnessMenu());
   $("mode-pill")?.addEventListener("click", () => toggleBuildPlanMode());
   $("composer-provider-pill")?.addEventListener("click", () => {

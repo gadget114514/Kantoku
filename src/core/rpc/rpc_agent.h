@@ -186,6 +186,36 @@ class IAgentService {
     }
     return {};
   }
+  // Starts an asynchronous translation + paraphrase of an assistant reply and
+  // returns its id immediately. Completion is reported as
+  // `session.paraphrase_done` / `_failed`.
+  virtual std::string paraphrase_text_async(
+      const std::string& text, const std::string& target_language,
+      const SessionTitleOptions& options, const RpcEventSink& on_event,
+      std::string* error) {
+    (void)text;
+    (void)target_language;
+    (void)options;
+    (void)on_event;
+    if (error != nullptr) {
+      *error = "async chat paraphrase is not supported by this runtime";
+    }
+    return {};
+  }
+  // Starts an asynchronous proofread/correction of a user prompt and returns
+  // its id immediately. Completion is reported as
+  // `session.proofread_done` / `_failed`.
+  virtual std::string proofread_text_async(
+      const std::string& text, const SessionTitleOptions& options,
+      const RpcEventSink& on_event, std::string* error) {
+    (void)text;
+    (void)options;
+    (void)on_event;
+    if (error != nullptr) {
+      *error = "async prompt proofreading is not supported by this runtime";
+    }
+    return {};
+  }
   // Summarizes the session context on demand and persists a compaction entry.
   virtual nlohmann::json summarize_context(const std::string& session_id,
                                            std::string* error) {
@@ -255,6 +285,15 @@ class SessionAgentService final : public IAgentService {
                                    const SessionTitleOptions& options,
                                    const RpcEventSink& on_event,
                                    std::string* error) override;
+  std::string paraphrase_text_async(const std::string& text,
+                                    const std::string& target_language,
+                                    const SessionTitleOptions& options,
+                                    const RpcEventSink& on_event,
+                                    std::string* error) override;
+  std::string proofread_text_async(const std::string& text,
+                                   const SessionTitleOptions& options,
+                                   const RpcEventSink& on_event,
+                                   std::string* error) override;
   nlohmann::json summarize_context(const std::string& session_id,
                                    std::string* error) override;
 
@@ -273,8 +312,16 @@ class SessionAgentService final : public IAgentService {
   void drain_pending_background_notifications_locked(
       const std::string& session_id);
   void reap_finished_background_threads();
-  void reap_finished_translation_threads();
-  std::string translate_text_impl(const std::string& text,
+  void reap_finished_transform_threads();
+  enum class TextTransformKind { Translate, Paraphrase, Proofread };
+  std::string transform_text_async(TextTransformKind kind,
+                                   const std::string& text,
+                                   const std::string& target_language,
+                                   const SessionTitleOptions& options,
+                                   const RpcEventSink& on_event,
+                                   std::string* error);
+  std::string transform_text_impl(TextTransformKind kind,
+                                  const std::string& text,
                                   const std::string& target_language,
                                   const SessionTitleOptions& options,
                                   const std::atomic<bool>* cancelled,
@@ -327,9 +374,9 @@ class SessionAgentService final : public IAgentService {
   };
   std::mutex background_threads_mutex_;
   std::vector<TrackedThread> background_threads_;
-  std::mutex translation_threads_mutex_;
-  std::vector<TrackedThread> translation_threads_;
-  int translation_seq_ = 0;
+  std::mutex transform_threads_mutex_;
+  std::vector<TrackedThread> transform_threads_;
+  int transform_seq_ = 0;
   std::mutex background_file_mutex_;
   int background_seq_ = 0;
   // Sessions with an in-flight summarize_context() call. Kept separate from

@@ -307,6 +307,8 @@ class RpcDispatcher {
   SessionTitleOptions text_llm_options(const nlohmann::json& params) const;
   nlohmann::json session_generate_title(const nlohmann::json& params);
   nlohmann::json session_translate_text(const nlohmann::json& params);
+  nlohmann::json session_paraphrase_text(const nlohmann::json& params);
+  nlohmann::json session_proofread_text(const nlohmann::json& params);
   nlohmann::json session_summarize_context(const nlohmann::json& params);
 
   nlohmann::json worktree_detect(const nlohmann::json& params);

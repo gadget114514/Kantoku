@@ -1404,6 +1404,14 @@ button.tiny:hover {
   border-top: 1px dashed var(--border-strong);
 }
 
+.message-transform-label {
+  margin-bottom: 3px;
+  color: var(--muted);
+  font-size: 0.82em;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
 .message.role-tool {
   border-left-color: var(--warn);
 }

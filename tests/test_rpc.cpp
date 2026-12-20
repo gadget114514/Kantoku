@@ -1397,6 +1397,138 @@ void test_session_translate_text_async_rpc() {
   dispatcher.set_agent_service(nullptr);
 }
 
+void test_session_paraphrase_and_proofread_async_rpc() {
+  Workspace ws = make_workspace("session_paraphrase_proofread");
+  auto disp_options = dispatcher_options(ws);
+  disp_options.catalog_config_dir = ws.root / "config";
+  rpc::RpcDispatcher dispatcher(std::move(disp_options));
+  MockProvider provider;
+  rpc::SessionAgentServiceOptions options;
+  options.data_dir = ws.data_dir;
+  options.workspace = ws.workspace;
+  options.provider =
+      std::shared_ptr<llm::ILlmProvider>(&provider, [](llm::ILlmProvider*) {});
+  options.config = agent::default_agent_config(ws.data_dir);
+  options.config.provider.model = "mock-model";
+  rpc::SessionAgentService service(std::move(options));
+  dispatcher.set_agent_service(&service);
+
+  const auto created =
+      kantoku::session::Session::create_in(ws.data_dir, "Transform session");
+  const std::string session_id = created.header().id;
+  CHECK(!session_id.empty());
+
+  std::mutex events_mutex;
+  std::condition_variable events_cv;
+  json done_event;
+  json failed_event;
+  dispatcher.set_event_sink([&](const json& event) {
+    const json params = event.value("params", json::object());
+    const std::string type = params.value("type", std::string());
+    if (type != "session.paraphrase_done" &&
+        type != "session.paraphrase_failed" &&
+        type != "session.proofread_done" &&
+        type != "session.proofread_failed") {
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(events_mutex);
+      if (type.size() >= 5 && type.compare(type.size() - 5, 5, "_done") == 0) {
+        done_event = params;
+      } else {
+        failed_event = params;
+      }
+    }
+    events_cv.notify_all();
+  });
+
+  auto wait_for_event = [&](const std::string& done_type) {
+    std::unique_lock<std::mutex> lock(events_mutex);
+    CHECK(events_cv.wait_for(
+        lock, std::chrono::seconds(10),
+        [&] { return done_event.is_object() || failed_event.is_object(); }));
+    if (!done_event.is_object()) {
+      return json();
+    }
+    CHECK_EQ(done_event.value("type", std::string()), done_type);
+    return done_event;
+  };
+
+  const auto paraphrase_response = dispatcher.handle(
+      {{"jsonrpc", "2.0"},
+       {"id", 1},
+       {"method", "session.paraphrase_text"},
+       {"params",
+        {{"sessionId", session_id},
+         {"text", "こんにちは"},
+         {"targetLanguage", "en"}}}});
+  CHECK(paraphrase_response.has_value());
+  if (paraphrase_response.has_value()) {
+    const json pending = result_of(*paraphrase_response);
+    CHECK_EQ(pending.value("status", std::string()), std::string("pending"));
+    const std::string paraphrase_id =
+        pending.value("paraphraseId", std::string());
+    CHECK(!paraphrase_id.empty());
+    const json done = wait_for_event("session.paraphrase_done");
+    CHECK(done.is_object());
+    if (done.is_object()) {
+      CHECK_EQ(done.value("paraphraseId", std::string()), paraphrase_id);
+      CHECK_EQ(done.value("paraphrase", std::string()),
+               std::string("Hello from mock"));
+      CHECK_EQ(done.value("text", std::string()),
+               std::string("Hello from mock"));
+      CHECK_EQ(done.value("sessionId", std::string()), session_id);
+    }
+    CHECK(provider.last_request.system.find("paraphrase") !=
+              std::string::npos ||
+          provider.last_request.system.find("Paraphrase") != std::string::npos);
+    CHECK(provider.last_request.system.find("Translate") != std::string::npos ||
+          provider.last_request.system.find("translate") != std::string::npos);
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(events_mutex);
+    done_event = json();
+    failed_event = json();
+  }
+  const auto proofread_response = dispatcher.handle(
+      {{"jsonrpc", "2.0"},
+       {"id", 2},
+       {"method", "session.proofread_text"},
+       {"params",
+        {{"sessionId", session_id},
+         {"text", "fix teh typo"}}}});
+  CHECK(proofread_response.has_value());
+  if (proofread_response.has_value()) {
+    const json pending = result_of(*proofread_response);
+    CHECK_EQ(pending.value("status", std::string()), std::string("pending"));
+    const std::string proofread_id =
+        pending.value("proofreadId", std::string());
+    CHECK(!proofread_id.empty());
+    const json done = wait_for_event("session.proofread_done");
+    CHECK(done.is_object());
+    if (done.is_object()) {
+      CHECK_EQ(done.value("proofreadId", std::string()), proofread_id);
+      CHECK_EQ(done.value("proofread", std::string()),
+               std::string("Hello from mock"));
+      CHECK_EQ(done.value("corrected", std::string()),
+               std::string("Hello from mock"));
+      CHECK_EQ(done.value("text", std::string()),
+               std::string("Hello from mock"));
+      CHECK_EQ(done.value("sessionId", std::string()), session_id);
+    }
+    CHECK(provider.last_request.system.find("proofread") !=
+              std::string::npos ||
+          provider.last_request.system.find("Proofread") != std::string::npos);
+    CHECK(!provider.last_request.messages.empty());
+    if (!provider.last_request.messages.empty()) {
+      CHECK(provider.last_request.messages.front().content.find(
+                "fix teh typo") != std::string::npos);
+    }
+  }
+  dispatcher.set_agent_service(nullptr);
+}
+
 // Provider that blocks every stream until the test releases the gate. Used to
 // verify that two different sessions can run concurrently while the same
 // session rejects a second parallel prompt.
@@ -3886,6 +4018,7 @@ int main() {
   test_file_browser_rpc();
   test_session_generate_title_rpc();
   test_session_translate_text_async_rpc();
+  test_session_paraphrase_and_proofread_async_rpc();
   test_summarize_drains_pending_background_result();
   test_translation_cancel_on_shutdown();
   test_session_summarize_context_rpc();

@@ -1083,6 +1083,10 @@ void RpcDispatcher::register_methods() {
                   [this](const auto& p) { return session_generate_title(p); });
   register_method("session.translate_text",
                   [this](const auto& p) { return session_translate_text(p); });
+  register_method("session.paraphrase_text",
+                  [this](const auto& p) { return session_paraphrase_text(p); });
+  register_method("session.proofread_text",
+                  [this](const auto& p) { return session_proofread_text(p); });
   register_method("session.summarize_context",
                   [this](const auto& p) { return session_summarize_context(p); });
   register_method("session.plan", [this](const auto& p) {
@@ -2159,6 +2163,69 @@ nlohmann::json RpcDispatcher::session_translate_text(
           {"translation_id", translation_id},
           {"sessionId", session_id},
           {"targetLanguage", target}};
+}
+
+nlohmann::json RpcDispatcher::session_paraphrase_text(
+    const nlohmann::json& params) {
+  if (agent_ == nullptr) {
+    fail(ErrorCode::Unsupported, "agent runtime is not configured");
+  }
+  const std::string text = require_string(params, "text");
+  std::string target = param_string(params, "targetLanguage");
+  if (target.empty()) {
+    target = param_string(params, "locale");
+  }
+  const SessionTitleOptions options = text_llm_options(params);
+  const std::string session_id = session_id_param(params);
+  std::string error;
+  const std::string paraphrase_id = agent_->paraphrase_text_async(
+      text, target, options,
+      [this, session_id](const std::string& type, nlohmann::json event_params) {
+        if (!session_id.empty() && !event_params.contains("sessionId")) {
+          event_params["sessionId"] = session_id;
+        }
+        emit_event(type, std::move(event_params));
+      },
+      &error);
+  if (paraphrase_id.empty()) {
+    fail(ErrorCode::ApplicationError,
+         error.empty() ? "failed to start paraphrase" : error);
+  }
+  return {{"ok", true},
+          {"status", "pending"},
+          {"paraphraseId", paraphrase_id},
+          {"paraphrase_id", paraphrase_id},
+          {"sessionId", session_id},
+          {"targetLanguage", target}};
+}
+
+nlohmann::json RpcDispatcher::session_proofread_text(
+    const nlohmann::json& params) {
+  if (agent_ == nullptr) {
+    fail(ErrorCode::Unsupported, "agent runtime is not configured");
+  }
+  const std::string text = require_string(params, "text");
+  const SessionTitleOptions options = text_llm_options(params);
+  const std::string session_id = session_id_param(params);
+  std::string error;
+  const std::string proofread_id = agent_->proofread_text_async(
+      text, options,
+      [this, session_id](const std::string& type, nlohmann::json event_params) {
+        if (!session_id.empty() && !event_params.contains("sessionId")) {
+          event_params["sessionId"] = session_id;
+        }
+        emit_event(type, std::move(event_params));
+      },
+      &error);
+  if (proofread_id.empty()) {
+    fail(ErrorCode::ApplicationError,
+         error.empty() ? "failed to start prompt proofreading" : error);
+  }
+  return {{"ok", true},
+          {"status", "pending"},
+          {"proofreadId", proofread_id},
+          {"proofread_id", proofread_id},
+          {"sessionId", session_id}};
 }
 
 nlohmann::json RpcDispatcher::session_generate_title(

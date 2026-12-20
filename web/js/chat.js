@@ -180,6 +180,7 @@ export class ChatView {
     modelLabel = null,
     hideRepeatedHeaders = false,
     onTranslateMessage = null,
+    onParaphraseMessage = null,
   } = {}) {
     this.timeline = timeline;
     this.onBranch = onBranch;
@@ -197,6 +198,7 @@ export class ChatView {
     this.modelLabel = modelLabel;
     this.hideRepeatedHeaders = Boolean(hideRepeatedHeaders);
     this.onTranslateMessage = onTranslateMessage;
+    this.onParaphraseMessage = onParaphraseMessage;
     this.translatableTextByArticle = new WeakMap();
     this.sessionId = "";
     this.header = null;
@@ -271,7 +273,12 @@ export class ChatView {
     }
     const translateButton = event.target.closest("button[data-translate]");
     if (translateButton) {
-      this.translateMessageArticle(translateButton);
+      this.transformMessageArticle(translateButton, "translate");
+      return;
+    }
+    const paraphraseButton = event.target.closest("button[data-paraphrase]");
+    if (paraphraseButton) {
+      this.transformMessageArticle(paraphraseButton, "paraphrase");
       return;
     }
     const copyMessage = event.target.closest("button[data-copy-message]");
@@ -286,40 +293,75 @@ export class ChatView {
     }
   }
 
-  async translateMessageArticle(button) {
-    if (!button || button.disabled || !this.onTranslateMessage) return;
+  async transformMessageArticle(button, kind = "translate") {
+    const paraphrase = kind === "paraphrase";
+    const handler = paraphrase
+      ? this.onParaphraseMessage
+      : this.onTranslateMessage;
+    if (!button || button.disabled || !handler) return;
     const article = button.closest("article.message");
     if (!article) return;
     const text = String(this.translatableTextByArticle.get(article) || "").trim();
     if (!text) return;
+    const labels = paraphrase
+      ? {
+          busy: t("chat.paraphrasing", "Paraphrasing…"),
+          empty: t(
+            "chat.paraphrase.empty",
+            "The LLM returned an empty paraphrase",
+          ),
+          done: t(
+            "chat.paraphrase.done",
+            "Paraphrase appended to the message box",
+          ),
+          blockClass: "message-paraphrase",
+          blockLabel: t("chat.paraphrase.label", "Paraphrase"),
+        }
+      : {
+          busy: t("chat.translating", "Translating…"),
+          empty: t(
+            "chat.translation.empty",
+            "The LLM returned an empty translation",
+          ),
+          done: t(
+            "chat.translation.done",
+            "Translation appended to the message box",
+          ),
+          blockClass: "message-translation",
+          blockLabel: "",
+        };
     button.disabled = true;
     const originalLabel = button.textContent;
-    button.textContent = t("chat.translating", "Translating…");
+    button.textContent = labels.busy;
     try {
-      const translation = String(
-        (await this.onTranslateMessage({ text, article })) || "",
-      ).trim();
-      if (!translation) {
-        throw new Error(
-          t("chat.translation.empty", "The LLM returned an empty translation"),
-        );
+      const result = String((await handler({ text, article })) || "").trim();
+      if (!result) {
+        throw new Error(labels.empty);
       }
       // History messages keep a .message-body wrapper; live streamed replies
       // append the markdown stream body directly to the article.
       const body = article.querySelector(":scope > .message-body") || article;
-      let block = body.querySelector(":scope > .message-translation");
+      let block = body.querySelector(`:scope > .${labels.blockClass}`);
       if (!block) {
-        block = h("div", { class: "message-translation" });
+        block = h("div", { class: `message-translation ${labels.blockClass}` });
         body.append(block);
       }
       block.replaceChildren(
+        ...(labels.blockLabel
+          ? [
+              h("div", {
+                class: "message-transform-label",
+                text: labels.blockLabel,
+              }),
+            ]
+          : []),
         h("div", {
           class: "md reply-body",
-          html: renderMarkdown(translation),
+          html: renderMarkdown(result),
         }),
       );
       block.scrollIntoView?.({ block: "nearest" });
-      showToast(t("chat.translation.done", "Translation appended"));
+      showToast(labels.done);
     } catch (error) {
       showToast(error?.message || String(error), { kind: "error" });
     } finally {
@@ -1132,6 +1174,18 @@ export class ChatView {
                 text: t("chat.action.translate", "Translate"),
               })
             : null,
+          translatableText
+            ? h("button", {
+                type: "button",
+                class: "tiny",
+                "data-paraphrase": "",
+                title: t(
+                  "chat.action.paraphrase.title",
+                  "Translate and paraphrase this LLM reply to make it easier to understand and append it to the same box",
+                ),
+                text: t("chat.action.paraphrase", "Paraphrase"),
+              })
+            : null,
           model.id
             ? h("button", {
                 type: "button",
@@ -1775,6 +1829,18 @@ export class ChatView {
                   "Translate this message with the LLM and append it to the same box",
                 ),
                 text: t("chat.action.translate", "Translate"),
+              })
+            : null,
+          streamedText
+            ? h("button", {
+                type: "button",
+                class: "tiny",
+                "data-paraphrase": "",
+                title: t(
+                  "chat.action.paraphrase.title",
+                  "Translate and paraphrase this LLM reply to make it easier to understand and append it to the same box",
+                ),
+                text: t("chat.action.paraphrase", "Paraphrase"),
               })
             : null,
           h("button", {
