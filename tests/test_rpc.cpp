@@ -23,6 +23,7 @@
 #include "core/exec/process.h"
 #include "core/harness/harness_registry.h"
 #include "core/llm/provider.h"
+#include "core/rpc/pty_host.h"
 #include "core/rpc/rpc_agent.h"
 #include "core/rpc/rpc_catalog.h"
 #include "core/rpc/rpc_dispatcher.h"
@@ -3976,6 +3977,138 @@ void test_agent_background_run() {
         methods.end());
 }
 
+class FakePtyHost final : public rpc::IPtyHost {
+ public:
+  explicit FakePtyHost(int start_delay_ms = 0, bool fail_start = false)
+      : start_delay_ms_(start_delay_ms), fail_start_(fail_start) {}
+
+  bool start(const rpc::PtyLaunchOptions& options,
+             std::string* error) override {
+    if (start_delay_ms_ > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(start_delay_ms_));
+    }
+    if (fail_start_) {
+      if (error != nullptr) {
+        *error = "simulated start failure";
+      }
+      return false;
+    }
+    columns_ = options.size.columns;
+    rows_ = options.size.rows;
+    running_ = true;
+    std::lock_guard<std::mutex> lock(mutex_);
+    events_.push_back({rpc::PtyEventType::Output, "hello\r\n", -1});
+    return true;
+  }
+
+  bool write(std::string_view data) override {
+    if (!running_) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    events_.push_back({rpc::PtyEventType::Output, std::string(data), -1});
+    return true;
+  }
+
+  bool resize(rpc::PtySize size) override {
+    if (!running_) return false;
+    columns_ = size.columns;
+    rows_ = size.rows;
+    return true;
+  }
+
+  bool kill(int exit_code) override {
+    running_ = false;
+    exit_code_ = exit_code;
+    return true;
+  }
+
+  bool running() const override { return running_; }
+  int exit_code() const override { return exit_code_; }
+
+  std::optional<rpc::PtyEvent> poll(int timeout_ms) override {
+    (void)timeout_ms;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (events_.empty()) {
+      return std::nullopt;
+    }
+    auto ev = std::move(events_.front());
+    events_.pop_front();
+    return ev;
+  }
+
+  void attach() override { attached_ = true; }
+  void detach() override { attached_ = false; }
+  bool attached() const override { return attached_; }
+
+  rpc::PtyScreen snapshot() const override {
+    rpc::PtyScreen screen;
+    screen.columns = columns_;
+    screen.rows = rows_;
+    return screen;
+  }
+
+ private:
+  int start_delay_ms_ = 0;
+  bool fail_start_ = false;
+  std::atomic<bool> running_{false};
+  std::atomic<int> exit_code_{-1};
+  std::atomic<bool> attached_{false};
+  int columns_ = 80;
+  int rows_ = 24;
+  std::mutex mutex_;
+  std::deque<rpc::PtyEvent> events_;
+};
+
+void test_pty_spawn_and_tabs_rpc() {
+  Workspace ws = make_workspace("pty-tabs");
+  auto disp_options = dispatcher_options(ws);
+  rpc::RpcDispatcher dispatcher(std::move(disp_options));
+  dispatcher.set_pty_host_factory(
+      [] { return std::make_unique<FakePtyHost>(60, false); });
+  RpcClient client(dispatcher);
+
+  // Concurrent spawn + list while the background poll thread runs every 20ms.
+  std::atomic<bool> list_failed{false};
+  std::thread lister([&] {
+    for (int i = 0; i < 10; ++i) {
+      const json resp = dispatcher.handle_line(
+          R"({"jsonrpc":"2.0","id":999,"method":"pty.list","params":{}})")
+          .value();
+      if (resp.contains("error")) {
+        list_failed = true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  });
+
+  const json first = result_of(client.call("pty.spawn", {{"cols", 80}, {"rows", 24}}));
+  const std::string pty1 = first.at("ptyId").get<std::string>();
+  CHECK(!pty1.empty());
+
+  const json second = result_of(client.call("pty.spawn", {{"cols", 80}, {"rows", 24}}));
+  const std::string pty2 = second.at("ptyId").get<std::string>();
+  CHECK(!pty2.empty());
+  CHECK(pty1 != pty2);
+
+  lister.join();
+  CHECK(!list_failed.load());
+
+  const json listed = result_of(client.call("pty.list"));
+  CHECK(listed.at("available").get<bool>());
+  CHECK_EQ(listed.at("ptys").size(), 2u);
+
+  const json attached1 = result_of(client.call("pty.attach", {{"ptyId", pty1}}));
+  CHECK(attached1.at("attached").get<bool>());
+  result_of(client.call("pty.detach", {{"ptyId", pty1}}));
+
+  const json attached2 = result_of(client.call("pty.attach", {{"ptyId", pty2}}));
+  CHECK(attached2.at("attached").get<bool>());
+
+  result_of(client.call("pty.kill", {{"ptyId", pty1}}));
+  result_of(client.call("pty.kill", {{"ptyId", pty2}}));
+  const json after_kill = result_of(client.call("pty.list"));
+  CHECK_EQ(after_kill.at("ptys").size(), 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -4027,6 +4160,7 @@ int main() {
   test_topic_shift_rpc();
   test_session_command_run_rpc();
   test_session_command_approval_rpc();
+  test_pty_spawn_and_tabs_rpc();
 
   const int failures = kantoku_test::failures();
   if (failures != 0) {

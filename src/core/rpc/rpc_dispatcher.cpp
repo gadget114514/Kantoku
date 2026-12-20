@@ -341,29 +341,33 @@ class RpcPtyService {
           continue;
         }
         // Keep exited entries only if we have room; otherwise prune them.
-        if (entries_.size() >= kMaxPtysPerWorkspace) {
+        if (entries_.size() + pending_spawns_ >= kMaxPtysPerWorkspace) {
           stale.push_back(it->second);
           it = entries_.erase(it);
         } else {
           ++it;
         }
       }
-      if (entries_.size() >= kMaxPtysPerWorkspace) {
+      if (entries_.size() + pending_spawns_ >= kMaxPtysPerWorkspace) {
         if (error != nullptr) {
           *error = "maximum number of PTYs per workspace reached";
         }
         return {};
       }
       reserved_id = "pty-" + std::to_string(++next_id_);
-      entries_[reserved_id] = nullptr;
+      ++pending_spawns_;
     }
     stale.clear();
 
+    bool reservation_active = true;
     const auto release_reservation = [&]() {
+      if (!reservation_active) {
+        return;
+      }
+      reservation_active = false;
       std::lock_guard<std::mutex> lock(mutex_);
-      auto it = entries_.find(reserved_id);
-      if (it != entries_.end() && !it->second) {
-        entries_.erase(it);
+      if (pending_spawns_ > 0) {
+        --pending_spawns_;
       }
     };
 
@@ -407,6 +411,10 @@ class RpcPtyService {
     entry->host = std::move(host);
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      if (reservation_active && pending_spawns_ > 0) {
+        --pending_spawns_;
+        reservation_active = false;
+      }
       entries_[reserved_id] = entry;
     }
     wakeup_.notify_all();
@@ -519,7 +527,7 @@ class RpcPtyService {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       const auto it = entries_.find(id);
-      if (it == entries_.end()) {
+      if (it == entries_.end() || !it->second) {
         if (error != nullptr) {
           *error = "PTY not found: " + id;
         }
@@ -748,6 +756,7 @@ class RpcPtyService {
   mutable std::mutex mutex_;
   std::condition_variable wakeup_;
   std::map<std::string, std::shared_ptr<Entry>> entries_;
+  std::size_t pending_spawns_ = 0;
   unsigned long long next_id_ = 0;
   bool stop_ = false;
   std::thread thread_;
