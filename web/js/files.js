@@ -43,6 +43,59 @@ export function createFilesPanel(
 
   const errorText = (error) => error?.message || String(error || "");
 
+  async function revealPath(path) {
+    try {
+      const result = await call("gui.fs.reveal", { path });
+      if (!result?.ok) {
+        showToast(
+          result?.error || t("files.revealFailed", "Failed to open file manager"),
+          { kind: "error" },
+        );
+      }
+    } catch (error) {
+      showToast(errorText(error), { kind: "error" });
+    }
+  }
+
+  async function copyPath(path) {
+    const copied = await copyText(path);
+    showToast(
+      copied
+        ? t("files.pathCopied", "Path copied")
+        : t("files.copyPathFailed", "Failed to copy path"),
+      { kind: copied ? "info" : "error" },
+    );
+  }
+
+  container.addEventListener("contextmenu", (event) => {
+    if (event.target.closest?.(".file-row")) return;
+    if (!workspace) return;
+    event.preventDefault();
+    const point = {
+      getBoundingClientRect: () => ({
+        left: event.clientX,
+        right: event.clientX,
+        top: event.clientY,
+        bottom: event.clientY,
+      }),
+      contains: () => false,
+      focus: () => {},
+    };
+    openMenu(point, [
+      { heading: basename(workspace) || workspace },
+      {
+        label: t("files.menu.reveal", "Show in Explorer"),
+        icon: "📂",
+        onSelect: () => revealPath(workspace),
+      },
+      {
+        label: t("files.menu.copyPath", "Copy path"),
+        icon: "⧉",
+        onSelect: () => copyPath(workspace),
+      },
+    ]);
+  });
+
   async function loadDirectory(path, { force = false } = {}) {
     if (!path || (!force && children.has(path))) return;
     if (loading.has(path)) return;
@@ -139,32 +192,12 @@ export function createFilesPanel(
         {
           label: t("files.menu.reveal", "Show in Explorer"),
           icon: "📂",
-          onSelect: async () => {
-            try {
-              const result = await call("gui.fs.reveal", { path });
-              if (!result?.ok) {
-                showToast(
-                  result?.error || t("files.revealFailed", "Failed to open file manager"),
-                  { kind: "error" },
-                );
-              }
-            } catch (error) {
-              showToast(errorText(error), { kind: "error" });
-            }
-          },
+          onSelect: () => revealPath(path),
         },
         {
           label: t("files.menu.copyPath", "Copy path"),
           icon: "⧉",
-          onSelect: async () => {
-            const copied = await copyText(path);
-            showToast(
-              copied
-                ? t("files.pathCopied", "Path copied")
-                : t("files.copyPathFailed", "Failed to copy path"),
-              { kind: copied ? "info" : "error" },
-            );
-          },
+          onSelect: () => copyPath(path),
         },
       ]);
     });

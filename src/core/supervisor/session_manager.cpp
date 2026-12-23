@@ -750,6 +750,9 @@ SessionManageResult SessionManager::create(
   if (!request.harness.empty()) {
     created.header().harness = request.harness;
   }
+  if (parent != nullptr) {
+    created.header().parentSessionId = parent->id;
+  }
 
   std::string worktree_skip_reason;
   if (request.use_worktree && process_runner_ != nullptr) {
@@ -898,6 +901,14 @@ SessionManageResult SessionManager::fork(
     result.error = "source session not found: " + source_id;
     return result;
   }
+  std::string reload_error;
+  if (!reload_session_from_disk(source_id, &reload_error)) {
+    result.ok = false;
+    result.error_class = "session_load_failed";
+    result.error = reload_error.empty() ? "failed to reload source session"
+                                        : reload_error;
+    return result;
+  }
   const int new_depth = source->depth + 1;
   if (new_depth > options_.max_parent_depth) {
     result.ok = false;
@@ -909,10 +920,55 @@ SessionManageResult SessionManager::fork(
     return result;
   }
 
-  session::Session forked =
-      sessions_.at(source_id).fork_branch(sessions_.at(source_id).active_leaf());
+  const session::Session& source_session = sessions_.at(source_id);
+  const std::string target_leaf = request.entry_id.empty()
+                                      ? source_session.active_leaf()
+                                      : request.entry_id;
+  if (!target_leaf.empty() && source_session.find(target_leaf) == nullptr) {
+    result.ok = false;
+    result.error_class = "entry_not_found";
+    result.error = "fork entry not found: " + target_leaf;
+    result.next_actions = {"pass a valid entryId"};
+    return result;
+  }
+  session::Session forked = source_session.fork_branch(target_leaf);
   const std::string new_id = forked.header().id;
   forked.set_path(session::make_session_path(options_.data_dir, new_id));
+  if (!request.harness.empty()) {
+    forked.header().harness = request.harness;
+  }
+  if (forked.header().cwd.empty() && !options_.workspace.empty()) {
+    forked.header().cwd = platform::path_to_utf8(options_.workspace);
+  }
+
+  std::string worktree_skip_reason;
+  if (request.use_worktree && process_runner_ != nullptr) {
+    std::filesystem::path source_path =
+        platform::path_from_utf8(forked.header().cwd);
+    if (source_path.is_relative()) {
+      source_path = options_.workspace / source_path;
+    }
+    source_path = source_path.lexically_normal();
+    std::string worktree_error;
+    auto worktree = git::create_worktree(new_id, source_path,
+                                         *process_runner_, &worktree_error);
+    if (worktree.has_value()) {
+      forked.header().cwd = worktree->worktree_path;
+      forked.header().worktree = std::move(worktree);
+    } else if (worktree_error.rfind("not a git repository", 0) == 0) {
+      worktree_skip_reason = worktree_error;
+    } else {
+      result.ok = false;
+      result.error_class = "worktree_create_failed";
+      result.error = worktree_error.empty()
+                         ? "failed to create git worktree"
+                         : worktree_error;
+      result.next_actions = {
+          "verify git is installed and the repository has an initial commit",
+          "retry with useWorktree=false to use the folder directly"};
+      return result;
+    }
+  }
 
   SessionNodeInfo info;
   info.id = new_id;
@@ -924,6 +980,7 @@ SessionManageResult SessionManager::fork(
   info.task_ids = request.task_ids;
   info.depth = new_depth;
   info.path = forked.path().string();
+  forked.header().title = info.purpose;
 
   for (const auto& task_id : request.task_ids) {
     forked.append_task_link("attach", task_id);
@@ -934,6 +991,15 @@ SessionManageResult SessionManager::fork(
 
   std::string error;
   if (!forked.save(&error)) {
+    if (forked.header().worktree.has_value() && process_runner_ != nullptr) {
+      bool ignored_branch_deleted = false;
+      bool ignored_auto_committed = false;
+      git::detach_worktree(*forked.header().worktree, *process_runner_,
+                           "discard", "", &ignored_branch_deleted,
+                           &ignored_auto_committed, nullptr);
+    }
+    std::error_code remove_error;
+    std::filesystem::remove(forked.path(), remove_error);
     result.ok = false;
     result.error_class = "session_write_failed";
     result.error = error;
@@ -955,8 +1021,20 @@ SessionManageResult SessionManager::fork(
   result.session_id = info.id;
   result.data = {{"sessionId", info.id},
                  {"parentSessionId", source_id},
-                 {"depth", info.depth}};
-  record_audit("fork", actor, request.purpose, info.id, result.data);
+                 {"depth", info.depth},
+                 {"purpose", info.purpose},
+                 {"entryId", target_leaf},
+                 {"cwd", sessions_.at(info.id).header().cwd}};
+  if (sessions_.at(info.id).header().worktree.has_value()) {
+    result.data["worktree"] =
+        sessions_.at(info.id).header().worktree->to_json();
+  } else {
+    result.data["worktree"] = nullptr;
+  }
+  if (!worktree_skip_reason.empty()) {
+    result.data["worktreeSkipped"] = worktree_skip_reason;
+  }
+  record_audit("fork", actor, info.purpose, info.id, result.data);
   return result;
 }
 
@@ -972,6 +1050,15 @@ SessionManageResult SessionManager::branch(
     result.error = "session not found: " + target_id;
     return result;
   }
+  std::string reload_error;
+  if (!reload_session_from_disk(target_id, &reload_error)) {
+    result.ok = false;
+    result.error_class = "session_load_failed";
+    result.error = reload_error.empty() ? "failed to reload session"
+                                        : reload_error;
+    return result;
+  }
+  it = sessions_.find(target_id);
   if (request.entry_id.empty() || it->second.find(request.entry_id) == nullptr) {
     result.ok = false;
     result.error_class = "entry_not_found";
@@ -988,7 +1075,10 @@ SessionManageResult SessionManager::branch(
     return result;
   }
   result.session_id = target_id;
-  result.data = {{"activeLeaf", request.entry_id}};
+  result.data = {{"activeLeaf", it->second.active_leaf()},
+                 {"leafCount", it->second.leaves().size()},
+                 {"branchEntries",
+                  it->second.path_to(it->second.active_leaf()).size()}};
   record_audit("branch", actor, request.entry_id, target_id, result.data);
   return result;
 }

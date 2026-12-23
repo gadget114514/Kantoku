@@ -203,6 +203,7 @@ class RpcDispatcher {
   nlohmann::json session_get(const nlohmann::json& params);
   nlohmann::json session_use(const nlohmann::json& params);
   nlohmann::json session_read(const nlohmann::json& params);
+  nlohmann::json session_tree(const nlohmann::json& params);
   nlohmann::json session_command_run(const nlohmann::json& params);
   nlohmann::json session_command_decide(const nlohmann::json& params);
   void ensure_command_allowlist_loaded_locked();

@@ -8,6 +8,7 @@
 import { h } from "./dom.js";
 import { codePointLength, sliceCodePoints } from "./format.js";
 import { t } from "./i18n.js";
+import { sessionStatusKind, statusSymbolFor } from "./session-tree.js";
 
 function nodeStatusLabel(status) {
   const key = String(status || "idle");
@@ -58,29 +59,41 @@ export function parseGraphEndpoint(value) {
   return { session: text, direction: "", port: "", select: [] };
 }
 
+function toIdSet(value) {
+  if (value instanceof Set) return value;
+  if (Array.isArray(value)) return new Set(value.map((item) => String(item || "")).filter(Boolean));
+  return new Set();
+}
+
+function toBackgroundCountMap(value) {
+  const counts = new Map();
+  const add = (id, amount) => {
+    const key = String(id || "");
+    const num = Number(amount) || 0;
+    if (!key || num <= 0) return;
+    counts.set(key, (counts.get(key) || 0) + num);
+  };
+  if (value instanceof Map) {
+    for (const [id, count] of value.entries()) add(id, count);
+  } else if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === "string") add(item, 1);
+      else if (item && typeof item === "object") {
+        add(item.sessionId ?? item.id ?? "", item.count ?? 1);
+      }
+    }
+  } else if (value && typeof value === "object") {
+    for (const [id, count] of Object.entries(value)) add(id, count);
+  }
+  return counts;
+}
+
 function statusKind(node) {
-  if (node.attention) return "attention";
-  if (node.unread) return "unread";
-  const status = String(node.status || "idle");
-  if (status === "active") return "running";
-  if (status === "archived") return "archived";
-  if (status === "dormant") return "dormant";
-  return "idle";
+  return sessionStatusKind(node);
 }
 
 function statusSymbol(kind) {
-  switch (kind) {
-    case "attention":
-      return "!";
-    case "unread":
-      return "*";
-    case "running":
-      return "●";
-    case "idle":
-      return "○";
-    default:
-      return "";
-  }
+  return statusSymbolFor(kind);
 }
 
 export function latestOutput(node) {
@@ -127,7 +140,13 @@ export function layoutSessionGraph({
   projects = [],
   projectFilter = "",
   positions = null,
+  runningSessionIds = [],
+  approvalSessionIds = [],
+  backgroundRunCounts = null,
 } = {}) {
+  const runningSet = toIdSet(runningSessionIds);
+  const approvalSet = toIdSet(approvalSessionIds);
+  const bgCounts = toBackgroundCountMap(backgroundRunCounts);
   const byId = new Map();
   const normalized = nodes.map((raw) => {
     const id = String(raw.sessionId || "");
@@ -138,7 +157,10 @@ export function layoutSessionGraph({
       parentId: String(raw.parentSessionId || ""),
       status: String(raw.status || "idle"),
       attention: Boolean(raw.attention),
+      approval: Boolean(raw.approval) || approvalSet.has(id),
+      running: Boolean(raw.running) || runningSet.has(id),
       unread: Boolean(raw.unread),
+      backgroundCount: bgCounts.get(id) || Number(raw.backgroundCount) || 0,
       pinned: Boolean(raw.pinned),
       pinOrder: Number(raw.pinOrder) || 0,
       outputVersion: Number(raw.outputVersion) || 0,
@@ -957,8 +979,23 @@ export class GraphView {
     this.projectFilter = "";
   }
 
-  render({ nodes = [], edges = [], projects = [], activeSessionId = "" } = {}) {
-    this.data = { nodes, edges, projects };
+  render({
+    nodes = [],
+    edges = [],
+    projects = [],
+    activeSessionId = "",
+    runningSessionIds = [],
+    approvalSessionIds = [],
+    backgroundRunCounts = null,
+  } = {}) {
+    this.data = {
+      nodes,
+      edges,
+      projects,
+      runningSessionIds,
+      approvalSessionIds,
+      backgroundRunCounts,
+    };
     this.positions = {};
     for (const raw of nodes || []) {
       const id = String(raw?.sessionId || "");
@@ -1165,6 +1202,10 @@ export class GraphView {
     }
 
     for (const node of group.nodes) {
+      const topRightOffset =
+        (node.pinned ? 14 : 0) + (node.portContents?.hasAny ? 14 : 0);
+      const bgLabel =
+        node.backgroundCount > 0 ? `⤵${node.backgroundCount}` : "";
       const element = svg(
         "g",
         {
@@ -1173,7 +1214,7 @@ export class GraphView {
           tabindex: "0",
           role: "button",
           "data-session-id": node.id,
-          "aria-label": `${node.title} (${nodeStatusLabel(node.status)})`,
+          "aria-label": `${node.title} (${nodeStatusLabel(node.kind)})`,
         },
         svg("rect", { class: "graph-node-box", width: NODE_WIDTH, height: NODE_HEIGHT, rx: 7 }),
         svg("text", { class: "graph-node-symbol", x: 10, y: 18 }, node.symbol),
@@ -1187,10 +1228,10 @@ export class GraphView {
         svg(
           "text",
           { class: "graph-node-meta", x: 10, y: 33 },
-          `${nodeStatusLabel(node.status)}${
-            node.attention
+          `${nodeStatusLabel(node.kind)}${
+            node.kind !== "attention" && node.attention
               ? t("graph.meta.attention", " · attention")
-              : node.unread
+              : node.kind !== "unread" && node.unread
                 ? t("graph.meta.unread", " · unread")
                 : ""
           }`,
@@ -1203,6 +1244,27 @@ export class GraphView {
             String(node.output.version),
           ),
         ),
+        bgLabel
+          ? svg(
+              "text",
+              {
+                class: "graph-node-bg",
+                x: NODE_WIDTH - 12 - topRightOffset,
+                y: 15,
+                "text-anchor": "end",
+                "data-background-count": String(node.backgroundCount),
+              },
+              bgLabel,
+              svg(
+                "title",
+                {},
+                t(
+                  "sessions.session.backgroundCount.title",
+                  "{count} background task(s) running",
+                ).replace("{count}", String(node.backgroundCount)),
+              ),
+            )
+          : null,
         node.portContents?.hasAny
           ? svg(
               "text",

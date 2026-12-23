@@ -55,17 +55,23 @@ function decorate(node, depth, collapsedSessions) {
   let approval = Boolean(node.approval);
   let running = Boolean(node.running);
   let unread = Boolean(node.unread);
+  let subtreeBackgroundCount = Number(node.backgroundCount) || 0;
+  let descendantCount = 0;
   for (const child of node.children) {
     decorate(child, depth + 1, collapsedSessions);
     attention = attention || child.subtreeAttention;
     approval = approval || child.subtreeApproval;
     running = running || child.subtreeRunning;
     unread = unread || child.subtreeUnread;
+    subtreeBackgroundCount += Number(child.subtreeBackgroundCount) || 0;
+    descendantCount += 1 + (Number(child.descendantCount) || 0);
   }
   node.subtreeAttention = attention;
   node.subtreeApproval = approval;
   node.subtreeRunning = running;
   node.subtreeUnread = unread;
+  node.subtreeBackgroundCount = subtreeBackgroundCount;
+  node.descendantCount = descendantCount;
   node.collapsed = collapsedSessions.has(node.id);
   const base = sessionStatusKind({
     ...node,
@@ -103,12 +109,41 @@ export function buildSessionTree({
   runningSessionIds = [],
   approvalSessionIds = [],
   unreadSessionIds = [],
+  backgroundRunCounts = null,
 } = {}) {
   const collapsedProjectSet = toSet(collapsedProjects);
   const collapsedSessionSet = toSet(collapsedSessions);
   const runningSet = toSet(runningSessionIds);
   const approvalSet = toSet(approvalSessionIds);
   const unreadSet = toSet(unreadSessionIds);
+  const backgroundCounts = new Map();
+  const addBackgroundCount = (sessionId, count) => {
+    const id = String(sessionId || "");
+    const amount = Number(count) || 0;
+    if (!id || amount <= 0) return;
+    backgroundCounts.set(id, (backgroundCounts.get(id) || 0) + amount);
+  };
+  if (backgroundRunCounts instanceof Map) {
+    for (const [sessionId, count] of backgroundRunCounts.entries()) {
+      if (Number(count) > 1) addBackgroundCount(sessionId, count);
+      else if (Number(count) === 1) addBackgroundCount(sessionId, 1);
+      else if (count && typeof count === "object") {
+        addBackgroundCount(sessionId, count.count ?? 1);
+      }
+    }
+  } else if (Array.isArray(backgroundRunCounts)) {
+    for (const item of backgroundRunCounts) {
+      if (typeof item === "string") {
+        addBackgroundCount(item, 1);
+      } else if (item && typeof item === "object") {
+        addBackgroundCount(item.sessionId, item.count ?? 1);
+      }
+    }
+  } else if (backgroundRunCounts && typeof backgroundRunCounts === "object") {
+    for (const [sessionId, count] of Object.entries(backgroundRunCounts)) {
+      addBackgroundCount(sessionId, count);
+    }
+  }
   const tasksById = new Map(tasks.map((task) => [task.id, task]));
   const graphById = new Map(graphNodes.map((node) => [node.sessionId, node]));
 
@@ -128,6 +163,7 @@ export function buildSessionTree({
       attention: Boolean(item.attention ?? node.attention),
       approval: approvalSet.has(item.sessionId),
       running: runningSet.has(item.sessionId),
+      backgroundCount: backgroundCounts.get(String(item.sessionId || "")) || 0,
       unread:
         item.sessionId !== activeSessionId &&
         (Boolean(item.unread ?? outputVersion > lastSeen) ||
@@ -244,4 +280,25 @@ export function flattenVisibleSessionTree(groups) {
     group.sessions.forEach(walk);
   }
   return rows;
+}
+
+// Returns true when moving `sourceId` under `targetParentId` is structurally
+// valid (not self and does not create a cycle).
+export function canReparentSessionInTree(byId, sourceId, targetParentId) {
+  const src = String(sourceId || "");
+  const dst = String(targetParentId || "");
+  if (!src || !dst || src === dst) return false;
+  if (!byId) return true;
+  const get = (id) => (byId instanceof Map ? byId.get(id) : byId[id]);
+  const visited = new Set();
+  let current = dst;
+  while (current && !visited.has(current)) {
+    visited.add(current);
+    const entry = get(current);
+    const parentId = String(entry?.parentId ?? entry?.parentSessionId ?? "");
+    if (!parentId) return true;
+    if (parentId === src) return false;
+    current = parentId;
+  }
+  return true;
 }

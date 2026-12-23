@@ -4,6 +4,7 @@
 import { h } from "./dom.js";
 import { relativeTime } from "./format.js";
 import { t } from "./i18n.js";
+import { canReparentSessionInTree } from "./session-tree.js";
 
 let draggingSessionId = null;
 let draggingSession = null;
@@ -50,6 +51,7 @@ export class SessionsView {
     tree,
     { activeSessionId = "", runningSessionId = "", runningSessionIds = null } = {},
   ) {
+    this.byId = tree?.byId || null;
     this.container.replaceChildren();
     if (!tree || tree.groups.length === 0) {
       this.container.append(
@@ -76,8 +78,8 @@ export class SessionsView {
 
   clearDropTargets() {
     this.container
-      .querySelectorAll(".drop-target, .pin-drop")
-      .forEach((node) => node.classList.remove("drop-target", "pin-drop"));
+      .querySelectorAll(".drop-target, .pin-drop, .drop-invalid")
+      .forEach((node) => node.classList.remove("drop-target", "pin-drop", "drop-invalid"));
   }
 
   renderGroup(group, activeSessionId, runningSessionIds = new Set()) {
@@ -274,17 +276,21 @@ export class SessionsView {
       runningSessionIds instanceof Set
         ? runningSessionIds.has(session.id)
         : runningSessionIds === session.id;
-    const row = h("div", {
-      class: `session-row${session.id === activeSessionId ? " active" : ""}`,
+    const clampedDepth = Math.min(session.depth, 12);
+    const rowAttrs = {
+      class: `session-row${session.id === activeSessionId ? " active" : ""}${clampedDepth > 0 ? " is-child" : ""}`,
       draggable: "true",
       tabindex: "0",
       role: "treeitem",
-      dataset: { sessionId: session.id },
+      dataset: { sessionId: session.id, depth: String(clampedDepth) },
       "aria-level": String(session.depth + 1),
-      "aria-expanded": String(!session.collapsed),
       title: `${session.title}\n${session.id}`,
-    });
-    row.style.setProperty("--depth", String(Math.min(session.depth, 12)));
+    };
+    if (session.childCount > 0) {
+      rowAttrs["aria-expanded"] = String(!session.collapsed);
+    }
+    const row = h("div", rowAttrs);
+    row.style.setProperty("--depth", String(clampedDepth));
 
     const caret = session.childCount
       ? h("button", {
@@ -316,6 +322,37 @@ export class SessionsView {
         ? t("sessions.session.agentRunning", "Agent is running in this session")
         : sessionStatusTitle(session, statusKind);
 
+    const backgroundCount = Number(session.backgroundCount) || 0;
+    const subtreeBackgroundCount = Number(session.subtreeBackgroundCount) || 0;
+    const visibleBackgroundCount =
+      backgroundCount > 0
+        ? backgroundCount
+        : session.collapsed && subtreeBackgroundCount > 0
+          ? subtreeBackgroundCount
+          : 0;
+    const backgroundCountTitle = t(
+      "sessions.session.backgroundCount.title",
+      "{count} background task(s) running",
+    ).replace("{count}", String(visibleBackgroundCount));
+    const hiddenDescendants =
+      session.childCount > 0 && session.collapsed
+        ? Number(session.descendantCount) || session.childCount
+        : 0;
+    const collapsedChildTone =
+      session.subtreeApproval || session.subtreeAttention
+        ? "attention"
+        : session.subtreeRunning
+          ? "running"
+          : session.subtreeUnread
+            ? "unread"
+            : "";
+    const collapsedChildTitle =
+      hiddenDescendants > 0
+        ? t(
+            "sessions.session.collapsedChildren.title",
+            "{count} collapsed child session(s)",
+          ).replace("{count}", String(hiddenDescendants))
+        : "";
     const rowItems = [
       caret,
       h("span", {
@@ -325,6 +362,22 @@ export class SessionsView {
         "aria-label": statusTitle,
       }),
       h("span", { class: "session-title", text: session.title }),
+      hiddenDescendants > 0
+        ? h("span", {
+            class: `chip tiny-chip child-count-chip${collapsedChildTone ? ` ${collapsedChildTone}` : ""}`,
+            text: `+${hiddenDescendants}`,
+            title: collapsedChildTitle,
+            "aria-label": collapsedChildTitle,
+          })
+        : null,
+      visibleBackgroundCount > 0
+        ? h("span", {
+            class: "chip tiny-chip bg-count-chip",
+            text: `⤵${visibleBackgroundCount}`,
+            title: backgroundCountTitle,
+            "aria-label": backgroundCountTitle,
+          })
+        : null,
       h("button", {
         type: "button",
         class: `pin row-pin${session.pinned ? " pinned" : ""}`,
@@ -360,7 +413,7 @@ export class SessionsView {
         },
       }),
     );
-    row.append(...rowItems);
+    row.append(...rowItems.filter(Boolean));
 
     row.addEventListener("click", (event) => {
       if (event.target.closest(".caret") || event.target.closest(".icon-button")) return;
@@ -405,22 +458,28 @@ export class SessionsView {
     });
     row.addEventListener("dragover", (event) => {
       if (!draggingSessionId || draggingSessionId === session.id) return;
-      event.preventDefault();
-      event.dataTransfer.dropEffect = "move";
       const reorder =
         draggingSession?.pinned && session.pinned &&
         draggingSession.projectId === session.projectId;
+      if (!reorder && !canReparentSessionInTree(this.byId, draggingSessionId, session.id)) {
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "none";
+        row.classList.remove("drop-target", "pin-drop");
+        row.classList.add("drop-invalid");
+        return;
+      }
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      row.classList.remove("drop-invalid");
       row.classList.add(reorder ? "pin-drop" : "drop-target");
     });
     row.addEventListener("dragleave", () => {
-      row.classList.remove("drop-target");
-      row.classList.remove("pin-drop");
+      row.classList.remove("drop-target", "pin-drop", "drop-invalid");
     });
     row.addEventListener("drop", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      row.classList.remove("drop-target");
-      row.classList.remove("pin-drop");
+      row.classList.remove("drop-target", "pin-drop", "drop-invalid");
       if (!draggingSessionId || draggingSessionId === session.id) return;
       const reorder =
         draggingSession?.pinned && session.pinned &&
@@ -429,6 +488,9 @@ export class SessionsView {
         this.onReorderPin("session", draggingSessionId, session.id);
         draggingSessionId = null;
         draggingSession = null;
+        return;
+      }
+      if (!canReparentSessionInTree(this.byId, draggingSessionId, session.id)) {
         return;
       }
       if (this.onDropSession) {

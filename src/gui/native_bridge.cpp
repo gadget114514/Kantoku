@@ -68,6 +68,17 @@ void NativeBridge::stop() {
       std::string cancel_error;
       agent->cancel(active_session, &cancel_error);
     }
+    if (status.contains("backgroundRuns") &&
+        status.at("backgroundRuns").is_array()) {
+      for (const auto& run : status.at("backgroundRuns")) {
+        const std::string bg_id = run.value("backgroundId", std::string());
+        if (bg_id.empty()) {
+          continue;
+        }
+        std::string cancel_error;
+        agent->cancel_background(bg_id, &cancel_error);
+      }
+    }
   }
   wakeup_.notify_all();
   for (auto& worker : workers_) {

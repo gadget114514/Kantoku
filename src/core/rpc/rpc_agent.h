@@ -314,13 +314,16 @@ class SessionAgentService final : public IAgentService {
  private:
   std::shared_ptr<agent::AgentLoop> active_loop(
       const std::string& session_id, std::string* error) const;
-  void deliver_background_result(const std::string& parent_session_id,
+  // Returns true when delivery was deferred because the parent session is
+  // still busy with a foreground run or summarization.
+  bool deliver_background_result(const std::string& parent_session_id,
                                  const std::string& background_id,
                                  const nlohmann::json& payload);
   void append_background_notification(const std::string& parent_session_id,
                                       const nlohmann::json& item);
-  // Must be called with mutex_ held.
-  void drain_pending_background_notifications_locked(
+  // Must be called with mutex_ held. Returns the background ids that were
+  // written out from the pending queue.
+  std::vector<std::string> drain_pending_background_notifications_locked(
       const std::string& session_id);
   void reap_finished_background_threads();
   void reap_finished_transform_threads();

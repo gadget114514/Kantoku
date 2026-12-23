@@ -219,6 +219,9 @@ nlohmann::json SessionHeader::to_json() const {
   if (!harness.empty()) {
     value["harness"] = harness;
   }
+  if (!activeLeaf.empty()) {
+    value["activeLeaf"] = activeLeaf;
+  }
   if (!tags.empty()) {
     value["tags"] = tags;
   }
@@ -238,6 +241,7 @@ SessionHeader SessionHeader::from_json(const nlohmann::json& value) {
   header.projectId = string_field(value, "projectId");
   header.parentSessionId = string_field(value, "parentSessionId");
   header.harness = string_field(value, "harness");
+  header.activeLeaf = string_field(value, "activeLeaf");
   if (value.contains("tags") && value["tags"].is_array()) {
     for (const auto& tag : value["tags"]) {
       if (tag.is_string()) {
@@ -452,9 +456,13 @@ std::optional<Session> Session::load(const std::filesystem::path& path,
     }
     return std::nullopt;
   }
-  if (!session.entries_.empty()) {
+  if (!session.header_.activeLeaf.empty() &&
+      session.find(session.header_.activeLeaf) != nullptr) {
+    session.activeLeaf_ = session.header_.activeLeaf;
+  } else if (!session.entries_.empty()) {
     session.activeLeaf_ = session.entries_.back().id();
   }
+  session.persistedActiveLeaf_ = session.header_.activeLeaf;
   session.sequence_ = static_cast<std::int64_t>(session.entries_.size()) + 1;
   return session;
 }
@@ -471,12 +479,19 @@ bool Session::save(std::string* error) {
     }
     return false;
   }
+  if (!activeLeaf_.empty() && find(activeLeaf_) != nullptr) {
+    header_.activeLeaf = activeLeaf_;
+  }
   std::ostringstream buffer;
   buffer << dump_json_line(header_.to_json()) << '\n';
   for (const auto& entry : entries_) {
     buffer << dump_json_line(entry.value) << '\n';
   }
-  return platform::write_file_atomic(path_, buffer.str(), error);
+  const bool ok = platform::write_file_atomic(path_, buffer.str(), error);
+  if (ok) {
+    persistedActiveLeaf_ = header_.activeLeaf;
+  }
+  return ok;
 }
 
 bool Session::append_to_file(const std::filesystem::path& path,
@@ -596,6 +611,7 @@ bool Session::set_active_leaf(const std::string& id) {
     return false;
   }
   activeLeaf_ = id;
+  header_.activeLeaf = activeLeaf_;
   return true;
 }
 
@@ -634,12 +650,29 @@ SessionEntry Session::prepare_entry(nlohmann::json value) {
 }
 
 std::string Session::append_entry(nlohmann::json value, std::string* error) {
+  const std::string previous_last_id =
+      entries_.empty() ? std::string() : entries_.back().id();
+  const std::string persisted_before = persistedActiveLeaf_;
   SessionEntry entry = prepare_entry(std::move(value));
   const std::string entry_id = entry.id();
+  const bool branched =
+      !previous_last_id.empty() && entry.parent_id() != previous_last_id;
   entries_.push_back(entry);
   activeLeaf_ = entry_id;
+  header_.activeLeaf = activeLeaf_;
   if (!path_.empty()) {
-    append_to_file(path_, entries_.back(), error);
+    // Plain linear appends can stay append-only when the file header carries no
+    // activeLeaf. Branch appends or files whose header already pins an older
+    // leaf must rewrite the header atomically or the next load would jump back
+    // to the stale branch.
+    const bool header_needs_update =
+        branched ||
+        (!persisted_before.empty() && persisted_before != entry_id);
+    if (header_needs_update) {
+      save(error);
+    } else {
+      append_to_file(path_, entries_.back(), error);
+    }
   }
   return entry_id;
 }
@@ -1040,6 +1073,10 @@ Session Session::fork_branch(const std::string& leaf,
   fork.header_.parentSessionId = header_.id;
   fork.header_.createdAt = iso8601_now();
   // A worktree is bound 1:1 to its owning session; forks get their own later.
+  // Move cwd out of the (possibly soon deleted) worktree back to the repo root.
+  if (header_.worktree.has_value()) {
+    fork.header_.cwd = header_.worktree->repo_root;
+  }
   fork.header_.worktree.reset();
   if (!header_.title.empty()) {
     fork.header_.title = header_.title + " (fork)";
@@ -1051,7 +1088,11 @@ Session Session::fork_branch(const std::string& leaf,
     }
   }
   fork.activeLeaf_ = ids.empty() ? std::string() : ids.back();
-  fork.sequence_ = static_cast<std::int64_t>(fork.entries_.size()) + 1;
+  fork.header_.activeLeaf = fork.activeLeaf_;
+  // Continue numbering after the source session's sequence so appended entries
+  // in the fork never reuse IDs that exist elsewhere in the source history.
+  fork.sequence_ =
+      std::max(sequence_, static_cast<std::int64_t>(fork.entries_.size()) + 1);
   return fork;
 }
 

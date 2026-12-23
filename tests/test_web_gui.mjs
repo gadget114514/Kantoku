@@ -37,6 +37,18 @@ import {
   summarizeToolInput,
 } from "../web/js/chat-model.js";
 import {
+  BackgroundBarView,
+  describeBackgroundRun,
+  formatBackgroundPreview,
+} from "../web/js/background-bar.js";
+import {
+  branchPointNavigation,
+  buildBranchBarModel,
+  formatBranchList,
+  resolveBranchPointTarget,
+  shouldShowBranchBar,
+} from "../web/js/branch-ui.js";
+import {
   cycleHarnessId,
   formatHarnessChange,
   harnessLabel,
@@ -44,6 +56,10 @@ import {
   migrateSessionPref,
   migrateSessionPrefs,
 } from "../web/js/harness.js";
+import {
+  buildForkSessionPref,
+  inheritParentSessionDefaults,
+} from "../web/js/session-prefs.js";
 import {
   capabilityBadges,
   filterProviders,
@@ -59,7 +75,17 @@ import {
   visibleProviderEntries,
 } from "../web/js/catalog.js";
 import { setLocale } from "../web/js/i18n.js";
-import { buildSessionTree, sessionStatusKind } from "../web/js/session-tree.js";
+import {
+  buildSessionTree,
+  canReparentSessionInTree,
+  sessionStatusKind,
+} from "../web/js/session-tree.js";
+import {
+  buildSessionLineage,
+  collectDescendants,
+  pickNextActiveSessionAfterArchive,
+} from "../web/js/session-lineage.js";
+import { ResourcesView } from "../web/js/resources.js";
 import {
   loadPtyShell,
   loadPtyShellCommand,
@@ -994,6 +1020,141 @@ test("session prefs keep mode independent from harness", () => {
   assert.equal(all.prefs.b.harness, "coding");
 });
 
+test("fork prefs inherit provider, model, harness and permissions", () => {
+  const sourcePref = {
+    provider: "anthropic",
+    model: "claude-sonnet",
+    harness: "design",
+    apiKeySpec: "env:ANTHROPIC_API_KEY",
+    writableDir: "D:/design",
+    readDirs: ["D:/docs"],
+    writeDirs: ["D:/out"],
+    denyDirs: ["D:/secret"],
+    cwd: "D:/repo",
+    folders: ["D:/repo", "D:/shared"],
+    mode: "plan",
+  };
+  const pref = buildForkSessionPref({
+    sourcePref,
+    sourceIsWorktree: false,
+    resultCwd: "D:/repo",
+    workspace: "D:/workspace",
+  });
+  assert.equal(pref.provider, "anthropic");
+  assert.equal(pref.model, "claude-sonnet");
+  assert.equal(pref.harness, "design");
+  assert.equal(pref.apiKeySpec, "env:ANTHROPIC_API_KEY");
+  assert.equal(pref.writableDir, "D:/design");
+  assert.deepEqual(pref.readDirs, ["D:/docs"]);
+  assert.deepEqual(pref.writeDirs, ["D:/out"]);
+  assert.deepEqual(pref.denyDirs, ["D:/secret"]);
+  assert.deepEqual(pref.folders, ["D:/repo", "D:/shared"]);
+  assert.equal(pref.cwd, "D:/repo");
+  // Only the documented inheritance keys are copied.
+  assert.equal("mode" in pref, false);
+});
+
+test("fork prefs use the fork worktree and never share the source worktree", () => {
+  const sourcePref = {
+    provider: "opencode",
+    harness: "coding",
+    cwd: "D:/repo/.worktrees/sess_src",
+    folders: ["D:/repo/.worktrees/sess_src"],
+  };
+  const ownWorktree = buildForkSessionPref({
+    sourcePref,
+    sourceIsWorktree: true,
+    resultWorktree: { worktree_path: "D:/repo/.worktrees/sess_fork" },
+    resultCwd: "D:/repo",
+    workspace: "D:/workspace",
+  });
+  assert.deepEqual(ownWorktree.folders, ["D:/repo/.worktrees/sess_fork"]);
+  assert.equal(ownWorktree.cwd, "D:/repo/.worktrees/sess_fork");
+
+  const sharedSource = buildForkSessionPref({
+    sourcePref,
+    sourceIsWorktree: true,
+    resultWorktree: null,
+    resultCwd: "D:/repo",
+    workspace: "D:/workspace",
+  });
+  assert.deepEqual(sharedSource.folders, ["D:/repo"]);
+  assert.equal(sharedSource.cwd, "D:/repo");
+  assert.notDeepEqual(sharedSource.folders, sourcePref.folders);
+
+  const workspaceFallback = buildForkSessionPref({
+    sourcePref,
+    sourceIsWorktree: true,
+    resultWorktree: null,
+    resultCwd: "",
+    workspace: "D:/workspace",
+  });
+  assert.deepEqual(workspaceFallback.folders, ["D:/workspace"]);
+});
+
+test("child session defaults inherit provider, model, harness and folders", () => {
+  const defaults = inheritParentSessionDefaults("parent-1", {
+    sessionPrefs: {
+      "parent-1": {
+        provider: "anthropic",
+        model: "claude-sonnet",
+        harness: "design",
+        writableDir: "D:/design",
+        cwd: "D:/repo",
+        folders: ["D:/repo", "D:/shared"],
+      },
+    },
+    sessions: [{ sessionId: "parent-1", purpose: "Parent" }],
+    graphNodes: [],
+    workspace: "D:/workspace",
+    fallback: {
+      provider: "opencode",
+      model: "fallback-model",
+      harness: "coding",
+      writableDir: "D:/workspace",
+      folders: ["D:/workspace"],
+    },
+  });
+  assert.equal(defaults.provider, "anthropic");
+  assert.equal(defaults.model, "claude-sonnet");
+  assert.equal(defaults.harness, "design");
+  assert.equal(defaults.writableDir, "D:/design");
+  assert.deepEqual(defaults.folders, ["D:/repo", "D:/shared"]);
+  assert.equal(defaults.cwd, "D:/repo");
+});
+
+test("child session defaults avoid sharing the parent worktree path", () => {
+  const defaults = inheritParentSessionDefaults("parent-wt", {
+    sessionPrefs: {
+      "parent-wt": {
+        provider: "opencode",
+        model: "model-x",
+        harness: "coding",
+        cwd: "D:/repo/.worktrees/sess_parent",
+        folders: ["D:/repo/.worktrees/sess_parent"],
+      },
+    },
+    sessions: [
+      {
+        sessionId: "parent-wt",
+        worktree: {
+          worktree_path: "D:/repo/.worktrees/sess_parent",
+          status: "active",
+          mode: "worktree",
+        },
+      },
+    ],
+    graphNodes: [],
+    workspace: "D:/workspace",
+    fallback: { folders: ["D:/workspace"] },
+  });
+  assert.deepEqual(defaults.folders, ["D:/workspace"]);
+  assert.equal(defaults.cwd, "D:/workspace");
+  assert.equal(defaults.folders.includes("D:/repo/.worktrees/sess_parent"), false);
+  assert.equal(defaults.provider, "opencode");
+  assert.equal(defaults.model, "model-x");
+});
+
 test("formatHarnessChange renders the separator line", () => {
   assert.equal(
     formatHarnessChange("design", "coding", (id) => harnessLabel(HARNESSES, id)),
@@ -1381,4 +1542,934 @@ test("session status dots follow Claude Code semantics", () => {
   assert.equal(tree.totals.sessions, 4);
   assert.equal(tree.totals.attention, 1);
   assert.equal(tree.totals.unread, 1);
+});
+
+test("session tree aggregates background run counts onto ancestors", () => {
+  const tree = buildSessionTree({
+    projects: [{ id: "P-1", title: "Group", updatedAt: "" }],
+    sessions: [
+      { sessionId: "parent", projectId: "P-1", purpose: "Parent", status: "idle" },
+      { sessionId: "child", parentSessionId: "parent", projectId: "P-1", purpose: "Child", status: "idle" },
+      { sessionId: "other", projectId: "P-1", purpose: "Other", status: "idle" },
+    ],
+    backgroundRunCounts: new Map([
+      ["parent", 1],
+      ["child", 2],
+    ]),
+  });
+  const parent = tree.byId.get("parent");
+  const child = tree.byId.get("child");
+  const other = tree.byId.get("other");
+  assert.equal(parent.backgroundCount, 1);
+  assert.equal(parent.subtreeBackgroundCount, 3);
+  assert.equal(child.backgroundCount, 2);
+  assert.equal(child.subtreeBackgroundCount, 2);
+  assert.equal(other.backgroundCount, 0);
+  assert.equal(other.subtreeBackgroundCount, 0);
+
+  const fromArray = buildSessionTree({
+    projects: [{ id: "P-1", title: "Group", updatedAt: "" }],
+    sessions: [
+      { sessionId: "parent", projectId: "P-1", purpose: "Parent", status: "idle" },
+      { sessionId: "child", parentSessionId: "parent", projectId: "P-1", purpose: "Child", status: "idle" },
+    ],
+    backgroundRunCounts: [
+      { sessionId: "child" },
+      { sessionId: "child" },
+      { sessionId: "parent" },
+    ],
+  });
+  assert.equal(fromArray.byId.get("child").backgroundCount, 2);
+  assert.equal(fromArray.byId.get("parent").subtreeBackgroundCount, 3);
+});
+
+test("resources view renders both foreground and detached background runs and keeps details open state", async () => {
+  class FakeNode {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase();
+      this.attributes = new Map();
+      this.children = [];
+      this.listeners = new Map();
+      this.className = "";
+      this.textContent = "";
+      this.dataset = {};
+      this.hidden = false;
+      this.disabled = false;
+      this._open = false;
+      this.style = {
+        setProperty: (key, value) => {
+          this.style[key] = value;
+        },
+      };
+      this.parent = null;
+    }
+    get open() {
+      return this._open;
+    }
+    set open(value) {
+      this._open = Boolean(value);
+      if (this._open) this.attributes.set("open", "");
+      else this.attributes.delete("open");
+    }
+    setAttribute(key, value) {
+      this.attributes.set(key, String(value));
+      if (key === "open") this._open = true;
+    }
+    getAttribute(key) {
+      return this.attributes.get(key) ?? null;
+    }
+    hasAttribute(key) {
+      return this.attributes.has(key);
+    }
+    append(...items) {
+      for (const item of items) {
+        const node = item && typeof item === "object" ? item : { textContent: String(item) };
+        node.parent = this;
+        this.children.push(node);
+      }
+    }
+    replaceChildren(...items) {
+      this.children = [];
+      this.append(...items);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    dispatch(type) {
+      for (const fn of this.listeners.get(type) || []) fn({ type, target: this });
+    }
+    remove() {
+      if (!this.parent) return;
+      this.parent.children = this.parent.children.filter((item) => item !== this);
+      this.parent = null;
+    }
+  }
+  const collectNodes = (node, predicate, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (predicate(node)) out.push(node);
+    for (const child of node.children || []) collectNodes(child, predicate, out);
+    return out;
+  };
+  const textOf = (node) =>
+    collectNodes(node, (item) => typeof item.textContent === "string" && item.textContent.length > 0)
+      .map((item) => item.textContent)
+      .join(" | ");
+
+  const prevDocument = globalThis.document;
+  const prevNode = globalThis.Node;
+  globalThis.Node = FakeNode;
+  globalThis.document = {
+    createElement: (tag) => new FakeNode(tag),
+    createTextNode: (text) => {
+      const node = new FakeNode("#text");
+      node.textContent = String(text);
+      return node;
+    },
+  };
+  try {
+    const container = new FakeNode("div");
+    const cancelledBackground = [];
+    const selected = [];
+    const view = new ResourcesView({
+      container,
+      onSelectSession: (id) => selected.push(id),
+      onCancelSession: async () => {},
+      onCancelBackground: async (id) => {
+        cancelledBackground.push(id);
+      },
+      cancellingBackgroundIds: new Set(["bg-2"]),
+      cancellingSessionIds: new Set(),
+    });
+    const state = {
+      sessions: [
+        { sessionId: "s-active", purpose: "Active session", status: "active" },
+        { sessionId: "s-other", purpose: "Other session", status: "active" },
+      ],
+      activeSessionId: "s-active",
+      agentStatus: {
+        activeRuns: [
+          { sessionId: "s-other", runId: "run-other", phase: "thinking" },
+        ],
+        backgroundRuns: [
+          {
+            backgroundId: "bg-1",
+            sessionId: "s-active",
+            runId: "run-1",
+            phase: "tool",
+            lastTool: "bash",
+            lastArguments: '{"command":"echo hi"}',
+          },
+          {
+            backgroundId: "bg-2",
+            sessionId: "s-other",
+            runId: "run-2",
+            phase: "thinking",
+            approvalPending: true,
+          },
+        ],
+      },
+      graphNodes: [],
+    };
+    view.render(state);
+    let bgSection = container.children.find((node) =>
+      String(node.className).includes("background-sessions"),
+    );
+    assert.ok(bgSection);
+    assert.equal(bgSection.open, true);
+    const countNode = collectNodes(bgSection, (node) =>
+      String(node.className).includes("res-count"),
+    )[0];
+    assert.equal(countNode.textContent, "3");
+    const text = textOf(bgSection);
+    assert.match(text, /bg-1/);
+    assert.match(text, /bg-2/);
+    assert.match(text, /Other session/);
+    assert.match(text, /Active session/);
+    assert.match(text, /echo hi/);
+    assert.match(text, /Approval pending/);
+
+    const bg1Row = collectNodes(bgSection, (node) => node.dataset?.backgroundId === "bg-1")[0];
+    const bg2Row = collectNodes(bgSection, (node) => node.dataset?.backgroundId === "bg-2")[0];
+    assert.ok(bg1Row);
+    assert.ok(bg2Row);
+    const buttonTexts = (row) =>
+      collectNodes(row, (node) => node.tagName === "BUTTON" && node.textContent).map(
+        (node) => node.textContent,
+      );
+    assert.ok(!buttonTexts(bg1Row).includes("Open"));
+    assert.ok(buttonTexts(bg1Row).includes("Stop"));
+    assert.ok(buttonTexts(bg2Row).includes("Open"));
+    assert.ok(buttonTexts(bg2Row).includes("Stopping…"));
+    const bg2Stop = collectNodes(bg2Row, (node) => node.tagName === "BUTTON" && node.textContent === "Stopping…")[0];
+    assert.equal(bg2Stop.disabled, true);
+
+    const bg1Stop = collectNodes(bg1Row, (node) => node.tagName === "BUTTON" && node.textContent === "Stop")[0];
+    await Promise.all((bg1Stop.listeners.get("click") || []).map((fn) => fn({})));
+    assert.deepEqual(cancelledBackground, ["bg-1"]);
+
+    // Manual collapse is remembered across re-renders.
+    bgSection.open = false;
+    bgSection.dispatch("toggle");
+    view.render(state);
+    bgSection = container.children.find((node) =>
+      String(node.className).includes("background-sessions"),
+    );
+    assert.equal(bgSection.open, false);
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.Node = prevNode;
+  }
+});
+
+test("background bar helpers summarize tools, prefer progress and strip think blocks", () => {
+  assert.equal(
+    describeBackgroundRun({
+      phase: "tool",
+      lastTool: "bash",
+      lastArguments: '{"command":"ls -la","description":"list files"}',
+    }),
+    "Running bash: ls -la",
+  );
+  assert.equal(
+    describeBackgroundRun({
+      phase: "tool",
+      lastTool: "bash",
+      lastArguments: '{"command":"ls"}',
+      progress: {
+        intent: "Build UI",
+        plan: [{ title: "Create view", status: "in_progress", reason: "wiring" }],
+      },
+    }),
+    "Intent: Build UI · Create view (wiring)",
+  );
+  assert.equal(
+    formatBackgroundPreview({
+      partialText: "<think>secret reasoning</think>Visible answer",
+      lastTool: "bash",
+    }),
+    "Visible answer",
+  );
+  assert.equal(
+    formatBackgroundPreview({
+      partialText: "<think>still thinking</think>",
+      lastTool: "bash",
+      lastArguments: '{"command":"pwd"}',
+    }),
+    "bash: pwd",
+  );
+});
+
+test("background bar keeps cancelling stop buttons disabled across updates", () => {
+  class FakeNode {
+    constructor(tag) {
+      this.tagName = tag;
+      this.attributes = new Map();
+      this.children = [];
+      this.listeners = new Map();
+      this.className = "";
+      this.textContent = "";
+      this.dataset = {};
+      this.hidden = false;
+      this.disabled = false;
+      this.scrollTop = 0;
+      this.scrollHeight = 0;
+      this.clientHeight = 0;
+      this.parent = null;
+    }
+    setAttribute(key, value) {
+      this.attributes.set(key, String(value));
+    }
+    getAttribute(key) {
+      return this.attributes.get(key) ?? null;
+    }
+    append(...items) {
+      for (const item of items) {
+        if (item && typeof item === "object") item.parent = this;
+        this.children.push(item);
+      }
+    }
+    insertBefore(node, ref) {
+      if (node.parent) {
+        node.parent.children = node.parent.children.filter((item) => item !== node);
+      }
+      node.parent = this;
+      const index = ref ? this.children.indexOf(ref) : -1;
+      if (index >= 0) this.children.splice(index, 0, node);
+      else this.children.push(node);
+    }
+    remove() {
+      if (this.parent) {
+        this.parent.children = this.parent.children.filter((item) => item !== this);
+        this.parent = null;
+      }
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+  }
+
+  const prevDocument = globalThis.document;
+  const prevNode = globalThis.Node;
+  const prevRaf = globalThis.requestAnimationFrame;
+  let rafQueue = [];
+  globalThis.Node = FakeNode;
+  globalThis.document = {
+    createElement: (tag) => new FakeNode(tag),
+    createTextNode: (text) => ({ text: String(text) }),
+  };
+  globalThis.requestAnimationFrame = (cb) => {
+    rafQueue.push(cb);
+    return rafQueue.length;
+  };
+  const flush = () => {
+    const callbacks = rafQueue;
+    rafQueue = [];
+    for (const callback of callbacks) callback();
+  };
+
+  try {
+    const bar = new FakeNode("div");
+    const cancellingIds = new Set(["bg1"]);
+    const openIds = new Set(["bg1"]);
+    const view = new BackgroundBarView({ bar });
+    view.render(
+      [
+        {
+          backgroundId: "bg1",
+          sessionId: "s1",
+          phase: "streaming",
+          partialText: "hello",
+        },
+      ],
+      { openIds, cancellingIds },
+    );
+    flush();
+    const firstItem = view.items.get("bg1");
+    assert.ok(firstItem);
+    assert.equal(firstItem.stopBtn.disabled, true);
+    assert.equal(firstItem.stopBtn.textContent, "Stopping…");
+    assert.equal(firstItem.previewEl.textContent, "hello");
+
+    // A subsequent streaming update reuses the same DOM nodes and keeps the
+    // stop button locked while cancellation is in flight.
+    view.render(
+      [
+        {
+          backgroundId: "bg1",
+          sessionId: "s1",
+          phase: "streaming",
+          partialText: "hello world",
+        },
+      ],
+      { openIds, cancellingIds },
+    );
+    flush();
+    assert.equal(view.items.get("bg1"), firstItem);
+    assert.equal(bar.children[0], firstItem.root);
+    assert.equal(firstItem.stopBtn.disabled, true);
+    assert.equal(firstItem.stopBtn.textContent, "Stopping…");
+    assert.equal(firstItem.previewEl.textContent, "hello world");
+
+    // Scroll position sticks to the bottom only when already near it.
+    firstItem.previewEl.scrollHeight = 200;
+    firstItem.previewEl.clientHeight = 100;
+    firstItem.previewEl.scrollTop = 90;
+    view.render(
+      [
+        {
+          backgroundId: "bg1",
+          sessionId: "s1",
+          phase: "streaming",
+          partialText: "hello again",
+        },
+      ],
+      { openIds, cancellingIds },
+    );
+    flush();
+    assert.equal(firstItem.previewEl.scrollTop, 200);
+
+    firstItem.previewEl.scrollHeight = 600;
+    firstItem.previewEl.scrollTop = 20;
+    view.render(
+      [
+        {
+          backgroundId: "bg1",
+          sessionId: "s1",
+          phase: "streaming",
+          partialText: "reading older output",
+        },
+      ],
+      { openIds, cancellingIds },
+    );
+    flush();
+    assert.equal(firstItem.previewEl.scrollTop, 20);
+
+    cancellingIds.delete("bg1");
+    view.render(
+      [
+        {
+          backgroundId: "bg1",
+          sessionId: "s1",
+          phase: "streaming",
+          partialText: "reading older output",
+        },
+      ],
+      { openIds, cancellingIds },
+    );
+    flush();
+    assert.equal(firstItem.stopBtn.disabled, false);
+    assert.equal(firstItem.stopBtn.textContent, "Stop");
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.Node = prevNode;
+    if (prevRaf === undefined) delete globalThis.requestAnimationFrame;
+    else globalThis.requestAnimationFrame = prevRaf;
+  }
+});
+
+test("background session_input entries become background_result cards", () => {
+  const model = entryToModel({
+    id: "e-bg",
+    type: "session_input",
+    ts: "2026-12-23T10:00:00Z",
+    fromSession: "background:bg-7",
+    port: "background",
+    version: 1,
+    content: "[BACKGROUND TASK COMPLETED]\nid: bg-7\nstatus: completed\n\nresult:\nfallback",
+    backgroundId: "bg-7",
+    status: "completed",
+    error: "",
+    text: "# Result\n\nAll good",
+  });
+  assert.equal(model.kind, "background_result");
+  assert.equal(model.id, "e-bg");
+  assert.equal(model.ts, "2026-12-23T10:00:00Z");
+  assert.equal(model.backgroundId, "bg-7");
+  assert.equal(model.status, "completed");
+  assert.equal(model.error, "");
+  assert.equal(model.text, "# Result\n\nAll good");
+
+  const failed = entryToModel({
+    id: "e-bg-fail",
+    type: "session_input",
+    fromSession: "background:bg-8",
+    port: "background",
+    content: "[BACKGROUND TASK COMPLETED]\nid: bg-8\nstatus: failed\nerror: boom\n\nresult: (no text)",
+    backgroundId: "bg-8",
+    status: "failed",
+    error: "boom",
+  });
+  assert.equal(failed.kind, "background_result");
+  assert.equal(failed.backgroundId, "bg-8");
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.error, "boom");
+  assert.equal(failed.text, "");
+});
+
+test("legacy background session_input logs fall back to the body text", () => {
+  const model = entryToModel({
+    id: "e-legacy",
+    type: "session_input",
+    ts: "2026-12-23T10:01:00Z",
+    fromSession: "background:bg-9",
+    port: "background",
+    content:
+      "[BACKGROUND TASK COMPLETED]\nid: bg-9\nstatus: failed\nerror: tests failed\n\nresult:\nline 1\nline 2",
+  });
+  assert.equal(model.kind, "background_result");
+  assert.equal(model.id, "e-legacy");
+  assert.equal(model.backgroundId, "bg-9");
+  assert.equal(model.status, "failed");
+  assert.equal(model.error, "tests failed");
+  assert.equal(model.text, "line 1\nline 2");
+
+  const noText = entryToModel({
+    type: "session_input",
+    fromSession: "background:bg-10",
+    port: "background",
+    content: "[BACKGROUND TASK COMPLETED]\nid: bg-10\nstatus: completed\n\nresult: (no text)",
+  });
+  assert.equal(noText.backgroundId, "bg-10");
+  assert.equal(noText.status, "completed");
+  assert.equal(noText.error, "");
+  assert.equal(noText.text, "");
+});
+
+test("child and parent relay session_input entries become session_relay models", () => {
+  const child = entryToModel({
+    id: "e-child",
+    type: "session_input",
+    ts: "2026-12-23T10:02:00Z",
+    fromSession: "sess_child",
+    port: "in.children",
+    version: 2,
+    content: "[session_input from=sess_child port=summary kind=summary version=2]\nDone",
+  });
+  assert.equal(child.kind, "session_relay");
+  assert.equal(child.direction, "from_child");
+  assert.equal(child.fromSession, "sess_child");
+  assert.equal(child.port, "in.children");
+  assert.equal(child.version, 2);
+  assert.match(child.text, /Done/);
+  assert.equal(child.id, "e-child");
+  assert.equal(child.ts, "2026-12-23T10:02:00Z");
+
+  const plainChildren = entryToModel({
+    type: "session_input",
+    fromSession: "sess_child2",
+    port: "children",
+    content: "[CHILD LEFT] sess_child2 was moved out of your subtree.",
+  });
+  assert.equal(plainChildren.kind, "session_relay");
+  assert.equal(plainChildren.direction, "from_child");
+
+  const parent = entryToModel({
+    id: "e-parent",
+    type: "session_input",
+    ts: "2026-12-23T10:03:00Z",
+    fromSession: "sess_parent",
+    port: "parent_summary",
+    version: 0,
+    content: "Recent parent summary",
+  });
+  assert.equal(parent.kind, "session_relay");
+  assert.equal(parent.direction, "from_parent");
+  assert.equal(parent.fromSession, "sess_parent");
+  assert.equal(parent.port, "parent_summary");
+  assert.equal(parent.text, "Recent parent summary");
+});
+
+test("ordinary session_input entries keep the input kind", () => {
+  const model = entryToModel({
+    id: "e-input",
+    type: "session_input",
+    ts: "2026-12-23T10:04:00Z",
+    fromSession: "sess_sender",
+    port: "in.instructions",
+    version: 1,
+    content: "Please review",
+  });
+  assert.equal(model.kind, "input");
+  assert.equal(model.id, "e-input");
+  assert.equal(model.fromSession, "sess_sender");
+  assert.equal(model.port, "in.instructions");
+  assert.equal(model.version, 1);
+  assert.equal(model.text, "Please review");
+});
+
+test("branch-ui orders leaves newest first and calculates the active branch index", () => {
+  const info = {
+    activeLeaf: "e2",
+    leaves: [
+      {
+        entryId: "e2",
+        isActive: true,
+        ts: "2026-12-23T09:00:00Z",
+        role: "assistant",
+        preview: "older branch",
+        label: "keep",
+        messageCount: 2,
+      },
+      {
+        entryId: "e4",
+        isActive: false,
+        ts: "2026-12-23T11:00:00Z",
+        role: "user",
+        preview: "newer branch",
+        label: "",
+        messageCount: 4,
+      },
+    ],
+    branchPoints: {},
+  };
+  const leaves = formatBranchList(info);
+  assert.deepEqual(leaves.map((leaf) => leaf.entryId), ["e4", "e2"]);
+  assert.equal(leaves[0].isActive, false);
+  assert.equal(leaves[1].isActive, true);
+  const bar = buildBranchBarModel(info);
+  assert.equal(bar.visible, true);
+  assert.equal(bar.total, 2);
+  assert.equal(bar.activeIndex, 2);
+  assert.equal(bar.activeLeafId, "e2");
+  assert.equal(bar.activeLabel, "keep");
+  assert.equal(bar.messageCount, 2);
+  assert.equal(shouldShowBranchBar(info), true);
+});
+
+test("branch-ui resolves branch-point prev/next to the newest leaf under the chosen child", () => {
+  const info = {
+    activeLeaf: "m4",
+    leaves: [
+      {
+        entryId: "m3",
+        isActive: false,
+        ts: "2026-12-23T09:00:00Z",
+        parentId: "m2",
+        path: ["m1", "m2", "m3"],
+        messageCount: 2,
+      },
+      {
+        entryId: "m4",
+        isActive: true,
+        ts: "2026-12-23T11:00:00Z",
+        parentId: "m1",
+        path: ["m1", "m4"],
+        messageCount: 1,
+      },
+    ],
+    branchPoints: {
+      m1: { children: ["m2", "m4"], activeChildIndex: 1 },
+    },
+  };
+  const prev = branchPointNavigation(info, "m1", -1);
+  assert.equal(prev.targetChildId, "m2");
+  assert.equal(prev.targetLeafId, "m3");
+  assert.equal(prev.nextPosition, 1);
+  assert.equal(resolveBranchPointTarget(info, "m1", "prev"), "m3");
+  assert.equal(resolveBranchPointTarget(info, "m1", "next"), "m3");
+
+  const onOldBranch = {
+    ...info,
+    activeLeaf: "m3",
+    leaves: info.leaves.map((leaf) => ({
+      ...leaf,
+      isActive: leaf.entryId === "m3",
+    })),
+    branchPoints: {
+      m1: { children: ["m2", "m4"], activeChildIndex: 0 },
+    },
+  };
+  const next = branchPointNavigation(onOldBranch, "m1", 1);
+  assert.equal(next.targetChildId, "m4");
+  assert.equal(next.targetLeafId, "m4");
+  assert.equal(resolveBranchPointTarget(onOldBranch, "m1", "next"), "m4");
+
+  // Leaves without a path array fall back to parentId matching.
+  const parentOnly = {
+    ...info,
+    leaves: info.leaves.map((leaf) => {
+      const copy = { ...leaf };
+      delete copy.path;
+      return copy;
+    }),
+  };
+  assert.equal(resolveBranchPointTarget(parentOnly, "m1", -1), "m3");
+});
+
+test("branch-ui hides the branch bar for a single linear branch", () => {
+  const linear = {
+    activeLeaf: "e2",
+    leaves: [
+      {
+        entryId: "e2",
+        isActive: true,
+        ts: "2026-12-23T09:00:00Z",
+        messageCount: 2,
+      },
+    ],
+    branchPoints: {},
+  };
+  assert.equal(shouldShowBranchBar(linear), false);
+  assert.equal(buildBranchBarModel(linear).visible, false);
+
+  const movedOffLatest = {
+    activeLeaf: "e1",
+    latestEntryId: "e2",
+    leaves: [
+      {
+        entryId: "e2",
+        isActive: false,
+        ts: "2026-12-23T09:00:00Z",
+        messageCount: 3,
+      },
+    ],
+    branchPoints: {},
+  };
+  assert.equal(shouldShowBranchBar(movedOffLatest), true);
+});
+
+test("session-lineage hides the bar for a standalone session", () => {
+  const tree = new Map([
+    ["solo", { id: "solo", title: "Solo", kind: "idle", children: [] }],
+  ]);
+  const lineage = buildSessionLineage("solo", tree);
+  assert.equal(lineage.visible, false);
+  assert.deepEqual(lineage.ancestors, []);
+  assert.equal(lineage.parent, null);
+  assert.deepEqual(lineage.children, []);
+  assert.deepEqual(lineage.current, { id: "solo", title: "Solo", kind: "idle" });
+  assert.equal(lineage.runningChildCount, 0);
+  assert.equal(lineage.attentionChildCount, 0);
+});
+
+test("session-lineage returns ancestors root-first and aggregates direct children", () => {
+  const tree = new Map([
+    ["root", { id: "root", title: "Root", kind: "running", parentId: "", children: ["mid"] }],
+    ["mid", { id: "mid", title: "Middle", kind: "idle", parentId: "root", children: ["leaf"] }],
+    [
+      "leaf",
+      {
+        id: "leaf",
+        title: "Leaf",
+        kind: "idle",
+        parentId: "mid",
+        children: ["c1", "c2"],
+      },
+    ],
+    [
+      "c1",
+      {
+        id: "c1",
+        title: "Running child",
+        parentId: "leaf",
+        running: true,
+        approval: false,
+        attention: false,
+        unread: false,
+        backgroundCount: 2,
+        children: [],
+      },
+    ],
+    [
+      "c2",
+      {
+        id: "c2",
+        title: "Waiting approval",
+        parentId: "leaf",
+        running: false,
+        approval: true,
+        attention: false,
+        unread: true,
+        backgroundCount: 0,
+        children: [],
+      },
+    ],
+  ]);
+  const lineage = buildSessionLineage("leaf", tree);
+  assert.equal(lineage.visible, true);
+  assert.deepEqual(
+    lineage.ancestors.map((item) => item.id),
+    ["root", "mid"],
+  );
+  assert.deepEqual(lineage.parent, { id: "mid", title: "Middle", kind: "idle" });
+  assert.equal(lineage.current.id, "leaf");
+  assert.equal(lineage.children.length, 2);
+  assert.deepEqual(lineage.children[0], {
+    id: "c1",
+    title: "Running child",
+    kind: "running",
+    running: true,
+    attention: false,
+    approval: false,
+    unread: false,
+    backgroundCount: 2,
+  });
+  assert.equal(lineage.children[1].kind, "approval");
+  assert.equal(lineage.runningChildCount, 1);
+  assert.equal(lineage.attentionChildCount, 1);
+
+  // Plain-object maps and parentId-derived children work as well.
+  const objectTree = Object.fromEntries(tree);
+  const fromObject = buildSessionLineage("mid", objectTree);
+  assert.deepEqual(
+    fromObject.children.map((item) => item.id),
+    ["leaf"],
+  );
+  assert.equal(fromObject.visible, true);
+});
+
+test("session-lineage does not loop on cyclic parent/child data", () => {
+  const tree = new Map([
+    [
+      "a",
+      {
+        id: "a",
+        title: "A",
+        kind: "idle",
+        parentId: "b",
+        children: ["a", "b", "b"],
+      },
+    ],
+    ["b", { id: "b", title: "B", kind: "idle", parentId: "a", children: ["a"] }],
+  ]);
+  const lineage = buildSessionLineage("a", tree);
+  assert.equal(lineage.visible, true);
+  assert.deepEqual(
+    lineage.ancestors.map((item) => item.id),
+    ["b"],
+  );
+  assert.equal(lineage.parent.id, "b");
+  assert.deepEqual(
+    lineage.children.map((item) => item.id),
+    ["b"],
+  );
+  assert.equal(lineage.runningChildCount, 0);
+});
+
+test("collectDescendants walks full subtree with cycle safety and tracks active runs", () => {
+  const tree = new Map([
+    ["p", { id: "p", title: "Parent", parentId: "", children: ["c1", "c2"] }],
+    ["c1", { id: "c1", title: "Child 1", parentId: "p", running: true, backgroundCount: 0, children: ["g1"] }],
+    ["g1", { id: "g1", title: "Grandchild 1", parentId: "c1", running: false, backgroundCount: 2, children: [] }],
+    ["c2", { id: "c2", title: "Child 2", parentId: "p", running: false, backgroundCount: 0, children: [] }],
+  ]);
+  const info = collectDescendants("p", tree);
+  assert.deepEqual(
+    info.descendants.map((item) => item.id),
+    ["c1", "g1", "c2"],
+  );
+  assert.deepEqual(
+    info.runningDescendants.map((item) => item.id),
+    ["c1"],
+  );
+  assert.deepEqual(
+    info.backgroundDescendants.map((item) => item.id),
+    ["g1"],
+  );
+  assert.deepEqual(
+    info.activeDescendants.map((item) => item.id),
+    ["c1", "g1"],
+  );
+
+  // Cycle protection
+  const cyclic = new Map([
+    ["a", { id: "a", title: "A", parentId: "b", children: ["b"] }],
+    ["b", { id: "b", title: "B", parentId: "a", children: ["a"] }],
+  ]);
+  assert.deepEqual(
+    collectDescendants("a", cyclic).descendants.map((item) => item.id),
+    ["b"],
+  );
+});
+
+test("pickNextActiveSessionAfterArchive evacuates only when active is removed", () => {
+  const tree = buildSessionTree({
+    projects: [{ id: "P-1", title: "One" }],
+    sessions: [
+      { sessionId: "root", projectId: "P-1", purpose: "Root" },
+      { sessionId: "parent", projectId: "P-1", parentSessionId: "root", purpose: "Parent" },
+      { sessionId: "child", projectId: "P-1", parentSessionId: "parent", purpose: "Child" },
+      { sessionId: "sibling", projectId: "P-1", parentSessionId: "root", purpose: "Sibling" },
+    ],
+  });
+
+  // Reparent mode: archiving parent leaves active child untouched.
+  assert.equal(
+    pickNextActiveSessionAfterArchive({
+      activeSessionId: "child",
+      targetSessionId: "parent",
+      removedIds: new Set(["parent"]),
+      treeById: tree.byId,
+      groups: tree.groups,
+    }),
+    "child",
+  );
+
+  // Subtree mode: archiving parent + child evacuates active child to surviving ancestor root.
+  assert.equal(
+    pickNextActiveSessionAfterArchive({
+      activeSessionId: "child",
+      targetSessionId: "parent",
+      removedIds: new Set(["parent", "child"]),
+      treeById: tree.byId,
+      groups: tree.groups,
+    }),
+    "root",
+  );
+
+  // Archiving the entire project falls back to empty string when nothing survives.
+  assert.equal(
+    pickNextActiveSessionAfterArchive({
+      activeSessionId: "root",
+      targetSessionId: "root",
+      removedIds: new Set(["root", "parent", "child", "sibling"]),
+      treeById: tree.byId,
+      groups: tree.groups,
+    }),
+    "",
+  );
+});
+
+test("layoutSessionGraph aligns statusKind with session-tree (active is idle unless running)", () => {
+  const { groups } = layoutSessionGraph({
+    nodes: [
+      { sessionId: "idle-active", purpose: "Persisted Active", projectId: "P-1", status: "active" },
+      { sessionId: "live-run", purpose: "Running", projectId: "P-1", status: "active" },
+      { sessionId: "wait-approval", purpose: "Needs Approval", projectId: "P-1", status: "active" },
+    ],
+    runningSessionIds: ["live-run", "wait-approval"],
+    approvalSessionIds: ["wait-approval"],
+    backgroundRunCounts: [{ sessionId: "idle-active" }, { sessionId: "idle-active" }],
+  });
+  const byId = new Map(groups[0].nodes.map((node) => [node.id, node]));
+  assert.equal(byId.get("idle-active").kind, "idle");
+  assert.equal(byId.get("idle-active").symbol, "○");
+  assert.equal(byId.get("idle-active").backgroundCount, 2);
+  assert.equal(byId.get("live-run").kind, "running");
+  assert.equal(byId.get("live-run").symbol, "●");
+  assert.equal(byId.get("wait-approval").kind, "approval");
+  assert.equal(byId.get("wait-approval").symbol, "!");
+});
+
+test("canReparentSessionInTree rejects self and descendant cycles and buildSessionTree counts descendants", () => {
+  const tree = buildSessionTree({
+    projects: [{ id: "P-1", title: "One" }],
+    sessions: [
+      { sessionId: "root", projectId: "P-1", purpose: "Root" },
+      { sessionId: "child", projectId: "P-1", parentSessionId: "root", purpose: "Child" },
+      { sessionId: "grand", projectId: "P-1", parentSessionId: "child", purpose: "Grandchild" },
+      { sessionId: "other", projectId: "P-1", purpose: "Other" },
+    ],
+  });
+  assert.equal(tree.byId.get("root").descendantCount, 2);
+  assert.equal(tree.byId.get("child").descendantCount, 1);
+  assert.equal(tree.byId.get("grand").descendantCount, 0);
+
+  assert.equal(canReparentSessionInTree(tree.byId, "root", "root"), false);
+  assert.equal(canReparentSessionInTree(tree.byId, "root", "child"), false);
+  assert.equal(canReparentSessionInTree(tree.byId, "root", "grand"), false);
+  assert.equal(canReparentSessionInTree(tree.byId, "root", "other"), true);
+  assert.equal(canReparentSessionInTree(tree.byId, "grand", "other"), true);
 });

@@ -168,6 +168,30 @@ function isToolMarkerText(text) {
   );
 }
 
+// Older background completion logs only carry the rendered
+// [BACKGROUND TASK COMPLETED] body, without the structured extra fields.
+function parseBackgroundContent(content) {
+  const raw = String(content ?? "").replace(/\r\n?/g, "\n");
+  const header = raw.match(/^\s*\[BACKGROUND TASK COMPLETED\]\s*/);
+  const rest = header ? raw.slice(header[0].length) : raw;
+  const resultMarker = rest.indexOf("\n\nresult:");
+  const metaText = resultMarker >= 0 ? rest.slice(0, resultMarker) : rest;
+  let text = "";
+  if (resultMarker >= 0) {
+    text = rest
+      .slice(resultMarker + "\n\nresult:".length)
+      .replace(/^\n/, "")
+      .replace(/^[ \t]/, "");
+    if (text.trim() === "(no text)") text = "";
+  }
+  const meta = {};
+  for (const line of metaText.split("\n")) {
+    const match = line.match(/^(id|status|error):\s?(.*)$/);
+    if (match) meta[match[1]] = match[2].trim();
+  }
+  return { meta, text };
+}
+
 function messageModel(entry) {
   const role = String(entry.role || "assistant");
   const normalized = normalizeContent(entry.content);
@@ -223,16 +247,53 @@ export function entryToModel(entry) {
   switch (type) {
     case "message":
       return messageModel(entry);
-    case "session_input":
+    case "session_input": {
+      const port = String(entry.port || "");
+      const fromSession = String(entry.fromSession || "");
+      const contentText = textFromBlocks(entry.content);
+      if (port === "background") {
+        const parsed = parseBackgroundContent(contentText);
+        return {
+          kind: "background_result",
+          id: entry.id || "",
+          ts: entry.ts || "",
+          backgroundId: String(
+            entry.backgroundId ||
+              parsed.meta.id ||
+              fromSession.replace(/^background:/, "") ||
+              "",
+          ),
+          status: String(entry.status || parsed.meta.status || "completed"),
+          error: String(entry.error || parsed.meta.error || ""),
+          text: entry.text || parsed.text,
+        };
+      }
+      if (
+        port === "in.children" ||
+        port === "children" ||
+        port === "parent_summary"
+      ) {
+        return {
+          kind: "session_relay",
+          direction: port === "parent_summary" ? "from_parent" : "from_child",
+          id: entry.id || "",
+          ts: entry.ts || "",
+          fromSession,
+          port,
+          version: entry.version || 0,
+          text: contentText,
+        };
+      }
       return {
         kind: "input",
         id: entry.id || "",
         ts: entry.ts || "",
-        text: textFromBlocks(entry.content),
-        fromSession: entry.fromSession || "",
-        port: entry.port || "",
+        text: contentText,
+        fromSession,
+        port,
         version: entry.version || 0,
       };
+    }
     case "session_output":
       return {
         kind: "output",

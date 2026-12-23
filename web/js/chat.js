@@ -19,6 +19,10 @@ import {
 import { formatClock, formatTokens, sliceCodePoints } from "./format.js";
 import { formatHarnessChange } from "./harness.js";
 import { t } from "./i18n.js";
+import {
+  branchPointInfo,
+  resolveBranchPointTarget,
+} from "./branch-ui.js";
 
 function actorLabel(role) {
   return role === "user"
@@ -181,6 +185,8 @@ export class ChatView {
     hideRepeatedHeaders = false,
     onTranslateMessage = null,
     onParaphraseMessage = null,
+    onOpenSession = null,
+    sessionLabel = null,
   } = {}) {
     this.timeline = timeline;
     this.onBranch = onBranch;
@@ -199,9 +205,16 @@ export class ChatView {
     this.hideRepeatedHeaders = Boolean(hideRepeatedHeaders);
     this.onTranslateMessage = onTranslateMessage;
     this.onParaphraseMessage = onParaphraseMessage;
+    this.onOpenSession = onOpenSession;
+    this.sessionLabel = sessionLabel;
     this.translatableTextByArticle = new WeakMap();
     this.sessionId = "";
     this.header = null;
+    this.activeLeaf = "";
+    this.leaves = [];
+    this.branchPoints = {};
+    this.branchInfo = { activeLeaf: "", leaves: [], branchPoints: {} };
+    this.hasMultipleBranches = false;
     this.stream = null;
     this.progress = null;
     this.pendingToolNodes = [];
@@ -249,6 +262,19 @@ export class ChatView {
           copyRawButton.textContent = t("chat.copy", "Copy");
         }, 1400);
       });
+      return;
+    }
+    const branchPointButton = event.target.closest("button[data-branch-point]");
+    if (branchPointButton && this.onBranch) {
+      const pointId = branchPointButton.dataset.branchPoint || "";
+      const direction =
+        branchPointButton.dataset.branchDirection === "prev" ? -1 : 1;
+      const target = resolveBranchPointTarget(
+        this.branchInfo,
+        pointId,
+        direction,
+      );
+      if (target) this.onBranch(target);
       return;
     }
     const branchButton = event.target.closest("button[data-branch]");
@@ -438,10 +464,51 @@ export class ChatView {
     header.dataset.repeatKey = `${role || ""}\u0001${kind || ""}\u0001${model || ""}`;
   }
 
-  loadSession({ sessionId, header, entries = [], escalations = [], approvals = [] }) {
+  loadSession({
+    sessionId,
+    header,
+    entries = [],
+    escalations = [],
+    approvals = [],
+    activeLeaf = "",
+    leaves = [],
+    branchPoints = {},
+    branchInfo = null,
+  }) {
     this.clear();
     this.sessionId = sessionId || "";
     this.header = header || null;
+    const info =
+      branchInfo && typeof branchInfo === "object"
+        ? branchInfo
+        : { activeLeaf, leaves, branchPoints };
+    this.branchInfo = {
+      activeLeaf: String(info.activeLeaf || activeLeaf || ""),
+      leaves: Array.isArray(info.leaves)
+        ? info.leaves
+        : Array.isArray(leaves)
+          ? leaves
+          : [],
+      branchPoints:
+        info.branchPoints && typeof info.branchPoints === "object"
+          ? info.branchPoints
+          : branchPoints && typeof branchPoints === "object"
+            ? branchPoints
+            : {},
+    };
+    this.activeLeaf = this.branchInfo.activeLeaf;
+    this.leaves = this.branchInfo.leaves;
+    this.branchPoints = this.branchInfo.branchPoints;
+    this.hasMultipleBranches =
+      this.leaves.length > 1 ||
+      Object.keys(this.branchPoints).length > 0 ||
+      Boolean(
+        this.activeLeaf &&
+          this.leaves.length > 0 &&
+          !this.leaves.some(
+            (leaf) => String(leaf?.entryId || "") === this.activeLeaf,
+          ),
+      );
     const title = header?.title || header?.id || sessionId || "";
     this.setTitle(title, header?.createdAt ? formatClock(header.createdAt) : "");
     if (entries.length === 0) {
@@ -469,6 +536,12 @@ export class ChatView {
     };
     const isNonConversationEntry = (model) => {
       if (!model) return false;
+      if (
+        model.kind === "background_result" ||
+        model.kind === "session_relay"
+      ) {
+        return false;
+      }
       if (isToolEntry(model)) return true;
       if (model.kind === "message") {
         return model.category === "activity";
@@ -609,6 +682,10 @@ export class ChatView {
         return this.renderMessage(model);
       case "input":
         return this.renderInput(model);
+      case "background_result":
+        return this.renderBackgroundResultCard(model);
+      case "session_relay":
+        return this.renderChildReportCard(model);
       case "output":
         return this.renderOutput(model);
       case "notice":
@@ -806,7 +883,12 @@ export class ChatView {
     this.clearEmpty();
     const node = this.buildModelNode(model);
     if (!node) return null;
-    if (model.kind === "harness" || model.kind === "command_suggestion") {
+    if (
+      model.kind === "harness" ||
+      model.kind === "command_suggestion" ||
+      model.kind === "background_result" ||
+      model.kind === "session_relay"
+    ) {
       this.resetVirtualParent();
       this.timeline.append(node);
       this.lastChatNode = node;
@@ -1071,6 +1153,39 @@ export class ChatView {
     }
   }
 
+  renderBranchNav(entryId, point) {
+    if (!point || point.count < 2) return null;
+    const title = t("chat.branch.point.title", "Branches from this message");
+    const makeButton = (direction, label, titleText) =>
+      h("button", {
+        type: "button",
+        class: "tiny msg-branch-nav-btn",
+        "data-branch-point": entryId,
+        "data-branch-direction": direction,
+        title: titleText,
+        "aria-label": titleText,
+        text: label,
+      });
+    return h(
+      "span",
+      { class: "msg-branch-nav", title },
+      h("span", {
+        class: "msg-branch-nav-count",
+        text: `⑂ ${point.position}/${point.count}`,
+      }),
+      makeButton(
+        "prev",
+        "‹",
+        t("chat.branch.point.prev", "Previous branch"),
+      ),
+      makeButton(
+        "next",
+        "›",
+        t("chat.branch.point.next", "Next branch"),
+      ),
+    );
+  }
+
   renderMessage(model) {
     if (
       model.category === "activity" &&
@@ -1136,6 +1251,20 @@ export class ChatView {
       : null;
     const headerContext = h("span", { class: "message-context" });
     const seenHeaderContext = new Set();
+    const branchPoint = model.id
+      ? branchPointInfo(this.branchPoints, model.id)
+      : null;
+    const branchNav = branchPoint
+      ? this.renderBranchNav(model.id, branchPoint)
+      : null;
+    const activeLeafMarker =
+      this.hasMultipleBranches && model.id && model.id === this.activeLeaf
+        ? h("span", {
+            class: "active-leaf-marker",
+            title: t("chat.branch.activeLeaf.title", "Current active leaf"),
+            text: t("chat.branch.activeLeaf", "● active leaf"),
+          })
+        : null;
     const messageHeader = h(
       "header",
       { class: "message-head" },
@@ -1143,6 +1272,8 @@ export class ChatView {
       collapseBtn,
       kindLabel,
       headerContext,
+      activeLeafMarker,
+      branchNav,
       modelChip
         ? h("span", { class: "chip message-model-chip", text: modelChip })
         : null,
@@ -1385,6 +1516,254 @@ export class ChatView {
         open: false,
       }),
     );
+    return article;
+  }
+
+  sessionLabelFor(id) {
+    const key = String(id || "");
+    if (!key) return "";
+    if (this.sessionLabel) {
+      try {
+        const label = this.sessionLabel(key);
+        if (label) return String(label);
+      } catch {
+        // Fall through to the raw id.
+      }
+    }
+    return key;
+  }
+
+  renderBackgroundResultCard(model) {
+    const status = String(model.status || "completed");
+    const normalizedStatus = status.toLowerCase();
+    const errorText = String(model.error || "");
+    const failed =
+      Boolean(errorText) ||
+      normalizedStatus === "failed" ||
+      normalizedStatus === "error";
+    const cancelled =
+      !failed &&
+      (normalizedStatus === "cancelled" ||
+        normalizedStatus === "canceled" ||
+        normalizedStatus === "stopped" ||
+        normalizedStatus === "interrupted");
+    const icon = failed ? "!" : cancelled ? "■" : "✓";
+    const title = failed
+      ? t("chat.backgroundResult.failed", "Background task failed")
+      : cancelled
+        ? t("chat.backgroundResult.cancelled", "Background task cancelled")
+        : t("chat.backgroundResult.completed", "Background task completed");
+    const toneClass = failed ? " tone-error" : cancelled ? " tone-cancelled" : "";
+    const statusClass = failed
+      ? "status-error"
+      : cancelled
+        ? "status-cancelled"
+        : "status-completed";
+    const statusLabel = t(`chat.streamStatus.${normalizedStatus}`, status);
+    const backgroundId = String(model.backgroundId || "");
+    const text = String(model.text || "");
+    const copyTextValue = text || errorText;
+
+    const header = h(
+      "header",
+      { class: "card-head background-result-head" },
+      h("span", {
+        class: "role-icon background-result-icon",
+        text: icon,
+        "aria-hidden": "true",
+      }),
+      h("span", { class: "card-title", text: title }),
+      backgroundId
+        ? h("span", {
+            class: "chip background-id-chip",
+            title: t("chat.backgroundResult.idTitle", "Background task: {id}").replace(
+              "{id}",
+              backgroundId,
+            ),
+            text: backgroundId,
+          })
+        : null,
+      h("span", { class: `chip ${statusClass}`, text: statusLabel }),
+      model.ts
+        ? h("time", { class: "time", text: formatClock(model.ts) })
+        : null,
+      copyTextValue
+        ? h("button", {
+            type: "button",
+            class: "tiny background-result-copy",
+            "data-copy-text": copyTextValue,
+            title: t("chat.backgroundResult.copyTitle", "Copy background result"),
+            text: t("chat.copy", "Copy"),
+          })
+        : null,
+    );
+
+    const bodyParts = [];
+    if (errorText) {
+      bodyParts.push(
+        h(
+          "div",
+          { class: "background-result-error" },
+          h("span", {
+            class: "background-result-error-label",
+            text: t("chat.backgroundResult.errorLabel", "Error"),
+          }),
+          h("span", {
+            class: "background-result-error-text",
+            text: errorText,
+          }),
+        ),
+      );
+    }
+    if (text) {
+      bodyParts.push(
+        h("div", {
+          class: "md reply-body background-result-body",
+          html: renderMarkdown(text),
+        }),
+      );
+    } else if (!errorText) {
+      bodyParts.push(
+        h("div", {
+          class: "field-hint",
+          text: t("chat.backgroundResult.noOutput", "(no output)"),
+        }),
+      );
+    }
+
+    return h(
+      "article",
+      {
+        class: `card background-result${toneClass}`,
+        dataset: {
+          entryId: model.id || "",
+          backgroundId,
+          status: normalizedStatus,
+        },
+      },
+      header,
+      ...bodyParts,
+    );
+  }
+
+  renderChildReportCard(model) {
+    const fromId = String(model.fromSession || "");
+    const direction = model.direction === "from_parent" ? "from_parent" : "from_child";
+    const label = this.sessionLabelFor(fromId) || fromId;
+    const fromText = t("chat.childReport.from", "from {session}").replace(
+      "{session}",
+      label || "?",
+    );
+    const title =
+      direction === "from_parent"
+        ? t("chat.childReport.parentTitle", "Parent report")
+        : t("chat.childReport.title", "Child report");
+    const port = String(model.port || "");
+    const version = model.version || 0;
+    const text = String(model.text || "");
+    const trimmed = text.trim();
+    const isShortNotification =
+      (port === "in.children" ||
+        port === "children" ||
+        port === "parent_summary") &&
+      (/^\[(?:CHILD LEFT|CATCH-UP|CHILD JOINED|CHILD MOVED)\]/i.test(trimmed) ||
+        (text.length <= 140 && !text.includes("\n")));
+
+    let fromChip;
+    if (this.onOpenSession && fromId) {
+      fromChip = h("button", {
+        type: "button",
+        class: "chip child-report-from clickable",
+        title: t("chat.childReport.openSession", "Open session: {session}").replace(
+          "{session}",
+          label || fromId,
+        ),
+        "data-open-session": fromId,
+        text: fromText,
+      });
+      fromChip.addEventListener("click", () => {
+        if (this.onOpenSession) this.onOpenSession(fromId);
+      });
+    } else {
+      fromChip = h("span", {
+        class: "chip child-report-from",
+        title: fromId,
+        text: fromText,
+      });
+    }
+
+    let toggle = null;
+    let body;
+    if (isShortNotification) {
+      body = trimmed
+        ? h("div", {
+            class: "md child-report-line",
+            html: renderMarkdown(text),
+          })
+        : h("div", {
+            class: "field-hint",
+            text: t("chat.childReport.empty", "(empty report)"),
+          });
+    } else {
+      body = trimmed
+        ? h("div", {
+            class: "md reply-body child-report-body",
+            html: renderMarkdown(text),
+          })
+        : h("div", {
+            class: "field-hint",
+            text: t("chat.childReport.empty", "(empty report)"),
+          });
+      if (trimmed) {
+        toggle = h("button", {
+          type: "button",
+          class: "tiny child-report-toggle",
+          text: t("chat.childReport.collapse", "Hide report"),
+        });
+      }
+    }
+
+    const article = h(
+      "article",
+      {
+        class: `card child-report${direction === "from_parent" ? " from-parent" : ""}`,
+        dataset: {
+          entryId: model.id || "",
+          fromSession: fromId,
+          port,
+          direction,
+        },
+      },
+      h(
+        "header",
+        { class: "card-head child-report-head" },
+        h("span", { class: "card-title", text: title }),
+        fromChip,
+        port
+          ? h("span", {
+              class: "chip child-report-port",
+              text: `${port}@v${version}`,
+            })
+          : null,
+        model.ts
+          ? h("time", { class: "time", text: formatClock(model.ts) })
+          : null,
+        toggle,
+      ),
+      body,
+    );
+
+    if (toggle) {
+      let expanded = true;
+      toggle.addEventListener("click", () => {
+        expanded = !expanded;
+        body.hidden = !expanded;
+        toggle.textContent = expanded
+          ? t("chat.childReport.collapse", "Hide report")
+          : t("chat.childReport.expand", "Show report");
+        article.classList.toggle("child-report-collapsed", !expanded);
+      });
+    }
     return article;
   }
 
@@ -2486,7 +2865,9 @@ export class ChatView {
     const id = String(proposal?.proposalId || "");
     if (!id || this.topicProposalIds.has(id)) return;
     this.topicProposalIds.add(id);
-    const title = String(proposal?.title || "New topic");
+    const title = String(
+      proposal?.title || t("chat.topicShift.defaultTitle", "New topic"),
+    );
     const harness = String(proposal?.harness || "");
     const confidence =
       typeof proposal?.confidence === "number"
@@ -2504,7 +2885,15 @@ export class ChatView {
         card.querySelector(".card-actions").replaceChildren(
           h("span", {
             class: "resolved-note",
-            text: accept ? `Started new session: ${title}` : "Continuing in this session",
+            text: accept
+              ? t(
+                  "chat.topicShift.resolvedChild",
+                  "Started child session: {title}",
+                ).replace("{title}", title)
+              : t(
+                  "chat.topicShift.resolvedContinue",
+                  "Continuing in this session",
+                ),
           }),
         );
       } catch (error) {
@@ -2519,12 +2908,12 @@ export class ChatView {
     const continueHere = h("button", {
       type: "button",
       class: "primary small",
-      text: "Continue here",
+      text: t("chat.topicShift.continueHere", "Continue here"),
     });
     const newSession = h("button", {
       type: "button",
       class: "ghost small",
-      text: "New session",
+      text: t("chat.topicShift.newChild", "Start child session"),
     });
     continueHere.addEventListener("click", () => decide(false, [continueHere, newSession]));
     newSession.addEventListener("click", () => decide(true, [continueHere, newSession]));
@@ -2538,7 +2927,7 @@ export class ChatView {
         fold({
           className: "message-fold user-prompt-fold",
           title: "📝",
-          tooltip: "Prompt",
+          tooltip: t("chat.kind.prompt", "Prompt"),
           hint: markdownToText(mainText, 90),
           body: h("div", { class: "md", html: renderMarkdown(mainText) }),
           open: false,
@@ -2553,14 +2942,26 @@ export class ChatView {
       h(
         "header",
         { class: "card-head" },
-        h("span", { class: "card-title", text: "TOPIC SHIFT SUGGESTED" }),
+        h("span", {
+          class: "card-title",
+          text: t("chat.topicShift.title", "TOPIC SHIFT SUGGESTED"),
+        }),
         harness ? h("span", { class: "chip", text: harness }) : null,
         confidence ? h("span", { class: "chip", text: confidence }) : null,
       ),
-      h("div", { class: "card-question", text: `New session: ${title}` }),
+      h("div", {
+        class: "card-question",
+        text: t("chat.topicShift.question", "New child session: {title}").replace(
+          "{title}",
+          title,
+        ),
+      }),
       h("div", {
         class: "card-guidance",
-        text: "This prompt looks like a new topic, so it has not been sent yet. Choose whether to continue in this session or start a new child session.",
+        text: t(
+          "chat.topicShift.guidance",
+          "This prompt looks like a new topic, so it has not been sent yet. Continue in this session or branch it into a new child session under this one.",
+        ),
       }),
       ...promptPreview,
       h("div", { class: "card-actions" }, continueHere, newSession),

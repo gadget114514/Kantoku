@@ -6,10 +6,24 @@ import { cacheRate, formatCost, formatTokens, percent, relativeTime, shortenPath
 import { t } from "./i18n.js";
 import { summarizeToolInput } from "./chat-model.js";
 
-function section(title, count, children, { open = true, className = "" } = {}) {
-  return h(
+function toSet(value) {
+  if (value instanceof Set) return value;
+  if (Array.isArray(value)) return new Set(value);
+  return new Set();
+}
+
+function section(
+  title,
+  count,
+  children,
+  { open = true, className = "", openState = null } = {},
+) {
+  const stateKey = className || title;
+  const rememberedOpen =
+    openState && openState.has(stateKey) ? openState.get(stateKey) : open;
+  const details = h(
     "details",
-    { class: `res-section ${className}`.trim(), open },
+    { class: `res-section ${className}`.trim(), open: rememberedOpen },
     h(
       "summary",
       { class: "res-head" },
@@ -18,6 +32,16 @@ function section(title, count, children, { open = true, className = "" } = {}) {
     ),
     h("div", { class: "res-body" }, children),
   );
+  if (openState) {
+    details.addEventListener("toggle", () => {
+      const nextOpen =
+        typeof details.open === "boolean"
+          ? details.open
+          : !(details.hasAttribute ? details.hasAttribute("open") : false);
+      openState.set(stateKey, nextOpen);
+    });
+  }
+  return details;
 }
 
 function empty(text) {
@@ -130,12 +154,33 @@ function usageRoles(usage) {
 }
 
 export class ResourcesView {
-  constructor({ container, onMcpToggle = null, onSelectSession = null, onCancelSession = null, onOpenPty = null } = {}) {
+  constructor({
+    container,
+    onMcpToggle = null,
+    onSelectSession = null,
+    onCancelSession = null,
+    onCancelBackground = null,
+    onOpenPty = null,
+    cancellingSessionIds = null,
+    cancellingBackgroundIds = null,
+  } = {}) {
     this.container = container;
     this.onMcpToggle = onMcpToggle;
     this.onSelectSession = onSelectSession;
     this.onCancelSession = onCancelSession;
+    this.onCancelBackground = onCancelBackground;
     this.onOpenPty = onOpenPty;
+    this.cancellingSessionIds = cancellingSessionIds;
+    this.cancellingBackgroundIds = cancellingBackgroundIds;
+    this.sectionOpenState = new Map();
+  }
+
+  renderSection(title, count, children, options = {}) {
+    const rendered = section(title, count, children, {
+      ...options,
+      openState: this.sectionOpenState,
+    });
+    return rendered;
   }
 
   render(state = {}) {
@@ -153,11 +198,21 @@ export class ResourcesView {
       skills = [],
       sessionProgress = null,
       context = null,
+      cancellingSessionIds = null,
+      cancellingBackgroundIds = null,
     } = state;
 
     this.container.replaceChildren();
     this.container.append(
-      this.renderBackgroundSessions(sessions, activeSessionId, agentStatus, graphNodes, sessionProgress),
+      this.renderBackgroundSessions(
+        sessions,
+        activeSessionId,
+        agentStatus,
+        graphNodes,
+        sessionProgress,
+        cancellingSessionIds ?? this.cancellingSessionIds,
+        cancellingBackgroundIds ?? this.cancellingBackgroundIds,
+      ),
     );
     this.container.append(
       this.renderWorkers(sessions, activeSessionId, agentStatus, graphNodes, sessionProgress),
@@ -171,30 +226,48 @@ export class ResourcesView {
     this.container.append(this.renderMemory(tasks, memoryHits));
   }
 
-  renderBackgroundSessions(sessions, activeSessionId, agentStatus, graphNodes, sessionProgress) {
+  renderBackgroundSessions(
+    sessions,
+    activeSessionId,
+    agentStatus,
+    graphNodes,
+    sessionProgress,
+    cancellingSessionIds = this.cancellingSessionIds,
+    cancellingBackgroundIds = this.cancellingBackgroundIds,
+  ) {
+    const activeId = String(activeSessionId || "");
     const activeRuns = Array.isArray(agentStatus?.activeRuns)
       ? agentStatus.activeRuns
       : [];
     const backgroundSessions = activeRuns.filter((run) => {
       const sid = String(run?.sessionId || "");
-      return sid && sid !== String(activeSessionId || "");
+      return sid && sid !== activeId;
     });
+    const backgroundRuns = Array.isArray(agentStatus?.backgroundRuns)
+      ? agentStatus.backgroundRuns.filter((run) => Boolean(run?.backgroundId))
+      : [];
+    const cancellingSessions = toSet(cancellingSessionIds);
+    const cancellingBackgrounds = toSet(cancellingBackgroundIds);
     const sessionById = new Map(
       sessions.map((item) => [String(item.sessionId || ""), item]),
     );
     const nodeById = new Map(
       graphNodes.map((item) => [String(item.sessionId || ""), item]),
     );
-    const body = [];
-    for (const run of backgroundSessions) {
-      const sessionId = String(run.sessionId || "");
+    const sessionTitleFor = (sessionId) => {
       const session = sessionById.get(sessionId);
       const node = nodeById.get(sessionId);
-      const title =
+      return (
         session?.purpose ||
         session?.title ||
         node?.purpose ||
-        sessionId;
+        sessionId
+      );
+    };
+    const body = [];
+    for (const run of backgroundSessions) {
+      const sessionId = String(run.sessionId || "");
+      const title = sessionTitleFor(sessionId);
       const open = h("button", {
         type: "button",
         class: "worker-run-title",
@@ -230,12 +303,17 @@ export class ResourcesView {
         actions.append(focusBtn);
       }
       if (this.onCancelSession) {
+        const cancelling = cancellingSessions.has(sessionId);
         const stopBtn = h("button", {
           type: "button",
           class: "small ghost danger",
-          text: t("resources.backgroundSession.stop", "Stop"),
+          text: cancelling
+            ? t("resources.backgroundSession.stopping", "Stopping…")
+            : t("resources.backgroundSession.stop", "Stop"),
           title: t("resources.backgroundSession.stop.hint", "Stop this background session"),
+          disabled: cancelling,
         });
+        if (cancelling) stopBtn.disabled = true;
         stopBtn.addEventListener("click", async () => {
           stopBtn.disabled = true;
           try {
@@ -270,21 +348,141 @@ export class ResourcesView {
         ),
       );
     }
+    for (const run of backgroundRuns) {
+      const backgroundId = String(run.backgroundId || "");
+      const sessionId = String(run.sessionId || "");
+      const title = sessionTitleFor(sessionId);
+      const open = h("button", {
+        type: "button",
+        class: "worker-run-title",
+        text: title,
+        title: t(
+          "resources.backgroundTask.open.title",
+          "Open this background task's session: {title}\n{id}",
+        )
+          .replace("{title}", title)
+          .replace("{id}", sessionId),
+      });
+      if (this.onSelectSession && sessionId) {
+        open.addEventListener("click", () => this.onSelectSession(sessionId));
+      }
+      const progress =
+        run.progress ||
+        (sessionProgress && typeof sessionProgress.get === "function"
+          ? sessionProgress.get(sessionId)
+          : null);
+      const progressText = workerProgressText(progress);
+      const phaseText = workerPhaseText(run);
+      const detailParts = [];
+      if (progressText) detailParts.push(progressText);
+      if (phaseText && phaseText !== progressText) detailParts.push(phaseText);
+      if (detailParts.length === 0 && sessionId) detailParts.push(sessionId);
+      const detailText = detailParts.join(" · ");
+
+      const actions = h("div", { class: "bg-session-actions" });
+      if (this.onSelectSession && sessionId && sessionId !== activeId) {
+        const focusBtn = h("button", {
+          type: "button",
+          class: "small ghost",
+          text: t("resources.backgroundSession.open", "Open"),
+          title: t("resources.backgroundSession.open.hint", "Bring this session to the foreground"),
+        });
+        focusBtn.addEventListener("click", () => this.onSelectSession(sessionId));
+        actions.append(focusBtn);
+      }
+      if (this.onCancelBackground) {
+        const cancelling = cancellingBackgrounds.has(backgroundId);
+        const stopBtn = h("button", {
+          type: "button",
+          class: "small ghost danger",
+          text: cancelling
+            ? t("resources.backgroundTask.stopping", "Stopping…")
+            : t("resources.backgroundSession.stop", "Stop"),
+          title: t(
+            "resources.backgroundTask.stop.hint",
+            "Stop this background task",
+          ),
+          disabled: cancelling,
+        });
+        if (cancelling) stopBtn.disabled = true;
+        stopBtn.addEventListener("click", async () => {
+          stopBtn.disabled = true;
+          try {
+            await this.onCancelBackground(backgroundId);
+          } catch {
+            stopBtn.disabled = false;
+          }
+        });
+        actions.append(stopBtn);
+      }
+      const badges = [
+        h("span", {
+          class: "chip tiny-chip bg-id-chip",
+          text: backgroundId,
+          title: t(
+            "resources.backgroundTask.id.title",
+            "Background task ID: {id}",
+          ).replace("{id}", backgroundId),
+        }),
+      ];
+      if (run.approvalPending) {
+        badges.push(
+          h("span", {
+            class: "chip tiny-chip approval-pending-chip",
+            text: t(
+              "resources.backgroundTask.approvalPending",
+              "Approval pending",
+            ),
+            title: t(
+              "resources.backgroundTask.approvalPending.title",
+              "This background task is waiting for danger-command approval",
+            ),
+          }),
+        );
+      }
+      body.push(
+        h(
+          "div",
+          {
+            class: "worker-row running bg-session-row bg-task-row",
+            dataset: { backgroundId },
+          },
+          h("span", { class: "status-dot running", text: "●" }),
+          h(
+            "div",
+            { class: "worker-run-main" },
+            h(
+              "div",
+              { class: "worker-run-top" },
+              open,
+              ...badges,
+              actions,
+            ),
+            h("div", {
+              class: "worker-detail",
+              text: detailText,
+              title: detailText,
+            }),
+          ),
+        ),
+      );
+    }
+    const total = backgroundSessions.length + backgroundRuns.length;
     if (body.length === 0) {
       body.push(
         empty(
           t(
             "resources.backgroundSessions.empty",
-            "No isolated background sessions running.",
+            "No background tasks running.",
           ),
         ),
       );
     }
-    return section(
-      t("resources.section.backgroundSessions", "BACKGROUND SESSIONS"),
-      backgroundSessions.length,
+    return this.renderSection(
+      t("resources.section.backgroundSessions", "BACKGROUND TASKS"),
+      total,
       body,
-      { open: backgroundSessions.length > 0, className: "background-sessions" },
+      { open: total > 0, className: "background-sessions" },
     );
   }
 
@@ -403,7 +601,7 @@ export class ResourcesView {
       workerCount += 1;
     }
     if (body.length === 0) body.push(empty(t("resources.workers.empty", "No workers running.")));
-    return section(t("resources.section.workers", "WORKERS"), workerCount, body, { className: "workers" });
+    return this.renderSection(t("resources.section.workers", "WORKERS"), workerCount, body, { className: "workers" });
   }
 
   renderMcp(mcp) {
@@ -477,7 +675,7 @@ export class ResourcesView {
         ),
       );
     }
-    return section(t("resources.section.mcp", "MCP SERVERS"), servers.length, body, { className: "mcp" });
+    return this.renderSection(t("resources.section.mcp", "MCP SERVERS"), servers.length, body, { className: "mcp" });
   }
 
   renderContext(context) {
@@ -512,7 +710,7 @@ export class ResourcesView {
       ),
       h("div", { class: "context-card-bar" }, fill),
     );
-    return section(t("resources.section.context", "CONTEXT"), null, body, {
+    return this.renderSection(t("resources.section.context", "CONTEXT"), null, body, {
       className: "context",
     });
   }
@@ -572,7 +770,7 @@ export class ResourcesView {
       }
       if (roles.length === 0) body.push(empty(t("resources.usage.roles.empty", "No role breakdown recorded.")));
     }
-    return section(t("resources.section.usage", "USAGE"), null, body, { className: "usage" });
+    return this.renderSection(t("resources.section.usage", "USAGE"), null, body, { className: "usage" });
   }
 
   renderLogs(activeSession, workspace) {
@@ -590,7 +788,7 @@ export class ResourcesView {
         }),
       );
     }
-    return section(t("resources.section.logs", "LOGS"), null, body, { open: false, className: "logs" });
+    return this.renderSection(t("resources.section.logs", "LOGS"), null, body, { open: false, className: "logs" });
   }
 
   renderFiles(activeSession, tasks, workspace) {
@@ -617,7 +815,7 @@ export class ResourcesView {
       copyRow(label, path),
     );
     if (body.length === 0) body.push(empty(t("resources.files.empty", "No related files recorded.")));
-    return section(t("resources.section.files", "FILES"), files.size, body, { open: false, className: "files" });
+    return this.renderSection(t("resources.section.files", "FILES"), files.size, body, { open: false, className: "files" });
   }
 
   renderMemory(tasks, memoryHits = []) {
@@ -646,7 +844,7 @@ export class ResourcesView {
       ),
     );
     if (body.length === 0) body.push(empty(t("resources.memory.empty", "No memory notes yet.")));
-    return section(t("resources.section.memory", "MEMORY"), entries.length, body, { open: false, className: "memory" });
+    return this.renderSection(t("resources.section.memory", "MEMORY"), entries.length, body, { open: false, className: "memory" });
   }
 
   renderSkills(skills = []) {
@@ -660,7 +858,7 @@ export class ResourcesView {
       ),
     );
     if (body.length === 0) body.push(empty(t("resources.skills.empty", "No skills loaded.")));
-    return section(t("resources.section.skills", "SKILLS"), list.length, body, {
+    return this.renderSection(t("resources.section.skills", "SKILLS"), list.length, body, {
       open: list.length > 0,
       className: "skills",
     });

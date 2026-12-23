@@ -19,6 +19,15 @@ import {
   truncate,
 } from "./js/format.js";
 import { buildSessionTree, flattenVisibleSessionTree } from "./js/session-tree.js";
+import {
+  buildSessionLineage,
+  collectDescendants,
+  pickNextActiveSessionAfterArchive,
+} from "./js/session-lineage.js";
+import {
+  buildForkSessionPref,
+  inheritParentSessionDefaults,
+} from "./js/session-prefs.js";
 import { buildTaskForest } from "./js/task-tree.js";
 import { TASK_ACTIONS, planBulkAction, taskActionPlan, toggleTaskPlan } from "./js/task-actions.js";
 import { ChatView } from "./js/chat.js";
@@ -34,6 +43,12 @@ import {
 import { SessionsView } from "./js/sessions.js";
 import { TasksView } from "./js/tasks.js";
 import { ResourcesView } from "./js/resources.js";
+import { BackgroundBarView } from "./js/background-bar.js";
+import {
+  buildBranchBarModel,
+  formatBranchList,
+  shortBranchId,
+} from "./js/branch-ui.js";
 import { GraphView, buildConnectParams } from "./js/graph-view.js";
 import {
   createPtyPanel,
@@ -268,6 +283,7 @@ const state = {
   agentStatus: null,
   activeSessionId: "",
   activeSession: null,
+  activeBranchInfo: null,
   activeContextTokens: null,
   activeSessionLastTs: "",
   activeWorktreeStatus: null,
@@ -290,6 +306,10 @@ const foregroundRunTokens = new Map();
 const backgroundingSessions = new Set();
 const backgroundedRunIds = new Set();
 const backgroundPreviewOpenIds = new Set();
+const cancellingBackgroundIds = new Set();
+const cancellingSessionIds = new Set();
+let backgroundBarView = null;
+let lineagePopoverOpen = false;
 const pendingTransforms = new Map();
 const earlyTransformResults = new Map();
 const sessionProgressBySession = new Map();
@@ -1388,6 +1408,8 @@ async function loadActiveSession({ seen = false } = {}) {
   const id = state.activeSessionId;
   if (!id) {
     state.activeSession = null;
+    state.activeBranchInfo = null;
+    renderBranchBar();
     return;
   }
   const token = ++selectionToken;
@@ -1398,11 +1420,12 @@ async function loadActiveSession({ seen = false } = {}) {
   }
   const [detail, read] = await Promise.all([
     attempt("session.get", { sessionId: id }),
-    attempt("session.read", { sessionId: id, limit: 0 }),
+    attempt("session.read", { sessionId: id, limit: 0, branchOnly: true }),
   ]);
   if (token !== selectionToken) return;
   if (!detail.ok) {
     state.activeSession = null;
+    state.activeBranchInfo = null;
     state.activeHarness = null;
     state.activeContextTokens = null;
     state.activeSessionLastTs = "";
@@ -1410,6 +1433,7 @@ async function loadActiveSession({ seen = false } = {}) {
     chat.clear();
     chat.showError(describeError(detail.error), detail.error?.data || null);
     renderHarnessPill();
+    renderBranchBar();
     return;
   }
   state.activeSession = detail.value;
@@ -1420,12 +1444,28 @@ async function loadActiveSession({ seen = false } = {}) {
     state.activeSessionLastTs =
       String(lastEntry?.ts || detail.value.session?.createdAt || "");
     state.activeContextTokens = contextTokensFromEntries(entries);
+    state.activeBranchInfo = {
+      activeLeaf: String(read.value.activeLeaf || ""),
+      leaves: Array.isArray(read.value.leaves) ? read.value.leaves : [],
+      branchPoints:
+        read.value.branchPoints && typeof read.value.branchPoints === "object"
+          ? read.value.branchPoints
+          : {},
+      branchMessageCount: entries.filter(
+        (entry) => entry && entry.type === "message",
+      ).length,
+      activeLeafTs: String(lastEntry?.ts || ""),
+    };
     chat.loadSession({
       sessionId: id,
       header: detail.value.session,
       entries,
       escalations: state.escalations.filter((item) => !item.answered),
       approvals: state.approvals,
+      activeLeaf: state.activeBranchInfo.activeLeaf,
+      leaves: state.activeBranchInfo.leaves,
+      branchPoints: state.activeBranchInfo.branchPoints,
+      branchInfo: state.activeBranchInfo,
     });
     chat.setProgress(sessionProgressBySession.get(id) || null);
     if (Number(read.value.matched) > entries.length && entries.length > 0) {
@@ -1445,7 +1485,15 @@ async function loadActiveSession({ seen = false } = {}) {
     state.activeSessionLastTs =
       String(detail.value.session?.createdAt || "");
     state.activeContextTokens = null;
-    chat.loadSession({ sessionId: id, header: detail.value.session, entries: [] });
+    state.activeBranchInfo = null;
+    chat.loadSession({
+      sessionId: id,
+      header: detail.value.session,
+      entries: [],
+      activeLeaf: "",
+      leaves: [],
+      branchPoints: {},
+    });
     chat.setProgress(sessionProgressBySession.get(id) || null);
     chat.showError(describeError(read.error), read.error?.data || null);
     renderHeader();
@@ -1467,7 +1515,9 @@ async function selectSession(id, { seen = true } = {}) {
     if (entry) entry.unread = false;
   }
   if (changed) {
+    lineagePopoverOpen = false;
     state.activeSession = null;
+    state.activeBranchInfo = null;
     state.activeHarness = null;
     state.activeContextTokens = null;
     state.activeSessionLastTs = "";
@@ -1489,7 +1539,7 @@ async function reloadActiveSessionEntries(
   const id = sessionId;
   if (!id) return;
   const [read, detail] = await Promise.all([
-    attempt("session.read", { sessionId: id, limit: 0 }),
+    attempt("session.read", { sessionId: id, limit: 0, branchOnly: true }),
     attempt("session.get", { sessionId: id }),
   ]);
   if (state.activeSessionId !== id) return;
@@ -1506,12 +1556,28 @@ async function reloadActiveSessionEntries(
     lastEntry?.ts || state.activeSession?.session?.createdAt || "",
   );
   state.activeContextTokens = contextTokensFromEntries(entries);
+  state.activeBranchInfo = {
+    activeLeaf: String(read.value.activeLeaf || ""),
+    leaves: Array.isArray(read.value.leaves) ? read.value.leaves : [],
+    branchPoints:
+      read.value.branchPoints && typeof read.value.branchPoints === "object"
+        ? read.value.branchPoints
+        : {},
+    branchMessageCount: entries.filter(
+      (entry) => entry && entry.type === "message",
+    ).length,
+    activeLeafTs: String(lastEntry?.ts || ""),
+  };
   chat.loadSession({
     sessionId: id,
     header: state.activeSession?.session || null,
     entries,
     escalations: state.escalations.filter((item) => !item.answered),
     approvals: state.approvals,
+    activeLeaf: state.activeBranchInfo.activeLeaf,
+    leaves: state.activeBranchInfo.leaves,
+    branchPoints: state.activeBranchInfo.branchPoints,
+    branchInfo: state.activeBranchInfo,
   });
   chat.setProgress(sessionProgressBySession.get(id) || null);
   if (Number(read.value.matched) > entries.length && entries.length > 0) {
@@ -1639,6 +1705,7 @@ function rebuildSessionTree() {
     runningSessionIds: activeRunningSessionIds(),
     approvalSessionIds,
     unreadSessionIds: completionNoticeSessions,
+    backgroundRunCounts: state.agentStatus?.backgroundRuns || [],
   });
 }
 
@@ -1648,7 +1715,9 @@ function renderAll() {
   renderHeader();
   renderSessions();
   renderTasks();
+  renderLineageBar();
   renderBackgroundBar();
+  renderBranchBar();
   renderResources();
   renderGraph();
   renderBadges();
@@ -2176,6 +2245,212 @@ function renderHeader() {
   renderHarnessPill();
   renderSessionProviderModelControls();
   renderActivity();
+  renderLineageBar();
+  renderBranchBar();
+}
+
+function renderLineageBar() {
+  const bar = $("chat-lineage-bar");
+  if (!bar) return;
+  const lineage = buildSessionLineage(
+    state.activeSessionId,
+    state.leftTree?.byId || new Map(),
+  );
+  if (!state.activeSessionId || !lineage.visible) {
+    lineagePopoverOpen = false;
+    bar.hidden = true;
+    bar.replaceChildren();
+    return;
+  }
+  if (lineage.children.length === 0) lineagePopoverOpen = false;
+  bar.hidden = false;
+
+  const left = h("div", { class: "lineage-left" });
+  if (lineage.parent) {
+    const parentTitle = lineage.parent.title || lineage.parent.id;
+    left.append(
+      h("button", {
+        type: "button",
+        class: "small ghost lineage-parent-btn",
+        text: t("lineage.parent", "↑ Parent"),
+        title: t(
+          "lineage.parent.title",
+          "Go to parent session: {title}",
+        ).replace("{title}", parentTitle),
+        onClick: () => selectSession(lineage.parent.id),
+      }),
+    );
+  }
+  const crumbs = h("span", { class: "lineage-crumbs" });
+  for (const ancestor of lineage.ancestors) {
+    if (crumbs.childNodes.length > 0) {
+      crumbs.append(h("span", { class: "lineage-sep", text: "›" }));
+    }
+    crumbs.append(
+      h("button", {
+        type: "button",
+        class: "lineage-crumb lineage-ancestor",
+        text: truncate(ancestor.title || ancestor.id, 24),
+        title: ancestor.title || ancestor.id,
+        onClick: () => selectSession(ancestor.id),
+      }),
+    );
+  }
+  if (lineage.current) {
+    if (crumbs.childNodes.length > 0) {
+      crumbs.append(h("span", { class: "lineage-sep", text: "›" }));
+    }
+    const currentTitle = lineage.current.title || lineage.current.id;
+    crumbs.append(
+      h("span", {
+        class: "lineage-crumb lineage-current",
+        text: truncate(currentTitle, 24),
+        title: currentTitle,
+        "aria-current": "page",
+      }),
+    );
+  }
+  left.append(crumbs);
+
+  const right = h("div", { class: "lineage-actions" });
+  let popoverEl = null;
+  if (lineage.children.length > 0) {
+    const buttonChildren = [
+      h("span", {
+        class: "lineage-children-label",
+        text: t("lineage.children", "Children ({count})").replace(
+          "{count}",
+          String(lineage.children.length),
+        ),
+      }),
+    ];
+    if (lineage.runningChildCount > 0) {
+      buttonChildren.push(
+        h(
+          "span",
+          {
+            class: "lineage-running-count",
+            title: t(
+              "lineage.running.title",
+              "{count} child session(s) running",
+            ).replace("{count}", String(lineage.runningChildCount)),
+          },
+          h("span", { class: "lineage-running-dot", "aria-hidden": "true" }),
+          String(lineage.runningChildCount),
+        ),
+      );
+    }
+    if (lineage.attentionChildCount > 0) {
+      buttonChildren.push(
+        h("span", {
+          class: "lineage-attention-badge",
+          text: `! ${lineage.attentionChildCount}`,
+          title: t(
+            "lineage.attention.title",
+            "{count} child session(s) need attention",
+          ).replace("{count}", String(lineage.attentionChildCount)),
+        }),
+      );
+    }
+    right.append(
+      h(
+        "button",
+        {
+          type: "button",
+          class: "small ghost lineage-children-btn",
+          title: t(
+            "lineage.children.title",
+            "Show child sessions of the current session",
+          ),
+          "aria-haspopup": "menu",
+          "aria-expanded": lineagePopoverOpen ? "true" : "false",
+          onClick: (event) => {
+            event.stopPropagation();
+            lineagePopoverOpen = !lineagePopoverOpen;
+            renderLineageBar();
+          },
+        },
+        buttonChildren,
+      ),
+    );
+    if (lineagePopoverOpen) {
+      const popover = h("div", {
+        class: "lineage-popover",
+        role: "menu",
+      });
+      for (const child of lineage.children) {
+        const node = state.leftTree?.byId?.get?.(child.id);
+        const updated = String(node?.updatedAt || "");
+        const updatedText = relativeTime(updated);
+        popover.append(
+          h(
+            "button",
+            {
+              type: "button",
+              class: "lineage-popover-item",
+              role: "menuitem",
+              title: t("lineage.child.open", "Open child session: {title}")
+                .replace("{title}", child.title || child.id),
+              onClick: () => {
+                lineagePopoverOpen = false;
+                renderLineageBar();
+                selectSession(child.id);
+              },
+            },
+            h("span", {
+              class: `lineage-dot lineage-dot-${child.kind}`,
+              "aria-hidden": "true",
+            }),
+            h(
+              "span",
+              { class: "lineage-popover-body" },
+              h("span", {
+                class: "lineage-popover-title",
+                text: truncate(child.title || child.id, 48),
+                title: child.title || child.id,
+              }),
+              updatedText
+                ? h("span", {
+                    class: "lineage-popover-updated",
+                    text: updatedText,
+                    title: updated,
+                  })
+                : null,
+            ),
+            child.backgroundCount > 0
+              ? h("span", {
+                  class: "lineage-popover-bg",
+                  text: `↻ ${child.backgroundCount}`,
+                  title: t(
+                    "lineage.child.background",
+                    "{count} background task(s)",
+                  ).replace("{count}", String(child.backgroundCount)),
+                })
+              : null,
+          ),
+        );
+      }
+      popoverEl = popover;
+    }
+  }
+  right.append(
+    h("button", {
+      type: "button",
+      class: "small ghost lineage-new-child-btn",
+      text: "+ Child",
+      title: t(
+        "lineage.newChild.title",
+        "Create a new child session of the current session",
+      ),
+      onClick: () => {
+        lineagePopoverOpen = false;
+        openNewSessionDialog({ parentSessionId: state.activeSessionId });
+      },
+    }),
+  );
+
+  const main = h("div", { class: "lineage-bar-main" }, left, right);
+  bar.replaceChildren(main, popoverEl);
 }
 
 function normalizeProgressStep(step, index) {
@@ -2448,6 +2723,7 @@ function renderSessions() {
     activeSessionId: state.activeSessionId,
     runningSessionIds: activeRunningSessionIds(),
   });
+  renderLineageBar();
 }
 
 function renderTasks() {
@@ -2486,11 +2762,19 @@ function scheduleResourcesRender() {
 }
 
 function renderGraph() {
+  const approvalSessionIds = new Set(
+    (state.approvals || [])
+      .map((request) => request?.sessionId)
+      .filter(Boolean),
+  );
   graphView.render({
     nodes: state.graphNodes,
     edges: state.graphEdges,
     projects: state.projects,
     activeSessionId: state.activeSessionId,
+    runningSessionIds: activeRunningSessionIds(),
+    approvalSessionIds,
+    backgroundRunCounts: state.agentStatus?.backgroundRuns || [],
   });
 }
 
@@ -2817,6 +3101,8 @@ function normalizeAgentStatus(status) {
           run?.progress && typeof run.progress === "object"
             ? run.progress
             : null,
+        approvalPending: Boolean(run?.approvalPending),
+        approvalSuggestionId: String(run?.approvalSuggestionId || ""),
       });
     }
   }
@@ -2838,6 +3124,8 @@ function applyAgentStatus(status) {
     renderComposerQueue();
   }
   renderBackgroundBar();
+  rebuildSessionTree();
+  renderSessions();
   scheduleResourcesRender();
 }
 
@@ -2854,31 +3142,6 @@ function clearForegroundAgentRun(sessionId) {
     runId: primary?.runId || "",
     partialText: primary?.partialText || "",
   };
-}
-
-function describeBackgroundPhase(run) {
-  const phase = String(run?.phase || "");
-  if (phase === "compacting") {
-    return t("resources.worker.activity.compacting", "Compacting context…");
-  }
-  if (phase === "tool") {
-    const tool = String(run?.lastTool || "").trim();
-    if (tool) {
-      const label = t("resources.worker.activity.tool", "Running {tool}").replace(
-        "{tool}",
-        tool,
-      );
-      return run?.lastArguments ? `${label}: ${truncate(String(run.lastArguments), 48)}` : label;
-    }
-    return t("resources.worker.activity.running", "Working…");
-  }
-  if (phase === "streaming" || String(run?.partialText || "").trim()) {
-    return t("resources.worker.activity.streaming", "Generating response…");
-  }
-  if (phase === "thinking") {
-    return t("resources.worker.activity.thinking", "Waiting for LLM response…");
-  }
-  return t("chat.background.running", "Running in background…");
 }
 
 function updateBackgroundRunFromEvent(type, params = {}) {
@@ -2902,11 +3165,18 @@ function updateBackgroundRunFromEvent(type, params = {}) {
       lastTool: "",
       lastArguments: "",
       progress: null,
+      approvalPending: false,
+      approvalSuggestionId: "",
     };
     bgRuns.push(run);
   }
   if (!run) return;
-  if (type === "agent.text_delta") {
+  if (type === "agent.command_suggestion") {
+    if (params.requiresApproval) {
+      run.approvalPending = true;
+      run.approvalSuggestionId = String(params.suggestionId || "");
+    }
+  } else if (type === "agent.text_delta") {
     run.partialText += String(params.text ?? "");
     run.phase = "streaming";
   } else if (type === "agent.step_committed") {
@@ -2930,6 +3200,8 @@ function updateBackgroundRunFromEvent(type, params = {}) {
   }
   state.agentStatus = { ...base, backgroundRuns: bgRuns };
   renderBackgroundBar();
+  rebuildSessionTree();
+  renderSessions();
   scheduleResourcesRender();
 }
 
@@ -2940,7 +3212,17 @@ function removeBackgroundRun({ backgroundId = "", runId = "" } = {}) {
     if (runId && item.runId === runId) return false;
     return true;
   });
-  if (backgroundId) backgroundPreviewOpenIds.delete(backgroundId);
+  if (backgroundId) {
+    backgroundPreviewOpenIds.delete(backgroundId);
+    cancellingBackgroundIds.delete(backgroundId);
+  }
+  if (runId) {
+    for (const item of bgRuns) {
+      if (item.runId === runId && item.backgroundId) {
+        cancellingBackgroundIds.delete(item.backgroundId);
+      }
+    }
+  }
   state.agentStatus = { ...base, backgroundRuns: bgRuns };
   renderBackgroundBar();
 }
@@ -2948,83 +3230,202 @@ function removeBackgroundRun({ backgroundId = "", runId = "" } = {}) {
 function renderBackgroundBar() {
   const bar = $("chat-background-bar");
   if (!bar) return;
+  if (!backgroundBarView) {
+    backgroundBarView = new BackgroundBarView({
+      bar,
+      onTogglePreview: (bgId) => {
+        if (backgroundPreviewOpenIds.has(bgId)) {
+          backgroundPreviewOpenIds.delete(bgId);
+        } else {
+          backgroundPreviewOpenIds.add(bgId);
+        }
+        renderBackgroundBar();
+      },
+      onStop: async (bgId) => {
+        cancellingBackgroundIds.add(bgId);
+        renderBackgroundBar();
+        try {
+          await call("agent.cancel", { backgroundId: bgId });
+          showToast(t("composer.interrupt.toast", "Interrupt requested"));
+        } catch (error) {
+          cancellingBackgroundIds.delete(bgId);
+          renderBackgroundBar();
+          showToast(describeError(error), { kind: "error" });
+        }
+      },
+    });
+  }
   const activeSessionId = String(state.activeSessionId || "");
   const runs = (state.agentStatus?.backgroundRuns || []).filter(
     (item) => !activeSessionId || item.sessionId === activeSessionId,
   );
-  if (runs.length === 0 || !activeSessionId) {
+  backgroundBarView.render(activeSessionId ? runs : [], {
+    openIds: backgroundPreviewOpenIds,
+    cancellingIds: cancellingBackgroundIds,
+  });
+}
+
+function renderBranchBar() {
+  const bar = $("chat-branch-bar");
+  if (!bar) return;
+  const model = buildBranchBarModel(state.activeBranchInfo || {});
+  if (!state.activeSessionId || !model.visible) {
     bar.hidden = true;
     bar.replaceChildren();
     return;
   }
   bar.hidden = false;
-  const nodes = runs.map((run) => {
-    const bgId = run.backgroundId;
-    const isOpen = backgroundPreviewOpenIds.has(bgId);
-    const previewBtn = h("button", {
-      type: "button",
-      class: "small ghost bg-bar-btn",
-      text: isOpen
-        ? t("chat.background.hide", "Hide")
-        : t("chat.background.preview", "Output"),
-      title: t("chat.background.preview.title", "Toggle live background output preview"),
-    });
-    previewBtn.addEventListener("click", () => {
-      if (backgroundPreviewOpenIds.has(bgId)) {
-        backgroundPreviewOpenIds.delete(bgId);
-      } else {
-        backgroundPreviewOpenIds.add(bgId);
-      }
-      renderBackgroundBar();
-    });
-
-    const stopBtn = h("button", {
-      type: "button",
-      class: "small ghost danger bg-bar-btn",
-      text: t("chat.background.stop", "Stop"),
-      title: t("chat.background.stop.title", "Stop this background task"),
-    });
-    stopBtn.addEventListener("click", async () => {
-      stopBtn.disabled = true;
-      try {
-        await call("agent.cancel", { backgroundId: bgId });
-        showToast(t("composer.interrupt.toast", "Interrupt requested"));
-      } catch (error) {
-        stopBtn.disabled = false;
-        showToast(describeError(error), { kind: "error" });
-      }
-    });
-
-    const row = h(
-      "div",
-      { class: "bg-bar-row" },
-      h("span", { class: "bg-bar-spinner", "aria-hidden": "true" }),
-      h("span", { class: "chip tiny-chip bg-bar-id", text: bgId }),
-      h("span", {
-        class: "bg-bar-status",
-        text: describeBackgroundPhase(run),
-        title: describeBackgroundPhase(run),
-      }),
-      h("div", { class: "bg-bar-actions" }, previewBtn, stopBtn),
-    );
-
-    const children = [row];
-    if (isOpen) {
-      const previewText =
-        String(run.partialText || "").trim() ||
-        (run.lastTool
-          ? `${run.lastTool}${run.lastArguments ? `: ${run.lastArguments}` : ""}`
-          : t("chat.background.preview.empty", "Waiting for output…"));
-      children.push(
-        h("pre", {
-          class: "bg-bar-preview mono",
-          text: previewText,
-        }),
-      );
-    }
-    return h("div", { class: "bg-bar-item" }, children);
+  const running = isActiveRunInProgress();
+  const runningReason = t(
+    "branch.switcher.running",
+    "Cannot switch branches while the agent is running",
+  );
+  const summary = t("branch.bar.summary", "Branch {index}/{total}")
+    .replace("{index}", String(model.activeIndex || 0))
+    .replace("{total}", String(model.total));
+  const messageCount = t("branch.bar.messages", "{count} messages").replace(
+    "{count}",
+    String(model.messageCount),
+  );
+  const switchButton = h("button", {
+    type: "button",
+    class: "small ghost branch-bar-switch",
+    text: t("branch.bar.switch", "Switch branch… (`/tree`)"),
+    title: running
+      ? runningReason
+      : t(
+          "branch.bar.switch.title",
+          "Open the branch switcher (/tree)",
+        ),
+    onClick: () => openBranchSwitcherModal(),
   });
-  bar.replaceChildren(...nodes);
+  bar.replaceChildren(
+    h(
+      "div",
+      { class: "branch-bar-main" },
+      h("span", {
+        class: "branch-bar-summary",
+        text: `⑂ ${summary}`,
+      }),
+      h("span", {
+        class: "branch-bar-leaf",
+        text: model.activeLabel,
+        title: model.activeLeafId || model.activeLabel,
+      }),
+      h("span", {
+        class: "branch-bar-messages",
+        text: messageCount,
+      }),
+      h("span", { class: "branch-bar-actions" }, switchButton),
+    ),
+  );
+}
+
+function openBranchSwitcherModal() {
+  if (!state.activeSessionId) {
+    showToast(t("composer.attach.selectSession", "Select a session first"), {
+      kind: "info",
+    });
+    return null;
+  }
+  const leaves = formatBranchList(state.activeBranchInfo || {});
+  const running = isActiveRunInProgress();
+  const runningReason = t(
+    "branch.switcher.running",
+    "Cannot switch branches while the agent is running",
+  );
+  const list = h("div", { class: "branch-switcher-list" });
+  if (leaves.length === 0) {
+    list.append(
+      h("div", {
+        class: "branch-switcher-empty",
+        text: t("branch.switcher.empty", "No branches found."),
+      }),
+    );
+  }
+  let modal = null;
+  for (const leaf of leaves) {
+    const active = Boolean(leaf.isActive);
+    const roleText =
+      String(leaf.role || "").trim() ||
+      t("branch.switcher.roleUnknown", "message");
+    const timeText = formatClock(leaf.ts);
+    const countText = t(
+      "branch.switcher.messages",
+      "{count} messages",
+    ).replace("{count}", String(leaf.messageCount || 0));
+    const metaText = [roleText, timeText, countText].filter(Boolean).join(" · ");
+    const title = running
+      ? runningReason
+      : active
+        ? t("branch.switcher.active", "Active")
+        : t("branch.switcher.switchTitle", "Switch to this branch");
+    const item = h(
+      "button",
+      {
+        type: "button",
+        class: `branch-switcher-item${active ? " active" : ""}`,
+        title,
+        "aria-current": active ? "true" : null,
+      },
+      h(
+        "div",
+        { class: "branch-switcher-item-head" },
+        active
+          ? h("span", {
+              class: "branch-switcher-badge",
+              text: t("branch.switcher.active", "Active"),
+            })
+          : null,
+        h("span", {
+          class: "branch-switcher-label",
+          text: leaf.label || shortBranchId(leaf.entryId),
+        }),
+        leaf.label
+          ? h("span", {
+              class: "branch-switcher-id",
+              text: shortBranchId(leaf.entryId),
+            })
+          : null,
+      ),
+      h("div", { class: "branch-switcher-meta", text: metaText }),
+      h("div", {
+        class: "branch-switcher-preview",
+        text:
+          leaf.previewText ||
+          t("branch.switcher.noPreview", "(no preview)"),
+      }),
+    );
+    item.disabled = running;
+    item.addEventListener("click", async () => {
+      if (item.disabled) return;
+      if (modal) modal.close("branch");
+      await branchSession(leaf.entryId);
+    });
+    list.append(item);
+  }
+  const body = running
+    ? h(
+        "div",
+        { class: "branch-switcher-body" },
+        h("div", {
+          class: "branch-switcher-hint",
+          text: runningReason,
+        }),
+        list,
+      )
+    : list;
+  modal = openModal({
+    title: t("branch.switcher.title", "Branches"),
+    subtitle: t("branch.switcher.subtitle", "{count} branch(es)").replace(
+      "{count}",
+      String(leaves.length),
+    ),
+    body,
+    className: "branch-switcher-modal",
+    width: "560px",
+  });
+  return modal;
 }
 
 function updateAgentRunFromEvent(type, sessionId, params = {}) {
@@ -3233,11 +3634,18 @@ async function backgroundActiveRun() {
         lastTool: "",
         lastArguments: "",
         progress: null,
+        approvalPending: false,
+        approvalSuggestionId: "",
       });
       state.agentStatus = { ...base, backgroundRuns: bgRuns };
     }
+    if (cancelAllFollowUps(followUpQueues, sessionId) > 0) {
+      renderComposerQueue();
+    }
     chat.detachBackgroundRun();
     renderBackgroundBar();
+    rebuildSessionTree();
+    renderSessions();
     if (state.activeSessionId === sessionId) {
       await reloadActiveSessionEntries(sessionId);
       chat.appendNoticeEvent({
@@ -4118,6 +4526,10 @@ function sessionMenu(session, anchor) {
         toSession: item.sessionId,
       }),
     }));
+  const activeBranchCount =
+    session.id === state.activeSessionId && state.activeBranchInfo
+      ? Math.max(1, formatBranchList(state.activeBranchInfo).length)
+      : 1;
 
   openMenu(anchor, [
     { heading: truncate(session.title, 40) },
@@ -4251,19 +4663,12 @@ function sessionMenu(session, anchor) {
     {
       label: t("session.menu.newChild", "New child session"),
       icon: "＋",
-      onSelect: () =>
-        createSession({
-          parentSessionId: session.id,
-          purpose: t("session.menu.childPurpose", "Child session"),
-        }),
+      onSelect: () => openNewSessionDialog({ parentSessionId: session.id }),
     },
     {
       label: t("session.menu.fork", "Fork session"),
       icon: "⑃",
-      onSelect: async () => {
-        if (session.id !== state.activeSessionId) await selectSession(session.id, { seen: false });
-        await forkSession();
-      },
+      onSelect: () => openForkSessionDialog({ sessionId: session.id }),
     },
     ...(session.id === state.activeSessionId && state.activeSession?.activeLeaf
       ? [
@@ -4273,9 +4678,12 @@ function sessionMenu(session, anchor) {
             onSelect: () => labelEntry(state.activeSession.activeLeaf),
           },
           {
-            label: t("session.menu.branchLeaf", "Branch at active leaf"),
+            label: t(
+              "session.menu.branches",
+              "Switch branch… (`{count}`)",
+            ).replace("{count}", String(activeBranchCount)),
             icon: "⑂",
-            onSelect: () => branchSession(state.activeSession.activeLeaf),
+            onSelect: () => openBranchSwitcherModal(),
           },
           {
             label: t("session.menu.pruneLeaf", "Prune active leaf…"),
@@ -4318,23 +4726,174 @@ function sessionMenu(session, anchor) {
       label: t("session.menu.archive", "Archive session"),
       icon: "⌫",
       danger: true,
-      onSelect: async () => {
-        const ok = await confirmDialog({
-          title: t("session.menu.archive.title", "Archive {id}?").replace(
-            "{id}",
-            session.id,
-          ),
-          message: t(
-            "session.menu.archive.message",
-            "The session disappears from the tree; its log stays on disk.",
-          ),
-          confirmLabel: t("session.menu.archive.confirm", "Archive"),
-          danger: true,
-        });
-        if (ok) runAction("session.archive", { sessionId: session.id, approved: true });
-      },
+      onSelect: () => archiveSessionWithConfirmation(session),
     },
   ]);
+}
+
+async function archiveSessionAndEvacuate(
+  session,
+  { mode = "subtree", removedIds = new Set([session.id]), parentId = "", projectId = "" } = {},
+) {
+  const prevActiveId = String(state.activeSessionId || "");
+  const prevTreeById = state.leftTree?.byId || null;
+  const params =
+    mode === "reparent"
+      ? { sessionId: session.id, approved: true, parentSessionId: parentId }
+      : { sessionId: session.id, approved: true };
+  await call("session.archive", params);
+  await refreshSessionsNow();
+  if (removedIds.has(prevActiveId)) {
+    const nextId = pickNextActiveSessionAfterArchive({
+      activeSessionId: prevActiveId,
+      targetSessionId: session.id,
+      removedIds,
+      treeById: prevTreeById,
+      groups: state.leftTree?.groups || [],
+      sessions: state.sessions || [],
+      fallbackParentId: parentId,
+      fallbackProjectId: projectId,
+    });
+    if (nextId) {
+      await selectSession(nextId);
+    } else {
+      state.activeSessionId = "";
+      state.activeSession = null;
+      state.activeHarness = null;
+      state.activeContextTokens = null;
+      state.activeSessionLastTs = "";
+      state.activeWorktreeStatus = null;
+      state.activeBranchInfo = null;
+      chat.clear();
+      chat.setTitle("");
+      renderAll();
+    }
+  }
+  showToast(
+    t("session.menu.archive.done", "Session archived"),
+  );
+}
+
+async function archiveSessionWithConfirmation(session) {
+  if (!session?.id) return;
+  const treeById = state.leftTree?.byId || null;
+  const node = treeById?.get(session.id) || session;
+  const parentId = String(node.parentId ?? session.parentId ?? session.parentSessionId ?? "");
+  const projectId = String(node.projectId ?? session.projectId ?? "");
+  const targetActive =
+    isSessionRunInProgress(session.id) || (Number(node.backgroundCount) || 0) > 0;
+  const { descendants, activeDescendants } = collectDescendants(session.id, treeById);
+
+  if (descendants.length === 0) {
+    const ok = await confirmDialog({
+      title: t("session.menu.archive.title", "Archive {id}?").replace(
+        "{id}",
+        session.id,
+      ),
+      message: t(
+        "session.menu.archive.message",
+        "The session disappears from the tree; its log stays on disk.",
+      ),
+      details: targetActive
+        ? t(
+            "session.menu.archive.runningWarning",
+            "Warning: an agent or background task is currently running in this session. Consider stopping it before archiving.",
+          )
+        : null,
+      confirmLabel: t("session.menu.archive.confirm", "Archive"),
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await archiveSessionAndEvacuate(session, {
+        mode: "subtree",
+        removedIds: new Set([session.id]),
+        parentId,
+        projectId,
+      });
+    } catch (error) {
+      showToast(describeError(error), { kind: "error" });
+    }
+    return;
+  }
+
+  const previewLimit = 5;
+  const previewTitles = descendants
+    .slice(0, previewLimit)
+    .map((item) => `• ${item.title}`);
+  if (descendants.length > previewLimit) {
+    previewTitles.push(
+      t("session.menu.archive.descendantsMore", "… and {count} more").replace(
+        "{count}",
+        String(descendants.length - previewLimit),
+      ),
+    );
+  }
+  const warningParts = [
+    t(
+      "session.menu.archive.descendantsSummary",
+      "This session has {count} child/descendant session(s):\n{list}",
+    )
+      .replace("{count}", String(descendants.length))
+      .replace("{list}", previewTitles.join("\n")),
+  ];
+  if (targetActive || activeDescendants.length > 0) {
+    warningParts.push(
+      t(
+        "session.menu.archive.descendantsRunningWarning",
+        "Warning: {count} running session(s) or background task(s) are active in this subtree.",
+      ).replace(
+        "{count}",
+        String((targetActive ? 1 : 0) + activeDescendants.length),
+      ),
+    );
+  }
+
+  formModal({
+    title: t("session.menu.archive.title", "Archive {id}?").replace(
+      "{id}",
+      session.id,
+    ),
+    subtitle: warningParts.join("\n\n"),
+    submitLabel: t("session.menu.archive.confirm", "Archive"),
+    fields: [
+      {
+        name: "mode",
+        label: t("session.menu.archive.modeLabel", "Child sessions"),
+        type: "select",
+        value: "reparent",
+        options: [
+          {
+            value: "reparent",
+            label: t(
+              "session.menu.archive.modeReparent",
+              "Keep {count} child session(s) (promote to parent / group root)",
+            ).replace("{count}", String(descendants.length)),
+          },
+          {
+            value: "subtree",
+            label: t(
+              "session.menu.archive.modeSubtree",
+              "Archive this session and all {count} descendant(s) together",
+            ).replace("{count}", String(descendants.length)),
+          },
+        ],
+      },
+    ],
+    onSubmit: async (values) => {
+      const mode = values.mode === "subtree" ? "subtree" : "reparent";
+      const removedIds = new Set([session.id]);
+      if (mode === "subtree") {
+        for (const item of descendants) removedIds.add(item.id);
+      }
+      await archiveSessionAndEvacuate(session, {
+        mode,
+        removedIds,
+        parentId,
+        projectId,
+      });
+    },
+  });
 }
 
 async function moveSession(sessionId, target) {
@@ -4759,6 +5318,7 @@ async function createSession({
   provider = "",
   model = "",
   apiKeySpec = "",
+  message = "",
   useWorktree = false,
 }) {
   const cleanFolders = [
@@ -4769,6 +5329,8 @@ async function createSession({
     ),
   ];
   const primaryCwd = cleanFolders[0] || cwd || state.workspace?.workspace || "";
+  const defaultProvider =
+    state.selectedProvider || state.providerConfig?.providerKind || "";
   const harnessId = String(harness || "coding").toLowerCase();
   const params = { purpose, harness: harnessId };
   if (parentSessionId) params.parentSessionId = parentSessionId;
@@ -4778,6 +5340,7 @@ async function createSession({
   if (provider) params.provider = provider;
   if (model) params.model = model;
   if (apiKeySpec) params.apiKeySpec = apiKeySpec;
+  if (message) params.message = message;
   if (useWorktree) params.useWorktree = true;
   try {
     const result = await call("session.create", params);
@@ -4797,10 +5360,14 @@ async function createSession({
         folders: effectiveFolders,
         harness: harnessId,
         writableDir: writableDir,
-        provider: provider || "opencode",
+        provider: provider || defaultProvider,
         model: model || sessionModelLabel(),
         apiKeySpec: apiKeySpec || "",
       });
+      if (parentSessionId) {
+        state.collapsedSessions.delete(parentSessionId);
+        saveCollapsed();
+      }
     }
     if (useWorktree && result?.data?.worktreeSkipped) {
       showToast(
@@ -4887,6 +5454,41 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
     (state.workspace?.model && state.workspace.model !== "default"
       ? state.workspace.model
       : "subq-savant-1.4-free");
+  const isChildSession = Boolean(parentSessionId);
+  const workspaceRoot = state.workspace?.workspace || "";
+  const parentSession = isChildSession
+    ? state.sessions.find((item) => item.sessionId === parentSessionId)
+    : null;
+  const parentNode = isChildSession
+    ? state.graphNodes.find((item) => item.sessionId === parentSessionId)
+    : null;
+  const parentTitle =
+    parentSession?.purpose || parentNode?.purpose || parentSessionId;
+  const inherited = isChildSession
+    ? inheritParentSessionDefaults(parentSessionId, {
+        sessionPrefs: state.sessionPrefs || loadSessionPrefs(),
+        sessions: state.sessions,
+        graphNodes: state.graphNodes,
+        workspace: workspaceRoot,
+        fallback: {
+          provider: defaultProvider,
+          model: defaultModel,
+          harness: sessionHarnessId(),
+          writableDir: workspaceRoot,
+          folders: workspaceRoot ? [workspaceRoot] : [],
+        },
+      })
+    : null;
+  const initialProviderId = inherited?.provider || defaultProvider;
+  const initialModelValue = inherited?.model || defaultModel;
+  const initialHarness = inherited?.harness || "coding";
+  const initialFolders =
+    inherited?.folders?.length > 0
+      ? inherited.folders
+      : workspaceRoot
+        ? [workspaceRoot]
+        : [];
+  const initialWritableDir = inherited?.writableDir || workspaceRoot;
   await loadProviderEntries();
   // The demo bridge and older hosts may not answer provider.list; keep the
   // classic four built-ins as a fallback.
@@ -4901,14 +5503,15 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
         ];
   const usableEntries = visibleProviderEntries(entries);
   const initialId =
-    usableEntries.find((entry) => entry.id === defaultProvider)?.id ||
+    usableEntries.find((entry) => entry.id === initialProviderId)?.id ||
     usableEntries[0]?.id ||
-    defaultProvider;
+    initialProviderId;
   const initialEntry = entries.find((entry) => entry.id === initialId) || null;
   const initialModels = initialEntry ? providerModelIds(initialEntry) : [];
   const modelSuggestions = [
     ...new Set([
       ...initialModels,
+      initialModelValue,
       defaultModel,
       "subq-savant-1.4-free",
       "deepseek-v4.1-flash",
@@ -4933,28 +5536,59 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
   }
 
   const modal = formModal({
-    title: t("newSession.title", "New Session"),
-    subtitle: t(
-      "harness.newSession.subtitle",
-      "Choose title, folders, harness, provider, and model.",
-    ),
-    submitLabel: t("newSession.start", "Start Session"),
+    title: isChildSession
+      ? t("newChildSession.title", "New Child Session")
+      : t("newSession.title", "New Session"),
+    subtitle: isChildSession
+      ? t("newChildSession.subtitle", "Parent: {title}").replace(
+          "{title}",
+          parentTitle,
+        )
+      : t(
+          "harness.newSession.subtitle",
+          "Choose title, folders, harness, provider, and model.",
+        ),
+    submitLabel: isChildSession
+      ? t("newChildSession.start", "Start Child Session")
+      : t("newSession.start", "Start Session"),
     fields: [
       {
         name: "purpose",
         label: t("newSession.titleField", "Title"),
-        value: "",
-        placeholder: t(
-          "newSession.titlePlaceholder",
-          "New session (blank = 'New session')",
-        ),
+        value: isChildSession ? t("session.menu.childPurpose", "Child session") : "",
+        placeholder: isChildSession
+          ? t(
+              "newChildSession.titlePlaceholder",
+              "Child session title (blank = 'Child session')",
+            )
+          : t(
+              "newSession.titlePlaceholder",
+              "New session (blank = 'New session')",
+            ),
       },
+      ...(isChildSession
+        ? [
+            {
+              name: "message",
+              label: t(
+                "newChildSession.message",
+                "Initial instruction (optional)",
+              ),
+              type: "textarea",
+              value: "",
+              placeholder: t(
+                "newChildSession.messagePlaceholder",
+                "Optional instruction delivered to the child session",
+              ),
+            },
+          ]
+        : []),
       {
         name: "folders",
         label: t("session.folders.field", "Folders"),
         type: "folders",
         browseLabel: t("common.browse", "Browse…"),
-        value: state.workspace?.workspace ? [state.workspace.workspace] : [],
+        value: initialFolders,
         placeholder: "D:\\wsgit\\Kantoku",
         hint: t(
           "newSession.folders.hint",
@@ -4988,7 +5622,7 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
         name: "harness",
         label: t("harness.field", "Harness"),
         type: "select",
-        value: "coding",
+        value: initialHarness,
         options: localizedHarnessOptions(),
       },
       {
@@ -4996,7 +5630,7 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
         label: t("harness.writableDir", "Writable folder (Design)"),
         type: "folder",
         browseLabel: t("common.browse", "Browse…"),
-        value: state.workspace?.workspace || "",
+        value: initialWritableDir,
         placeholder: "D:\\wsgit\\Kantoku\\doc",
         hint: t(
           "harness.writableDir.hint",
@@ -5037,7 +5671,7 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
       {
         name: "model",
         label: t("newSession.model", "Model"),
-        value: initialModels[0] || defaultModel,
+        value: initialModelValue || initialModels[0] || defaultModel,
         suggestions: modelSuggestions,
         placeholder: "subq-savant-1.4-free",
         required: true,
@@ -5046,16 +5680,20 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
     onSubmit: async (values) => {
       const folders = (values.folders || []).map((f) => f.trim()).filter(Boolean);
       const harnessId = values.harness || "coding";
+      const fallbackPurpose = isChildSession
+        ? t("session.menu.childPurpose", "Child session")
+        : t("newSession.defaultTitle", "New session");
       await createSession({
         parentSessionId,
         projectId,
-        purpose: values.purpose.trim() || t("newSession.defaultTitle", "New session"),
+        purpose: values.purpose.trim() || fallbackPurpose,
         cwd: folders[0] || "",
         folders,
         harness: harnessId,
         writableDir: harnessId === "design" ? values.writableDir.trim() : "",
         provider: values.provider || initialId,
         model: values.model.trim(),
+        message: isChildSession ? String(values.message || "").trim() : "",
         useWorktree: Boolean(values.useWorktree),
       });
     },
@@ -5093,7 +5731,15 @@ async function openNewSessionDialog({ parentSessionId = "", projectId } = {}) {
     const entry = entries.find((item) => String(item.id) === providerId);
     const staticIds = entry ? providerModelIds(entry) : [];
     const cachedIds = providerId ? getLiveModelsForProvider(providerId) : [];
-    const ids = [...new Set([...staticIds, ...cachedIds])];
+    const ids = [
+      ...new Set([
+        ...staticIds,
+        ...cachedIds,
+        ...(providerId === initialId && inherited?.model
+          ? [inherited.model]
+          : []),
+      ]),
+    ];
     const datalist = modelControl?.input?.list || null;
     if (datalist) {
       datalist.replaceChildren(...ids.map((id) => h("option", { value: id })));
@@ -8613,9 +9259,24 @@ async function openSettingsDialog({ tab = "provider", search = "" } = {}) {
 
 async function branchSession(entryId) {
   if (!state.activeSessionId || !entryId) return;
+  if (isActiveRunInProgress()) {
+    showToast(
+      t(
+        "session.branch.running",
+        "Cannot switch branches while the agent is running",
+      ),
+      { kind: "info" },
+    );
+    return;
+  }
   try {
     await call("session.branch", { sessionId: state.activeSessionId, entryId });
-    showToast("Branched here; the active leaf moved to this message");
+    showToast(
+      t(
+        "session.branch.done",
+        "Branched here; the active leaf moved to this message",
+      ),
+    );
     await loadActiveSession({ seen: false });
     await refreshSessionsNow();
   } catch (error) {
@@ -8623,41 +9284,150 @@ async function branchSession(entryId) {
   }
 }
 
-async function forkSession(entryId = "") {
-  if (!state.activeSessionId) return;
-  const params = { sessionId: state.activeSessionId };
-  if (entryId) params.entryId = entryId;
+async function forkSession(
+  sessionId,
+  { entryId = "", purpose = "", useWorktree = false } = {},
+) {
+  if (!sessionId) return;
+  const params = {
+    sessionId,
+    ...(entryId ? { entryId } : {}),
+    purpose,
+    useWorktree: Boolean(useWorktree),
+  };
   try {
     const result = await call("session.fork", params);
-    showToast("Session forked");
+    const newSessionId = result?.sessionId || "";
+    if (newSessionId) {
+      const allPrefs = state.sessionPrefs || loadSessionPrefs();
+      const sourceWorktree = sessionWorktreeInfo(sessionId);
+      const pref = buildForkSessionPref({
+        sourcePref: allPrefs[sessionId] || {},
+        sourceIsWorktree: isWorktreeActive(sourceWorktree),
+        resultWorktree: result?.data?.worktree || null,
+        resultCwd: result?.data?.cwd || "",
+        workspace: state.workspace?.workspace || "",
+      });
+      saveSessionPref(newSessionId, pref);
+    }
+    if (useWorktree && result?.data?.worktreeSkipped) {
+      showToast(
+        t(
+          "worktree.skipped",
+          "Git worktree was not created (not a Git repository); using the folder directly.",
+        ),
+        { kind: "info" },
+      );
+    }
+    showToast(t("session.fork.done", "Session forked"));
     await refreshSessionsNow();
-    if (result?.sessionId) await selectSession(result.sessionId);
+    if (newSessionId) {
+      if (state.collapsedSessions.has(sessionId)) {
+        state.collapsedSessions.delete(sessionId);
+        saveCollapsed();
+      }
+      await selectSession(newSessionId);
+    }
   } catch (error) {
     showToast(describeError(error), { kind: "error" });
   }
 }
 
+function openForkSessionDialog({
+  sessionId = state.activeSessionId,
+  entryId = "",
+  entryPreview = "",
+  title = "",
+} = {}) {
+  if (!sessionId) {
+    showToast(t("composer.attach.selectSession", "Select a session first"), {
+      kind: "info",
+    });
+    return;
+  }
+  const session = state.sessions.find((item) => item.sessionId === sessionId);
+  const active = state.activeSessionId === sessionId ? state.activeSession : null;
+  const sourceName =
+    String(
+      session?.purpose ||
+        session?.title ||
+        active?.info?.purpose ||
+        active?.session?.title ||
+        sessionId,
+    ).trim() || sessionId;
+  const targetText = entryId
+    ? t("session.fork.fromMessage", "From message {entryId}: {preview}")
+        .replace("{entryId}", entryId)
+        .replace("{preview}", String(entryPreview || "").trim())
+    : t("session.fork.fromActiveLeaf", "From active leaf");
+  const defaultPurpose =
+    String(title || "").trim() ||
+    t("session.fork.defaultTitle", "{name} (fork)").replace(
+      "{name}",
+      sourceName,
+    );
+  formModal({
+    title: t("session.fork.dialogTitle", "Fork session"),
+    subtitle: `${sourceName} — ${targetText}`,
+    fields: [
+      {
+        name: "purpose",
+        label: t("session.fork.purpose", "Session name"),
+        value: defaultPurpose,
+        placeholder: t(
+          "session.fork.purpose.placeholder",
+          "Name for the forked session",
+        ),
+        required: true,
+      },
+      {
+        name: "useWorktree",
+        label: t("session.fork.useWorktree", "Create a Git worktree"),
+        type: "checkbox",
+        value: false,
+        hint: t(
+          "session.fork.useWorktree.hint",
+          "Create a new Git worktree for the fork",
+        ),
+      },
+    ],
+    submitLabel: t("session.fork.submit", "Fork"),
+    cancelLabel: t("common.cancel", "Cancel"),
+    onSubmit: async (values) => {
+      const purpose = String(values.purpose || "").trim();
+      await forkSession(sessionId, {
+        entryId,
+        purpose,
+        useWorktree: Boolean(values.useWorktree),
+      });
+    },
+  });
+}
+
 function labelEntry(entryId) {
   if (!state.activeSessionId || !entryId) return;
   formModal({
-    title: "Label entry",
+    title: t("session.label.title", "Label entry"),
     subtitle: entryId,
     fields: [
       {
         name: "note",
-        label: "Label",
-        placeholder: "e.g. keep for the final summary",
+        label: t("session.label.field", "Label"),
+        placeholder: t(
+          "session.label.placeholder",
+          "e.g. keep for the final summary",
+        ),
         required: true,
       },
     ],
-    submitLabel: "Add label",
+    submitLabel: t("session.label.submit", "Add label"),
     onSubmit: async (values) => {
       await call("gui.session.label", {
         sessionId: state.activeSessionId,
         targetId: entryId,
         note: values.note,
       });
-      showToast("Label added");
+      showToast(t("session.label.done", "Label added"));
       await loadActiveSession({ seen: false });
     },
   });
@@ -8666,11 +9436,13 @@ function labelEntry(entryId) {
 async function pruneEntry(entryId) {
   if (!state.activeSessionId || !entryId) return;
   const ok = await confirmDialog({
-    title: "Prune from context?",
-    message:
+    title: t("session.prune.title", "Prune from context?"),
+    message: t(
+      "session.prune.message",
       "The entry stays in the session log, but it is excluded from the model context from now on (context_edit).",
+    ),
     details: entryId,
-    confirmLabel: "Prune",
+    confirmLabel: t("session.prune.confirm", "Prune"),
     danger: true,
   });
   if (!ok) return;
@@ -8680,7 +9452,7 @@ async function pruneEntry(entryId) {
       targetId: entryId,
       exclude: true,
     });
-    showToast("Pruned from context");
+    showToast(t("session.prune.done", "Pruned from context"));
     await loadActiveSession({ seen: false });
   } catch (error) {
     showToast(describeError(error), { kind: "error" });
@@ -9288,6 +10060,9 @@ async function pickAttachments() {
 const SLASH_COMMANDS = [
   { cmd: "/help", desc: "Show available slash commands", takesArgs: false },
   { cmd: "/new", desc: "Create a new session", takesArgs: false },
+  { cmd: "/tree", desc: "Show branches and switch branch", takesArgs: false },
+  { cmd: "/branch", desc: "Switch the active branch to an entry: /branch <entryId>", takesArgs: true },
+  { cmd: "/fork", desc: "Fork this session into a new session: /fork [title]", takesArgs: true },
   { cmd: "/attach", desc: "Attach one or more files to the prompt", takesArgs: false },
   { cmd: "/folder", desc: "Manage session folders (/folder or /folder add <path>)", takesArgs: true },
   { cmd: "/permissions", desc: "Open Read/Write folder permissions tree", takesArgs: false },
@@ -9382,6 +10157,42 @@ async function runSlashCommand(rawText) {
   }
   if (cmd === "/new") {
     openNewSessionDialog({ projectId: activeProjectId() });
+    return true;
+  }
+  if (cmd === "/tree") {
+    if (!state.activeSessionId) {
+      showToast(t("composer.attach.selectSession", "Select a session first"), {
+        kind: "info",
+      });
+      return true;
+    }
+    openBranchSwitcherModal();
+    return true;
+  }
+  if (cmd === "/branch") {
+    if (!state.activeSessionId) {
+      showToast(t("composer.attach.selectSession", "Select a session first"), {
+        kind: "info",
+      });
+      return true;
+    }
+    if (!arg) {
+      showToast(t("slash.branch.usage", "Usage: /branch <entryId>"), {
+        kind: "info",
+      });
+      return true;
+    }
+    await branchSession(arg.trim());
+    return true;
+  }
+  if (cmd === "/fork") {
+    if (!state.activeSessionId) {
+      showToast(t("composer.attach.selectSession", "Select a session first"), {
+        kind: "info",
+      });
+      return true;
+    }
+    openForkSessionDialog({ sessionId: state.activeSessionId, title: arg });
     return true;
   }
   if (cmd === "/attach") {
@@ -10119,12 +10930,18 @@ async function submitComposer(mode = "send") {
 async function resolveTopicShiftProposal(proposalId, accept) {
   const sessionId = state.activeSessionId;
   const pendingModel = sessionModelLabel();
-  chat.showPending(
-    pendingModel && pendingModel !== "default"
+  const pendingLabel = accept
+    ? t(
+        "chat.topicShift.creatingChild",
+        "Creating child session and starting response…",
+      )
+    : pendingModel && pendingModel !== "default"
       ? `Waiting for ${sessionProviderLabel()}/${pendingModel}…`
-      : "Waiting for response…",
-  );
-  if (sessionId) {
+      : "Waiting for response…";
+  chat.showPending(pendingLabel);
+  // Only mark the parent session as actively running when continuing in-place;
+  // accepting creates and runs a separate child session instead.
+  if (!accept && sessionId) {
     sendingSessions.add(sessionId);
     interruptRequestedSessions.delete(sessionId);
   }
@@ -10147,7 +10964,7 @@ async function resolveTopicShiftProposal(proposalId, accept) {
     pendingError = { message: describeError(error), detail: error.data || null };
   } finally {
     const stillActive = state.activeSessionId === sessionId;
-    if (sessionId) {
+    if (!accept && sessionId) {
       sendingSessions.delete(sessionId);
       interruptRequestedSessions.delete(sessionId);
     }
@@ -10156,6 +10973,10 @@ async function resolveTopicShiftProposal(proposalId, accept) {
     }
     renderBadges();
     if (accept && result?.childSessionId) {
+      if (sessionId) {
+        state.collapsedSessions.delete(sessionId);
+        saveCollapsed();
+      }
       await refreshSessionsNow();
       await selectSession(result.childSessionId);
     } else if (stillActive) {
@@ -10299,6 +11120,26 @@ function subscribeEvents() {
     ) {
       chat.resolveCommandCard(params.suggestionId, params.decision);
     }
+    if (params?.suggestionId) {
+      const base = normalizeAgentStatus(state.agentStatus || {});
+      let changed = false;
+      const bgRuns = (base.backgroundRuns || []).map((item) => {
+        if (item.approvalSuggestionId === params.suggestionId) {
+          changed = true;
+          return {
+            ...item,
+            approvalPending: false,
+            approvalSuggestionId: "",
+          };
+        }
+        return item;
+      });
+      if (changed) {
+        state.agentStatus = { ...base, backgroundRuns: bgRuns };
+        renderBackgroundBar();
+        scheduleResourcesRender();
+      }
+    }
   });
   rpc.on("agent.*", handleAgentEvent);
 }
@@ -10325,30 +11166,52 @@ function handleAgentEvent(params) {
   const type = String(params.type || "");
   const sessionId = String(params.sessionId || "");
   const runId = String(params.runId || "");
+  if (type === "agent.background_delivered") {
+    if (sessionId && sessionId === state.activeSessionId) {
+      void reloadActiveSessionEntries(sessionId);
+    } else if (sessionId) {
+      refreshSessionsDebounced();
+    }
+    scheduleResourcesRender();
+    return;
+  }
   if (type === "agent.background_done") {
     if (runId) backgroundedRunIds.delete(runId);
     const backgroundId = String(params.backgroundId || "");
+    if (backgroundId) cancellingBackgroundIds.delete(backgroundId);
     const status = String(params.status || "");
+    const deferred = params.deferred === true;
     removeBackgroundRun({ backgroundId, runId });
     if (sessionId && sessionId === state.activeSessionId) {
-      void reloadActiveSessionEntries(sessionId);
+      if (!deferred) void reloadActiveSessionEntries(sessionId);
     } else {
       if (sessionId) {
         completionNoticeSessions.add(sessionId);
-        rebuildSessionTree();
-        renderSessions();
         renderBadges();
       }
       refreshSessionsDebounced();
     }
+    rebuildSessionTree();
+    renderSessions();
+    renderBadges();
     scheduleResourcesRender();
-    showToast(
-      t("chat.background.done", "Background task completed ({id})").replace(
-        "{id}",
-        backgroundId,
-      ),
-      { kind: status === "error" ? "error" : "info" },
-    );
+    if (deferred) {
+      showToast(
+        t(
+          "chat.background.deferred",
+          "Background task completed ({id}). The result will be added to this session once the current task finishes.",
+        ).replace("{id}", backgroundId),
+        { kind: status === "error" ? "error" : "info" },
+      );
+    } else {
+      showToast(
+        t("chat.background.done", "Background task completed ({id})").replace(
+          "{id}",
+          backgroundId,
+        ),
+        { kind: status === "error" ? "error" : "info" },
+      );
+    }
     if (status === "error" && params.error) {
       showToast(String(params.error), { kind: "error" });
     }
@@ -10356,6 +11219,13 @@ function handleAgentEvent(params) {
   }
   if (params.backgroundId || (runId && backgroundedRunIds.has(runId))) {
     updateBackgroundRunFromEvent(type, params);
+    if (
+      type === "agent.command_suggestion" &&
+      sessionId &&
+      sessionId === state.activeSessionId
+    ) {
+      chat.addCommandSuggestion(params);
+    }
     return;
   }
   if (type === "agent.notice" && params.name === "follow_up") {
@@ -10371,6 +11241,7 @@ function handleAgentEvent(params) {
   }
   if (type === "agent.done" && sessionId) {
     interruptRequestedSessions.delete(sessionId);
+    cancellingSessionIds.delete(sessionId);
     // Any queued entry that never got consumed before the run ended cannot be
     // delivered anymore; keep it visible as cancelled rather than dropping it.
     if (cancelAllFollowUps(followUpQueues, sessionId) > 0) {
@@ -10524,7 +11395,16 @@ async function refreshLight() {
 const chat = new ChatView({
   timeline: $("chat-timeline"),
   onBranch: (entryId) => branchSession(entryId),
-  onFork: (entryId) => forkSession(entryId),
+  onFork: (entryId) => {
+    const leaf = (state.activeBranchInfo?.leaves || []).find(
+      (item) => item.entryId === entryId,
+    );
+    openForkSessionDialog({
+      sessionId: state.activeSessionId,
+      entryId,
+      entryPreview: leaf?.previewText || leaf?.label || "",
+    });
+  },
   onLabel: (entryId) => labelEntry(entryId),
   onPrune: (entryId) => pruneEntry(entryId),
   onTranslateMessage: async ({ text }) => translateChatWithSessionLlm(text),
@@ -10567,6 +11447,21 @@ const chat = new ChatView({
   harnessLabel: (id) => harnessDisplayLabel(id),
   providerLabel: () => sessionProviderLabel(),
   modelLabel: () => sessionModelLabel(),
+  onOpenSession: (id) => selectSession(id),
+  sessionLabel: (id) => {
+    const sessionId = String(id || "");
+    if (!sessionId) return "";
+    if (sessionId === state.activeSessionId) {
+      return (
+        state.activeSession?.info?.purpose ||
+        state.activeSession?.session?.title ||
+        sessionId
+      );
+    }
+    const session = state.sessions.find((item) => item.sessionId === sessionId);
+    const node = state.graphNodes.find((item) => item.sessionId === sessionId);
+    return session?.purpose || session?.title || node?.purpose || sessionId;
+  },
   hideRepeatedHeaders: loadChatDisplaySettings().hideRepeatedHeaders,
 });
 
@@ -10614,9 +11509,35 @@ const resourcesView = new ResourcesView({
   },
   onSelectSession: (id) => selectSession(id),
   onCancelSession: async (sessionId) => {
-    await call("agent.cancel", { sessionId });
-    showToast(t("composer.interrupt.toast", "Interrupt requested"));
+    cancellingSessionIds.add(sessionId);
+    scheduleResourcesRender();
+    try {
+      await call("agent.cancel", { sessionId });
+      showToast(t("composer.interrupt.toast", "Interrupt requested"));
+    } catch (error) {
+      cancellingSessionIds.delete(sessionId);
+      scheduleResourcesRender();
+      showToast(describeError(error), { kind: "error" });
+      throw error;
+    }
   },
+  onCancelBackground: async (backgroundId) => {
+    cancellingBackgroundIds.add(backgroundId);
+    renderBackgroundBar();
+    scheduleResourcesRender();
+    try {
+      await call("agent.cancel", { backgroundId });
+      showToast(t("composer.interrupt.toast", "Interrupt requested"));
+    } catch (error) {
+      cancellingBackgroundIds.delete(backgroundId);
+      renderBackgroundBar();
+      scheduleResourcesRender();
+      showToast(describeError(error), { kind: "error" });
+      throw error;
+    }
+  },
+  cancellingSessionIds,
+  cancellingBackgroundIds,
   onOpenPty: (session) => ptyPanel.openForSession(session),
   // Command suggestions are executed explicitly from the chat card.
 });
@@ -11012,6 +11933,19 @@ async function boot() {
       event.target !== globalButton
     ) {
       hideHistoryMenu();
+    }
+    if (lineagePopoverOpen) {
+      const lineageBar = $("chat-lineage-bar");
+      if (lineageBar && !lineageBar.contains(event.target)) {
+        lineagePopoverOpen = false;
+        renderLineageBar();
+      }
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && lineagePopoverOpen) {
+      lineagePopoverOpen = false;
+      renderLineageBar();
     }
   });
   $("permissions-button")?.addEventListener("click", () => openPermissionsDialog());

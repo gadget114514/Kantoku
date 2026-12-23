@@ -783,6 +783,11 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
                 params["tool"] = event.name;
                 params["requiresApproval"] = event.requires_approval;
                 params["text"] = event.command;
+                if (event.requires_approval) {
+                  // Approval cards raised by a backgrounded run must still
+                  // reach the UI so the user can review or deny them.
+                  background_safe = true;
+                }
                 break;
               case agent::AgentEventType::Progress: {
                 background_safe = true;
@@ -903,9 +908,11 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
 
           // Append background results that completed while this run was
           // active, then release the session's foreground slot.
+          std::vector<std::string> delivered_background_ids;
           {
             std::lock_guard<std::mutex> guard(mutex_);
-            drain_pending_background_notifications_locked(session_id);
+            delivered_background_ids =
+                drain_pending_background_notifications_locked(session_id);
             const auto erase_it = active_runs_.find(session_id);
             if (erase_it != active_runs_.end() &&
                 erase_it->second.control == control) {
@@ -917,6 +924,11 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
                       ? std::string()
                       : active_runs_.begin()->first;
             }
+          }
+          if (sink && !delivered_background_ids.empty()) {
+            sink("agent.background_delivered",
+                 {{"sessionId", session_id},
+                  {"backgroundIds", delivered_background_ids}});
           }
 
           const nlohmann::json response = {
@@ -965,13 +977,15 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
         if (!result.error.empty()) {
           payload["error"] = result.error;
         }
-        deliver_background_result(session_id, background_id, payload);
+        const bool deferred =
+            deliver_background_result(session_id, background_id, payload);
         if (sink) {
           nlohmann::json event_params = payload;
           event_params["sessionId"] = session_id;
           event_params["parentSessionId"] = session_id;
           event_params["backgroundId"] = background_id;
           event_params["runId"] = run_id;
+          event_params["deferred"] = deferred;
           sink("agent.background_done", std::move(event_params));
         }
         {
@@ -1087,7 +1101,7 @@ nlohmann::json SessionAgentService::background(const std::string& session_id,
           {"status", "backgrounded"}};
 }
 
-void SessionAgentService::deliver_background_result(
+bool SessionAgentService::deliver_background_result(
     const std::string& parent_session_id, const std::string& background_id,
     const nlohmann::json& payload) {
   nlohmann::json item = payload;
@@ -1104,20 +1118,29 @@ void SessionAgentService::deliver_background_result(
   if (!defer) {
     append_background_notification(parent_session_id, item);
   }
+  return defer;
 }
 
-void SessionAgentService::drain_pending_background_notifications_locked(
+std::vector<std::string>
+SessionAgentService::drain_pending_background_notifications_locked(
     const std::string& session_id) {
+  std::vector<std::string> delivered;
   const auto pending_it = pending_background_notifications_.find(session_id);
   if (pending_it == pending_background_notifications_.end()) {
-    return;
+    return delivered;
   }
   std::vector<nlohmann::json> pending;
   pending.swap(pending_it->second);
   pending_background_notifications_.erase(pending_it);
   for (const auto& item : pending) {
+    const std::string background_id =
+        item.value("backgroundId", std::string());
+    if (!background_id.empty()) {
+      delivered.push_back(background_id);
+    }
     append_background_notification(session_id, item);
   }
+  return delivered;
 }
 
 void SessionAgentService::append_background_notification(

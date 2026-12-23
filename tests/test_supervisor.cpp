@@ -1255,6 +1255,8 @@ void test_session_manager() {
   create.action = "create";
   create.purpose = "CHILD-PURPOSE";
   create.task_ids = {"T-1"};
+  create.parent_session_id = root_id;
+  create.has_parent_session_id = true;
   const auto created = manager.handle(create, "supervisor", "split work");
   CHECK(created.ok);
   CHECK_EQ(created.data.at("depth").get<int>(), 1);
@@ -1264,6 +1266,13 @@ void test_session_manager() {
 
   const auto child = manager.session(child_id);
   CHECK(child.has_value());
+  if (child.has_value()) {
+    auto reloaded_child = session::Session::load(child->path(), nullptr);
+    CHECK(reloaded_child.has_value());
+    if (reloaded_child.has_value()) {
+      CHECK_EQ(reloaded_child->header().parentSessionId, root_id);
+    }
+  }
   bool has_task_link = false;
   bool has_parent_summary = false;
   bool has_purpose = false;
@@ -1427,6 +1436,177 @@ void test_session_manager() {
     }
   }
   CHECK(saw_supervisor);
+}
+
+void test_session_branch_fork_reload() {
+  const Path root = fresh_root();
+  session::Session root_session = session::Session::create_in(
+      root, "branch root", root.string(), "P-1");
+  const std::string root_id = root_session.header().id;
+  SessionManagerOptions options;
+  options.data_dir = root;
+  options.workspace = root;
+  SessionManager manager(options);
+  manager.attach_root(root_session, "branch root");
+
+  // Simulate an agent run appending entries to a separate Session copy after
+  // the manager cached its copy.
+  std::string m1;
+  std::string m2;
+  std::string m3;
+  {
+    auto external = session::Session::load(root_session.path(), nullptr);
+    CHECK(external.has_value());
+    if (external.has_value()) {
+      m1 = external->append_message("user", "m1");
+      m2 = external->append_message("assistant", "m2");
+      m3 = external->append_message("user", "m3");
+      CHECK(external->save());
+    }
+  }
+
+  // Branching to the latest entry on disk succeeds and does not erase entries.
+  SessionManageRequest branch;
+  branch.action = "branch";
+  branch.session_id = root_id;
+  branch.entry_id = m3;
+  const auto branched = manager.handle(branch);
+  CHECK(branched.ok);
+  if (branched.ok) {
+    CHECK_EQ(branched.data.at("activeLeaf").get<std::string>(), m3);
+    CHECK_EQ(branched.data.at("leafCount").get<std::size_t>(), std::size_t{1});
+    CHECK_EQ(branched.data.at("branchEntries").get<std::size_t>(),
+             std::size_t{3});
+  }
+  const auto after_branch = manager.session(root_id);
+  CHECK(after_branch.has_value());
+  if (after_branch.has_value()) {
+    CHECK_EQ(after_branch->entries().size(), std::size_t{3});
+    CHECK_EQ(after_branch->active_leaf(), m3);
+    CHECK(after_branch->find(m1) != nullptr);
+    CHECK(after_branch->find(m2) != nullptr);
+    CHECK(after_branch->find(m3) != nullptr);
+  }
+  {
+    const auto on_disk = session::Session::load(root_session.path(), nullptr);
+    CHECK(on_disk.has_value());
+    if (on_disk.has_value()) {
+      CHECK_EQ(on_disk->entries().size(), std::size_t{3});
+      CHECK_EQ(on_disk->active_leaf(), m3);
+    }
+  }
+
+  // Branch from m1 on a separate copy and append m4; reload picks the new leaf.
+  std::string m4;
+  {
+    auto external = session::Session::load(root_session.path(), nullptr);
+    CHECK(external.has_value());
+    if (external.has_value()) {
+      CHECK(external->set_active_leaf(m1));
+      m4 = external->append_message("assistant", "m4");
+      CHECK(external->save());
+    }
+  }
+  branch.entry_id = m4;
+  const auto branched_latest = manager.handle(branch);
+  CHECK(branched_latest.ok);
+  {
+    const auto on_disk = session::Session::load(root_session.path(), nullptr);
+    CHECK(on_disk.has_value());
+    if (on_disk.has_value()) {
+      CHECK_EQ(on_disk->entries().size(), std::size_t{4});
+      CHECK_EQ(on_disk->active_leaf(), m4);
+    }
+  }
+
+  // Fork with an explicit entryId clones only the history up to that entry.
+  SessionManageRequest fork;
+  fork.action = "fork";
+  fork.session_id = root_id;
+  fork.entry_id = m2;
+  fork.purpose = "FORK-AT-M2";
+  const auto forked = manager.handle(fork);
+  CHECK(forked.ok);
+  CHECK(!forked.session_id.empty());
+  CHECK_EQ(forked.data.at("entryId").get<std::string>(), m2);
+  CHECK_EQ(forked.data.at("purpose").get<std::string>(),
+           std::string("FORK-AT-M2"));
+  const auto forked_session = manager.session(forked.session_id);
+  CHECK(forked_session.has_value());
+  if (forked_session.has_value()) {
+    CHECK(forked_session->find(m1) != nullptr);
+    CHECK(forked_session->find(m2) != nullptr);
+    CHECK(forked_session->find(m3) == nullptr);
+    CHECK(forked_session->find(m4) == nullptr);
+    CHECK_EQ(forked_session->header().title, std::string("FORK-AT-M2"));
+    const auto forked_disk =
+        session::Session::load(forked_session->path(), nullptr);
+    CHECK(forked_disk.has_value());
+    if (forked_disk.has_value()) {
+      CHECK_EQ(forked_disk->header().title, std::string("FORK-AT-M2"));
+      CHECK(forked_disk->find(m3) == nullptr);
+      CHECK(forked_disk->find(m4) == nullptr);
+    }
+  }
+  if (const auto* graph_node = manager.graph().find(forked.session_id)) {
+    CHECK_EQ(graph_node->purpose, std::string("FORK-AT-M2"));
+  }
+
+  SessionManageRequest bad_fork;
+  bad_fork.action = "fork";
+  bad_fork.session_id = root_id;
+  bad_fork.entry_id = "missing-entry";
+  const auto bad_fork_result = manager.handle(bad_fork);
+  CHECK(!bad_fork_result.ok);
+  CHECK_EQ(bad_fork_result.error_class, std::string("entry_not_found"));
+
+  // A fork keeps the source harness but never inherits the source worktree
+  // binding or worktree path; cwd falls back to the repository root.
+  {
+    const Path repo = root / "repo";
+    fs::create_directories(repo);
+    const Path source_worktree_path = repo / ".worktrees" / "sess_source";
+    session::Session wt_source = session::Session::create_in(
+        root, "worktree source", source_worktree_path.string(), "P-1");
+    const std::string wt_source_id = wt_source.header().id;
+    session::SessionWorktree worktree;
+    worktree.session_id = wt_source_id;
+    worktree.mode = "worktree";
+    worktree.repo_root = repo.string();
+    worktree.active_cwd = source_worktree_path.string();
+    worktree.worktree_path = source_worktree_path.string();
+    worktree.branch_name = "wt/" + wt_source_id;
+    worktree.base_branch = "main";
+    worktree.status = "active";
+    wt_source.header().worktree = worktree;
+    wt_source.header().cwd = source_worktree_path.string();
+    wt_source.header().harness = "design";
+    CHECK(!wt_source.append_message("user", "worktree history").empty());
+    CHECK(wt_source.save());
+    manager.attach_root(wt_source, "worktree source");
+
+    SessionManageRequest wt_fork;
+    wt_fork.action = "fork";
+    wt_fork.session_id = wt_source_id;
+    wt_fork.purpose = "FORK-FROM-WORKTREE";
+    const auto wt_forked = manager.handle(wt_fork);
+    CHECK(wt_forked.ok);
+    CHECK(!wt_forked.session_id.empty());
+    CHECK_EQ(wt_forked.data.at("purpose").get<std::string>(),
+             std::string("FORK-FROM-WORKTREE"));
+    CHECK(wt_forked.data.at("worktree").is_null());
+    CHECK_EQ(wt_forked.data.at("cwd").get<std::string>(), repo.string());
+    const auto wt_forked_session = manager.session(wt_forked.session_id);
+    CHECK(wt_forked_session.has_value());
+    if (wt_forked_session.has_value()) {
+      CHECK(!wt_forked_session->header().worktree.has_value());
+      CHECK_EQ(wt_forked_session->header().cwd, repo.string());
+      CHECK(wt_forked_session->header().cwd != source_worktree_path.string());
+      CHECK_EQ(wt_forked_session->header().harness, std::string("design"));
+      CHECK_EQ(wt_forked_session->header().title,
+               std::string("FORK-FROM-WORKTREE"));
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2064,6 +2244,7 @@ int run_supervisor_tests() {
   test_comfyui_tool();
   test_session_control_reloads();
   test_session_manager();
+  test_session_branch_fork_reload();
   test_loop_full_cycle();
   test_loop_approval();
   test_loop_protocol_reprompt_and_escalation();

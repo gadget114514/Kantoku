@@ -17,6 +17,7 @@
 #include <map>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 
 #include "core/exec/json_utf8.h"
@@ -98,6 +99,158 @@ nlohmann::json received_input_json(const project::ReceivedInput& input) {
     value["attachments"] = input.attachments;
   }
   return value;
+}
+
+std::string session_content_text(const nlohmann::json& value) {
+  if (value.is_string()) {
+    return value.get<std::string>();
+  }
+  if (value.is_array()) {
+    std::string out;
+    for (const auto& item : value) {
+      std::string piece;
+      if (item.is_string()) {
+        piece = item.get<std::string>();
+      } else if (item.is_object()) {
+        for (const char* key : {"text", "content"}) {
+          if (item.contains(key) && item.at(key).is_string()) {
+            piece = item.at(key).get<std::string>();
+            break;
+          }
+        }
+      }
+      if (piece.empty()) {
+        continue;
+      }
+      if (!out.empty()) {
+        out.push_back(' ');
+      }
+      out += piece;
+    }
+    return out;
+  }
+  if (value.is_object()) {
+    for (const char* key : {"text", "content", "summary", "note", "message"}) {
+      if (value.contains(key)) {
+        const std::string nested = session_content_text(value.at(key));
+        if (!nested.empty()) {
+          return nested;
+        }
+      }
+    }
+  }
+  return {};
+}
+
+std::string session_preview_text(const std::string& text,
+                                 std::size_t max_length = 120) {
+  std::string collapsed;
+  bool pending_space = false;
+  for (const char c : text) {
+    if (c == '\n' || c == '\r' || c == '\t' || c == ' ') {
+      pending_space = !collapsed.empty();
+      continue;
+    }
+    if (pending_space) {
+      collapsed.push_back(' ');
+      pending_space = false;
+    }
+    collapsed.push_back(c);
+  }
+  if (collapsed.size() > max_length) {
+    collapsed.resize(max_length);
+    collapsed += "...";
+  }
+  return collapsed;
+}
+
+nlohmann::json session_leaves_json(const session::Session& loaded) {
+  const std::string active = loaded.active_leaf();
+  nlohmann::json leaves = nlohmann::json::array();
+  for (const auto& leaf_id : loaded.leaves()) {
+    const session::SessionEntry* leaf_entry = loaded.find(leaf_id);
+    if (leaf_entry == nullptr) {
+      continue;
+    }
+    const std::vector<std::string> path = loaded.path_to(leaf_id);
+    int message_count = 0;
+    const session::SessionEntry* last_message = nullptr;
+    std::string label;
+    for (const auto& id : path) {
+      const session::SessionEntry* entry = loaded.find(id);
+      if (entry == nullptr) {
+        continue;
+      }
+      if (entry->type == session::EntryType::Message) {
+        ++message_count;
+        last_message = entry;
+      } else if (entry->type == session::EntryType::Label) {
+        const auto note = entry->value.find("note");
+        if (note != entry->value.end() && note->is_string() &&
+            !note->get<std::string>().empty()) {
+          label = note->get<std::string>();
+        }
+      }
+    }
+    std::string role;
+    std::string preview;
+    if (last_message != nullptr) {
+      role = last_message->value.value("role", std::string());
+      if (last_message->value.contains("content")) {
+        preview = session_preview_text(
+            session_content_text(last_message->value.at("content")));
+      }
+    }
+    if (preview.empty() && leaf_entry->value.contains("content")) {
+      preview = session_preview_text(
+          session_content_text(leaf_entry->value.at("content")));
+    }
+    if (preview.empty() && leaf_entry->value.contains("note") &&
+        leaf_entry->value.at("note").is_string()) {
+      preview = session_preview_text(
+          leaf_entry->value.at("note").get<std::string>());
+    }
+    if (role.empty()) {
+      role = leaf_entry->value.value("role", std::string());
+    }
+    nlohmann::json parent = leaf_entry->parent_id().empty()
+                                ? nlohmann::json(nullptr)
+                                : nlohmann::json(leaf_entry->parent_id());
+    leaves.push_back({{"entryId", leaf_id},
+                      {"isActive", leaf_id == active},
+                      {"parentId", std::move(parent)},
+                      {"ts", leaf_entry->timestamp()},
+                      {"role", std::move(role)},
+                      {"preview", std::move(preview)},
+                      {"label", std::move(label)},
+                      {"messageCount", message_count},
+                      {"path", path}});
+  }
+  return leaves;
+}
+
+nlohmann::json session_branch_points_json(const session::Session& loaded) {
+  nlohmann::json points = nlohmann::json::object();
+  const std::vector<std::string> path = loaded.path_to(loaded.active_leaf());
+  for (std::size_t i = 0; i < path.size(); ++i) {
+    const std::string& id = path[i];
+    const std::vector<std::string> child_ids = loaded.children(id);
+    if (child_ids.size() <= 1) {
+      continue;
+    }
+    int active_child_index = 0;
+    if (i + 1 < path.size()) {
+      const auto found =
+          std::find(child_ids.begin(), child_ids.end(), path[i + 1]);
+      if (found != child_ids.end()) {
+        active_child_index =
+            static_cast<int>(std::distance(child_ids.begin(), found));
+      }
+    }
+    points[id] = {{"children", child_ids},
+                  {"activeChildIndex", active_child_index}};
+  }
+  return points;
 }
 
 nlohmann::json session_info_json(const supervisor::SessionNodeInfo& info,
@@ -1068,6 +1221,10 @@ void RpcDispatcher::register_methods() {
                   [this](const auto& p) { return session_get(p); });
   register_method("session.read",
                   [this](const auto& p) { return session_read(p); });
+  register_method("session.tree",
+                  [this](const auto& p) { return session_tree(p); });
+  register_method("session.branches",
+                  [this](const auto& p) { return session_tree(p); });
   register_method("session.command.run", [this](const auto& p) {
     return session_command_run(p);
   });
@@ -1730,6 +1887,8 @@ nlohmann::json RpcDispatcher::session_get(const nlohmann::json& params) {
       {"entryCount", loaded->entries().size()},
       {"activeLeaf", loaded->active_leaf()},
       {"leafCount", loaded->leaves().size()},
+      {"leaves", session_leaves_json(*loaded)},
+      {"branchPoints", session_branch_points_json(*loaded)},
       {"usage", status_usage_json(loaded->aggregate_usage())},
   };
   if (const auto* node = sessions_.graph().find(id)) {
@@ -1792,9 +1951,19 @@ nlohmann::json RpcDispatcher::session_read(const nlohmann::json& params) {
           : std::clamp(requested_limit, 1,
                        std::max(1, options_.max_session_entries));
   const bool from_start = param_bool(params, "fromStart", false);
+  const bool branch_only = param_bool(params, "branchOnly", false);
+  std::unordered_set<std::string> branch_ids;
+  if (branch_only) {
+    for (const auto& id : loaded->path_to(loaded->active_leaf())) {
+      branch_ids.insert(id);
+    }
+  }
 
   std::vector<nlohmann::json> matched;
   for (const auto& entry : loaded->entries()) {
+    if (branch_only && branch_ids.find(entry.id()) == branch_ids.end()) {
+      continue;
+    }
     if (!types.empty()) {
       const std::string type(entry_type_name(entry.type));
       if (std::find(types.begin(), types.end(), type) == types.end()) {
@@ -1824,7 +1993,30 @@ nlohmann::json RpcDispatcher::session_read(const nlohmann::json& params) {
           {"entries", selected},
           {"matched", matched.size()},
           {"total", loaded->entries().size()},
-          {"activeLeaf", loaded->active_leaf()}};
+          {"activeLeaf", loaded->active_leaf()},
+          {"leafCount", loaded->leaves().size()},
+          {"leaves", session_leaves_json(*loaded)},
+          {"branchPoints", session_branch_points_json(*loaded)}};
+}
+
+nlohmann::json RpcDispatcher::session_tree(const nlohmann::json& params) {
+  std::lock_guard<std::mutex> guard(state_mutex_);
+  const std::string id = session_id_param(params);
+  if (id.empty()) {
+    fail(ErrorCode::InvalidParams, "sessionId is required");
+  }
+  std::string error;
+  const auto loaded = load_session(id, &error);
+  if (!loaded.has_value()) {
+    fail(ErrorCode::NotFound, error.empty() ? "session not found: " + id
+                                           : error);
+  }
+  return {{"sessionId", id},
+          {"activeLeaf", loaded->active_leaf()},
+          {"entryCount", loaded->entries().size()},
+          {"leafCount", loaded->leaves().size()},
+          {"leaves", session_leaves_json(*loaded)},
+          {"branchPoints", session_branch_points_json(*loaded)}};
 }
 
 nlohmann::json RpcDispatcher::session_command_run(
@@ -3099,6 +3291,36 @@ nlohmann::json RpcDispatcher::session_manage(const std::string& action,
          {{"harness", harness_id}});
   }
 
+  if (action == "branch" && agent_ != nullptr) {
+    const std::string branch_session =
+        param_string(params, "sessionId").empty()
+            ? sessions_.current_session_id()
+            : param_string(params, "sessionId");
+    const nlohmann::json status = agent_->status();
+    bool active_foreground_run = false;
+    const bool has_active_runs =
+        status.is_object() && status.contains("activeRuns") &&
+        status.at("activeRuns").is_array();
+    if (has_active_runs) {
+      for (const auto& run : status.at("activeRuns")) {
+        if (run.is_object() &&
+            run.value("sessionId", std::string()) == branch_session) {
+          active_foreground_run = true;
+          break;
+        }
+      }
+    } else if (status.is_object() && status.value("running", false)) {
+      const std::string running_session =
+          status.value("sessionId", std::string());
+      active_foreground_run =
+          running_session.empty() || running_session == branch_session;
+    }
+    if (active_foreground_run) {
+      fail(ErrorCode::Conflict,
+           "cannot switch branch while an agent run is active in this session");
+    }
+  }
+
   auto request = supervisor::SessionManageRequest::from_json(params);
   auto result = sessions_.handle(request, actor, request.rationale);
 
@@ -3107,7 +3329,8 @@ nlohmann::json RpcDispatcher::session_manage(const std::string& action,
     if (result.needs_confirmation) {
       code = ErrorCode::ApprovalRequired;
     } else if (result.error_class == "session_not_found" ||
-               result.error_class == "edge_not_found") {
+               result.error_class == "edge_not_found" ||
+               result.error_class == "entry_not_found") {
       code = ErrorCode::NotFound;
     } else if (result.error_class == "invalid_arguments" ||
                result.error_class == "invalid_ports" ||

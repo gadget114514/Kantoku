@@ -404,11 +404,68 @@ void test_header_worktree_roundtrip() {
            std::string("C:/Projects/MyRepo"));
   CHECK(standard_json.at("worktree_path").is_null());
 
-  // Forks never inherit the 1:1 worktree binding.
+  // Forks never inherit the 1:1 worktree binding and reset cwd to repo_root.
   Session parent = make_session("sess_fork_parent");
+  parent.header().cwd = "C:/Projects/MyRepo/.worktrees/sess_wt";
   parent.header().worktree = worktree;
   Session forked = parent.fork_branch("", "sess_fork_child");
   CHECK(!forked.header().worktree.has_value());
+  CHECK_EQ(forked.header().cwd, std::string("C:/Projects/MyRepo"));
+}
+
+void test_active_leaf_persistence_and_branch_append() {
+  const auto dir = unique_dir("active_leaf");
+  const auto path = dir / "active_leaf.jsonl";
+
+  Session session = Session::create_in(dir, "Active Leaf");
+  const std::string m1 = session.append_message("user", "one");
+  const std::string m2 = session.append_message("assistant", "two");
+  const std::string m3 = session.append_message("user", "three");
+
+  // Explicit branch selection survives save/load.
+  CHECK(session.set_active_leaf(m1));
+  CHECK(session.save(path));
+  {
+    const auto loaded = Session::load(path);
+    CHECK(loaded.has_value());
+    if (loaded.has_value()) {
+      CHECK_EQ(loaded->active_leaf(), m1);
+    }
+  }
+
+  // Appending off the branched leaf must persist the new active leaf and keep
+  // the other branch entries intact.
+  const std::string m4 = session.append_message("user", "branch");
+  CHECK_EQ(session.active_leaf(), m4);
+  CHECK(session.save(path));
+  {
+    const auto loaded = Session::load(path);
+    CHECK(loaded.has_value());
+    if (loaded.has_value()) {
+      CHECK_EQ(loaded->active_leaf(), m4);
+      CHECK(loaded->find(m1) != nullptr);
+      CHECK(loaded->find(m2) != nullptr);
+      CHECK(loaded->find(m3) != nullptr);
+      CHECK(loaded->find(m4) != nullptr);
+      CHECK_EQ(loaded->entries().size(), std::size_t{4});
+    }
+  }
+
+  // A subsequent linear append after loading a header with an explicit
+  // activeLeaf still advances active_leaf on the next load.
+  Session branch_again = Session::load(path).value();
+  CHECK(branch_again.set_active_leaf(m2));
+  const std::string m5 = branch_again.append_message("assistant", "five");
+  CHECK(branch_again.save(path));
+  {
+    const auto loaded = Session::load(path);
+    CHECK(loaded.has_value());
+    if (loaded.has_value()) {
+      CHECK_EQ(loaded->active_leaf(), m5);
+      CHECK(loaded->find(m3) != nullptr);
+      CHECK_EQ(loaded->path_to(m5).size(), std::size_t{3});
+    }
+  }
 }
 
 }  // namespace
@@ -427,5 +484,6 @@ int run_session_tests() {
   test_effective_harness_and_header();
   test_header_harness_roundtrip();
   test_header_worktree_roundtrip();
+  test_active_leaf_persistence_and_branch_append();
   return kantoku_test::failures();
 }

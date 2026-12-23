@@ -776,6 +776,173 @@ void test_session_read_all_entries() {
   CHECK_EQ(all.at("entries").size(), all.at("matched").get<std::size_t>());
 }
 
+void test_session_branch_and_fork_rpc() {
+  Workspace ws = make_workspace("session-branch-fork");
+  auto disp_options = dispatcher_options(ws);
+  disp_options.catalog_config_dir = ws.root / "config";
+  rpc::RpcDispatcher dispatcher(std::move(disp_options));
+  RpcClient client(dispatcher);
+
+  const json created = result_of(
+      client.call("session.create", {{"purpose", "branch rpc root"}}));
+  const std::string session_id = created.value("sessionId", std::string());
+  CHECK(!session_id.empty());
+  const json fetched =
+      result_of(client.call("session.get", {{"sessionId", session_id}}));
+  const std::string session_path = fetched.value("path", std::string());
+  CHECK(!session_path.empty());
+
+  // Append on disk through a separate Session copy (like an agent run does),
+  // leaving SessionManager's cached copy stale.
+  std::string m1;
+  std::string m2;
+  std::string m3;
+  {
+    auto external =
+        kantoku::session::Session::load(fs::path(session_path), nullptr);
+    CHECK(external.has_value());
+    if (external.has_value()) {
+      m1 = external->append_message("user", "branch-rpc-m1");
+      m2 = external->append_message("assistant", "branch-rpc-m2");
+      m3 = external->append_message("user", "branch-rpc-m3");
+      CHECK(external->save());
+    }
+  }
+
+  // Branching to the newest on-disk entry succeeds and preserves entries.
+  const json branched = result_of(client.call(
+      "session.branch", {{"sessionId", session_id}, {"entryId", m3}}));
+  CHECK(branched.value("ok", false));
+  CHECK(branched.at("data").value("activeLeaf", std::string()) == m3);
+  CHECK(branched.at("data").value("leafCount", 0) >= 1);
+  CHECK(branched.at("data").value("branchEntries", 0) >= 4);
+  {
+    const auto on_disk =
+        kantoku::session::Session::load(fs::path(session_path), nullptr);
+    CHECK(on_disk.has_value());
+    if (on_disk.has_value()) {
+      CHECK_EQ(on_disk->active_leaf(), m3);
+      CHECK(on_disk->find(m1) != nullptr);
+      CHECK(on_disk->find(m2) != nullptr);
+      CHECK(on_disk->find(m3) != nullptr);
+    }
+  }
+
+  // Branch to m1 and append m4 on a separate copy: active path is c0 -> m1 ->
+  // m4 and m1 becomes a branch point between m2 and m4.
+  result_of(client.call(
+      "session.branch", {{"sessionId", session_id}, {"entryId", m1}}));
+  std::string m4;
+  {
+    auto external =
+        kantoku::session::Session::load(fs::path(session_path), nullptr);
+    CHECK(external.has_value());
+    if (external.has_value()) {
+      CHECK_EQ(external->active_leaf(), m1);
+      m4 = external->append_message("assistant", "branch-rpc-m4");
+      CHECK(external->save());
+    }
+  }
+
+  const json read = result_of(client.call(
+      "session.read",
+      {{"sessionId", session_id}, {"branchOnly", true}, {"limit", 0}}));
+  CHECK(read.value("activeLeaf", std::string()) == m4);
+  std::vector<std::string> read_ids;
+  for (const auto& entry : read.at("entries")) {
+    read_ids.push_back(entry.value("id", std::string()));
+  }
+  CHECK(std::find(read_ids.begin(), read_ids.end(), m1) != read_ids.end());
+  CHECK(std::find(read_ids.begin(), read_ids.end(), m4) != read_ids.end());
+  CHECK(std::find(read_ids.begin(), read_ids.end(), m2) == read_ids.end());
+  CHECK(std::find(read_ids.begin(), read_ids.end(), m3) == read_ids.end());
+  CHECK_EQ(read.at("matched").get<std::size_t>(), read_ids.size());
+
+  const json& leaves = read.at("leaves");
+  CHECK_EQ(leaves.size(), std::size_t{2});
+  bool saw_active = false;
+  bool saw_inactive = false;
+  for (const auto& leaf : leaves) {
+    const std::string leaf_id = leaf.value("entryId", std::string());
+    if (leaf_id == m4) {
+      CHECK(leaf.value("isActive", false));
+      saw_active = true;
+    } else if (leaf_id == m3) {
+      CHECK(!leaf.value("isActive", true));
+      saw_inactive = true;
+    }
+    CHECK(leaf.contains("parentId"));
+    CHECK(leaf.contains("ts"));
+    CHECK(leaf.contains("role"));
+    CHECK(leaf.contains("preview"));
+    CHECK(leaf.contains("label"));
+    CHECK(leaf.value("messageCount", 0) >= 1);
+  }
+  CHECK(saw_active);
+  CHECK(saw_inactive);
+
+  const json& branch_points = read.at("branchPoints");
+  CHECK(branch_points.contains(m1));
+  const json& point = branch_points.at(m1);
+  CHECK_EQ(point.at("children").size(), std::size_t{2});
+  CHECK(point.at("children").at(0).get<std::string>() == m2);
+  CHECK(point.at("children").at(1).get<std::string>() == m4);
+  CHECK_EQ(point.at("activeChildIndex").get<int>(), 1);
+
+  // session.tree exposes the same branch structure.
+  const json tree = result_of(
+      client.call("session.tree", {{"sessionId", session_id}}));
+  CHECK(tree.value("activeLeaf", std::string()) == m4);
+  CHECK_EQ(tree.at("leaves").size(), std::size_t{2});
+  CHECK(tree.at("branchPoints").contains(m1));
+
+  // Fork at m2 clones only the history up to m2 (not m3/m4).
+  const json forked = result_of(client.call(
+      "session.fork",
+      {{"sessionId", session_id},
+       {"entryId", m2},
+       {"purpose", "RPC-FORK-AT-M2"}}));
+  CHECK(forked.value("ok", false));
+  const std::string fork_id = forked.value("sessionId", std::string());
+  CHECK(!fork_id.empty());
+  const json fork_read = result_of(client.call(
+      "session.read", {{"sessionId", fork_id}, {"limit", 0}}));
+  std::vector<std::string> fork_ids;
+  for (const auto& entry : fork_read.at("entries")) {
+    fork_ids.push_back(entry.value("id", std::string()));
+  }
+  CHECK(std::find(fork_ids.begin(), fork_ids.end(), m1) != fork_ids.end());
+  CHECK(std::find(fork_ids.begin(), fork_ids.end(), m2) != fork_ids.end());
+  CHECK(std::find(fork_ids.begin(), fork_ids.end(), m3) == fork_ids.end());
+  CHECK(std::find(fork_ids.begin(), fork_ids.end(), m4) == fork_ids.end());
+  const json fork_get =
+      result_of(client.call("session.get", {{"sessionId", fork_id}}));
+  CHECK(fork_get.at("session").value("title", std::string()) ==
+        "RPC-FORK-AT-M2");
+
+  const json bad_fork = client.call(
+      "session.fork",
+      {{"sessionId", session_id}, {"entryId", "missing-rpc-entry"}});
+  CHECK(error_code(bad_fork) == -32001);
+
+  // An active foreground agent run blocks branch switching with Conflict.
+  FakeAgentService fake;
+  fake.running = true;
+  dispatcher.set_agent_service(&fake);
+  const json conflict = client.call(
+      "session.branch", {{"sessionId", session_id}, {"entryId", m1}});
+  CHECK(error_code(conflict) == -32002);
+  CHECK(conflict.at("error").value("message", std::string()).find(
+            "cannot switch branch while an agent run is active in this "
+            "session") != std::string::npos);
+  fake.running = false;
+  dispatcher.set_agent_service(nullptr);
+  const json unblocked = result_of(client.call(
+      "session.branch", {{"sessionId", session_id}, {"entryId", m1}}));
+  CHECK(unblocked.value("ok", false));
+  CHECK(unblocked.at("data").value("activeLeaf", std::string()) == m1);
+}
+
 void test_tasks(rpc::RpcDispatcher& dispatcher, RpcClient& client) {
   const json first =
       result_of(client.call("task.create", {{"title", "first task"}}));
@@ -1591,6 +1758,59 @@ class ConcurrentGateProvider final : public llm::ILlmProvider {
   bool release_ = false;
   int active_ = 0;
   int max_active_ = 0;
+};
+
+// Provider that lets each individual stream call be released independently.
+// Used to finish a background run while another foreground run for the same
+// session is still blocked.
+class SelectiveGateProvider final : public llm::ILlmProvider {
+ public:
+  llm::ProviderKind kind() const override { return llm::ProviderKind::OpenAi; }
+
+  llm::StreamResult stream(const llm::LlmRequest& request,
+                           const llm::EventCallback& on_event,
+                           const llm::AbortPredicate& is_cancelled) override {
+    (void)request;
+    (void)is_cancelled;
+    int index = 0;
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      index = ++calls_;
+      entered_.insert(index);
+      cv_.notify_all();
+      cv_.wait_for(lock, std::chrono::seconds(10),
+                   [this, index] { return released_.count(index) > 0; });
+    }
+    if (on_event) {
+      on_event(llm::LlmEvent::make_text("reply-" + std::to_string(index)));
+      on_event(llm::LlmEvent::make_done());
+    }
+    llm::StreamResult result;
+    result.status = llm::StreamStatus::Completed;
+    return result;
+  }
+
+  bool wait_for_entered(std::size_t count) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::seconds(5), [this, count] {
+      return entered_.size() >= count;
+    });
+  }
+
+  void release_call(int index) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      released_.insert(index);
+    }
+    cv_.notify_all();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::set<int> entered_;
+  std::set<int> released_;
+  int calls_ = 0;
 };
 
 class BlockingCompactor final : public agent::ICompactor {
@@ -3977,6 +4197,227 @@ void test_agent_background_run() {
         methods.end());
 }
 
+void test_agent_background_clears_followups() {
+  Workspace ws = make_workspace("agent_background_followups");
+  const auto session =
+      kantoku::session::Session::create_in(ws.data_dir, "Background followups");
+  const std::string session_id = session.header().id;
+  CHECK(!session_id.empty());
+
+  auto provider = std::make_shared<ConcurrentGateProvider>();
+  rpc::SessionAgentServiceOptions options;
+  options.data_dir = ws.data_dir;
+  options.workspace = ws.workspace;
+  options.provider = provider;
+  options.config = agent::default_agent_config(ws.data_dir);
+  options.config.provider.model = "mock-model";
+  options.system_prefix = "";
+  rpc::SessionAgentService service(std::move(options));
+
+  std::mutex events_mutex;
+  std::vector<std::pair<std::string, json>> events;
+  const auto sink = [&](const std::string& type, json params) {
+    std::lock_guard<std::mutex> lock(events_mutex);
+    events.emplace_back(type, std::move(params));
+  };
+  const auto background_event = [&]() -> json {
+    std::lock_guard<std::mutex> lock(events_mutex);
+    for (const auto& item : events) {
+      if (item.first == "agent.background_done") return item.second;
+    }
+    return json();
+  };
+  const auto wait_until = [](auto predicate) {
+    for (int i = 0; i < 500; ++i) {
+      if (predicate()) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return predicate();
+  };
+
+  rpc::AgentPromptRequest request;
+  request.session_id = session_id;
+  request.prompt = "long foreground task";
+  json first_response;
+  std::string first_error;
+  std::thread first_thread([&] {
+    first_response = service.prompt(request, sink, &first_error);
+  });
+  CHECK(wait_until([&] { return provider->active_count() >= 1; }));
+
+  std::string follow_error;
+  int follow_up_id = 0;
+  CHECK(service.follow_up(session_id,
+                          "queued follow-up that must not run in background",
+                          &follow_error, &follow_up_id));
+  CHECK(follow_error.empty());
+  CHECK(follow_up_id > 0);
+
+  std::string background_error;
+  const json background = service.background(session_id, &background_error);
+  CHECK(background.is_object());
+  CHECK(background_error.empty());
+  const std::string background_id =
+      background.value("backgroundId", std::string());
+  CHECK(!background_id.empty());
+
+  first_thread.join();
+  CHECK(first_error.empty());
+  CHECK(first_response.is_object());
+  CHECK_EQ(first_response.value("status", std::string()),
+           std::string("backgrounded"));
+
+  provider->release();
+  CHECK(wait_until([&] {
+    return service.status().value("backgroundRuns", json::array()).empty();
+  }));
+  CHECK(wait_until([&] {
+    return background_event().is_object();
+  }));
+  const json done = background_event();
+  CHECK(done.is_object());
+  if (done.is_object()) {
+    CHECK_EQ(done.value("backgroundId", std::string()), background_id);
+    // A leftover follow-up would have triggered a second LLM turn.
+    CHECK_EQ(done.value("turns", 0), 1);
+    CHECK_EQ(done.value("status", std::string()), std::string("completed"));
+  }
+}
+
+void test_agent_background_result_deferred_until_foreground_done() {
+  Workspace ws = make_workspace("agent_background_deferred");
+  const auto session =
+      kantoku::session::Session::create_in(ws.data_dir, "Background deferred");
+  const std::string session_id = session.header().id;
+  CHECK(!session_id.empty());
+  const auto path = rpc::find_session_file(ws.data_dir, session_id);
+  CHECK(!path.empty());
+
+  auto provider = std::make_shared<SelectiveGateProvider>();
+  rpc::SessionAgentServiceOptions options;
+  options.data_dir = ws.data_dir;
+  options.workspace = ws.workspace;
+  options.provider = provider;
+  options.config = agent::default_agent_config(ws.data_dir);
+  options.config.provider.model = "mock-model";
+  options.system_prefix = "";
+  rpc::SessionAgentService service(std::move(options));
+
+  std::mutex events_mutex;
+  std::vector<std::pair<std::string, json>> events;
+  const auto sink = [&](const std::string& type, json params) {
+    std::lock_guard<std::mutex> lock(events_mutex);
+    events.emplace_back(type, std::move(params));
+  };
+  const auto has_event = [&](const std::string& type) {
+    std::lock_guard<std::mutex> lock(events_mutex);
+    for (const auto& item : events) {
+      if (item.first == type) return true;
+    }
+    return false;
+  };
+  const auto find_event = [&](const std::string& type) -> json {
+    std::lock_guard<std::mutex> lock(events_mutex);
+    for (const auto& item : events) {
+      if (item.first == type) return item.second;
+    }
+    return json();
+  };
+  const auto wait_until = [](auto predicate) {
+    for (int i = 0; i < 500; ++i) {
+      if (predicate()) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return predicate();
+  };
+  const auto has_background_input = [&]() {
+    const auto loaded = kantoku::session::Session::load(path);
+    if (!loaded.has_value()) return false;
+    for (const auto& entry : loaded->entries()) {
+      if (entry.type != kantoku::session::EntryType::SessionInput) continue;
+      if (entry.value.value("port", std::string()) != "background") continue;
+      return true;
+    }
+    return false;
+  };
+
+  rpc::AgentPromptRequest background_request;
+  background_request.session_id = session_id;
+  background_request.prompt = "background source task";
+  json background_response;
+  std::string background_error;
+  std::thread background_thread([&] {
+    background_response =
+        service.prompt(background_request, sink, &background_error);
+  });
+  CHECK(provider->wait_for_entered(1));
+  std::string detach_error;
+  const json detached = service.background(session_id, &detach_error);
+  CHECK(detached.is_object());
+  CHECK(detach_error.empty());
+  const std::string background_id =
+      detached.value("backgroundId", std::string());
+  CHECK(!background_id.empty());
+  background_thread.join();
+  CHECK(background_error.empty());
+  CHECK(background_response.is_object());
+  CHECK_EQ(background_response.value("status", std::string()),
+           std::string("backgrounded"));
+
+  // Start a foreground run on the same session and keep it blocked.
+  rpc::AgentPromptRequest foreground_request;
+  foreground_request.session_id = session_id;
+  foreground_request.prompt = "foreground task";
+  json foreground_response;
+  std::string foreground_error;
+  std::thread foreground_thread([&] {
+    foreground_response =
+        service.prompt(foreground_request, sink, &foreground_error);
+  });
+  CHECK(provider->wait_for_entered(2));
+
+  // Finish the background run while the foreground run is still active.
+  provider->release_call(1);
+  CHECK(wait_until([&] {
+    return has_event("agent.background_done") &&
+           service.status().value("backgroundRuns", json::array()).empty();
+  }));
+  const json done = find_event("agent.background_done");
+  CHECK(done.is_object());
+  if (done.is_object()) {
+    CHECK_EQ(done.value("backgroundId", std::string()), background_id);
+    CHECK_EQ(done.value("deferred", false), true);
+  }
+  // The result is queued, not written into the session yet.
+  CHECK(!has_background_input());
+
+  provider->release_call(2);
+  foreground_thread.join();
+  CHECK(foreground_error.empty());
+  CHECK(foreground_response.is_object());
+  CHECK_EQ(foreground_response.value("status", std::string()),
+           std::string("completed"));
+
+  CHECK(wait_until([&] { return has_event("agent.background_delivered"); }));
+  const json delivered = find_event("agent.background_delivered");
+  CHECK(delivered.is_object());
+  if (delivered.is_object()) {
+    CHECK_EQ(delivered.value("sessionId", std::string()), session_id);
+    const auto ids = delivered.value("backgroundIds", json::array());
+    CHECK(ids.is_array());
+    bool saw_id = false;
+    if (ids.is_array()) {
+      for (const auto& id : ids) {
+        if (id.is_string() && id.get<std::string>() == background_id) {
+          saw_id = true;
+        }
+      }
+    }
+    CHECK(saw_id);
+  }
+  CHECK(has_background_input());
+}
+
 class FakePtyHost final : public rpc::IPtyHost {
  public:
   explicit FakePtyHost(int start_delay_ms = 0, bool fail_start = false)
@@ -4139,6 +4580,7 @@ int main() {
 
   test_full_jsonl_run();
   test_session_read_all_entries();
+  test_session_branch_and_fork_rpc();
   test_event_pump();
   test_catalog_rpc();
   test_catalog_onboarding_rpc();
@@ -4148,6 +4590,8 @@ int main() {
   test_agent_prompt_catalog_provider();
   test_agent_concurrent_sessions();
   test_agent_background_run();
+  test_agent_background_clears_followups();
+  test_agent_background_result_deferred_until_foreground_done();
   test_file_browser_rpc();
   test_session_generate_title_rpc();
   test_session_translate_text_async_rpc();

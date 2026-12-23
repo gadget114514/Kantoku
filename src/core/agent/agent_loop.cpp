@@ -296,6 +296,13 @@ void AgentLoop::apply_background_detach_if_requested() {
   if (path.empty()) {
     return;
   }
+  // The detached background run must not consume steering or follow-up
+  // messages intended for the original foreground session/run.
+  {
+    std::lock_guard<std::mutex> guard(queue_mutex_);
+    steering_.clear();
+    followups_.clear();
+  }
   std::string error;
   // Session::save(path) switches the session to the background file and
   // writes the complete snapshot there; all subsequent appends use it.

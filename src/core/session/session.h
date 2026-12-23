@@ -72,6 +72,9 @@ struct SessionHeader {
   // Default harness for the session (harness-switching spec §5.1). Optional:
   // old session files without it load fine and fall back to "coding".
   std::string harness;
+  // Persisted active leaf id. Optional for backward compatibility: old files
+  // without it fall back to the last entry in the file.
+  std::string activeLeaf;
   std::vector<std::string> tags;
   // Optional 1:1 git worktree binding for this session.
   std::optional<SessionWorktree> worktree;
@@ -229,6 +232,10 @@ class Session {
   SessionHeader header_;
   std::vector<SessionEntry> entries_;
   std::string activeLeaf_;
+  // The activeLeaf value currently present in the file header on disk (empty
+  // for legacy append-only files). Used to decide whether an append must
+  // rewrite the header to keep the persisted active leaf consistent.
+  std::string persistedActiveLeaf_;
   std::filesystem::path path_;
   std::int64_t sequence_ = 1;
 };
