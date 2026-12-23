@@ -3898,7 +3898,14 @@ nlohmann::json RpcDispatcher::agent_control(const std::string& action,
   if (agent_ == nullptr) {
     fail(ErrorCode::Unsupported, "agent runtime is not configured");
   }
-  const std::string id = session_id_param(params);
+  const std::string background_id =
+      action == "cancel"
+          ? param_optional_string(params, "backgroundId").value_or("")
+          : "";
+  const std::string id =
+      background_id.empty()
+          ? session_id_param(params)
+          : param_optional_string(params, "sessionId").value_or("");
   std::string error;
   bool ok = false;
   int follow_up_id = 0;
@@ -3910,15 +3917,21 @@ nlohmann::json RpcDispatcher::agent_control(const std::string& action,
   } else if (action == "follow_up_cancel") {
     follow_up_id = require_int(params, "followUpId");
     ok = agent_->cancel_follow_up(id, follow_up_id, &error);
+  } else if (!background_id.empty()) {
+    ok = agent_->cancel_background(background_id, &error);
   } else {
     ok = agent_->cancel(id, &error);
   }
   if (!ok) {
+    nlohmann::json detail = {{"action", action}};
+    if (!id.empty()) detail["sessionId"] = id;
+    if (!background_id.empty()) detail["backgroundId"] = background_id;
     fail(ErrorCode::Conflict,
-         error.empty() ? "agent is not running" : error,
-         {{"sessionId", id}, {"action", action}});
+         error.empty() ? "agent is not running" : error, std::move(detail));
   }
-  nlohmann::json result = {{"ok", true}, {"sessionId", id}, {"action", action}};
+  nlohmann::json result = {{"ok", true}, {"action", action}};
+  if (!id.empty()) result["sessionId"] = id;
+  if (!background_id.empty()) result["backgroundId"] = background_id;
   if (action == "follow_up" || action == "follow_up_cancel") {
     result["followUpId"] = follow_up_id;
   }

@@ -289,6 +289,7 @@ const sendingSessions = new Set();
 const foregroundRunTokens = new Map();
 const backgroundingSessions = new Set();
 const backgroundedRunIds = new Set();
+const backgroundPreviewOpenIds = new Set();
 const pendingTransforms = new Map();
 const earlyTransformResults = new Map();
 const sessionProgressBySession = new Map();
@@ -1049,6 +1050,22 @@ async function setWorkspaceTrust(path, trusted) {
   }
 }
 
+async function openPathInExplorer(path) {
+  const target = String(path || "");
+  if (!target) return;
+  const reveal = await attempt("gui.fs.reveal", { path: target });
+  if (!reveal.ok || reveal.value?.ok === false) {
+    showToast(
+      describeError(
+        reveal.error ||
+          reveal.value?.error ||
+          t("files.revealFailed", "Failed to open file manager"),
+      ),
+      { kind: "error" },
+    );
+  }
+}
+
 async function openWorkspaceTrustMenu(anchor) {
   await refreshWorkspaceTrust();
   const path = state.workspace?.workspace || "";
@@ -1080,6 +1097,12 @@ async function openWorkspaceTrustMenu(anchor) {
             onSelect: async () => {
               await setWorkspaceTrust(path, !trusted);
             },
+          },
+          {
+            icon: "📂",
+            label: t("workspace.openInExplorer", "Open in Explorer"),
+            detail: path,
+            onSelect: () => openPathInExplorer(path),
           },
         ]
       : []),
@@ -1151,6 +1174,12 @@ async function openWorkspaceMenu(anchor) {
                   onSelect: () => requestWorkspaceSwitch(entry.path),
                 },
               ]),
+          {
+            icon: "📂",
+            label: t("workspace.openInExplorer", "Open in Explorer"),
+            detail: entry.path,
+            onSelect: () => openPathInExplorer(entry.path),
+          },
           {
             label: entry.pinned ? t("workspace.unpin", "Unpin") : t("workspace.pin", "Pin to top"),
             onSelect: () => {
@@ -1619,6 +1648,7 @@ function renderAll() {
   renderHeader();
   renderSessions();
   renderTasks();
+  renderBackgroundBar();
   renderResources();
   renderGraph();
   renderBadges();
@@ -2430,6 +2460,7 @@ function renderResources() {
     mcp: state.mcp,
     sessions: state.sessions,
     activeSession: state.activeSession,
+    activeSessionId: state.activeSessionId,
     usage: state.usage,
     tasks: state.tasks,
     agentStatus: state.agentStatus,
@@ -2766,7 +2797,31 @@ function normalizeAgentStatus(status) {
     });
   }
   const primary = runs[runs.length - 1] || null;
+  const bgRuns = [];
+  const seenBg = new Set();
+  if (Array.isArray(value.backgroundRuns)) {
+    for (const run of value.backgroundRuns) {
+      const backgroundId = String(run?.backgroundId || "");
+      const sessionId = String(run?.sessionId || "");
+      if (!backgroundId || seenBg.has(backgroundId)) continue;
+      seenBg.add(backgroundId);
+      bgRuns.push({
+        backgroundId,
+        sessionId,
+        runId: String(run?.runId || ""),
+        partialText: String(run?.partialText || ""),
+        phase: String(run?.phase || "running"),
+        lastTool: String(run?.lastTool || ""),
+        lastArguments: String(run?.lastArguments ?? ""),
+        progress:
+          run?.progress && typeof run.progress === "object"
+            ? run.progress
+            : null,
+      });
+    }
+  }
   value.activeRuns = runs;
+  value.backgroundRuns = bgRuns;
   value.running = runs.length > 0;
   value.sessionId = primary?.sessionId || "";
   value.runId = primary?.runId || "";
@@ -2776,9 +2831,13 @@ function normalizeAgentStatus(status) {
 
 function applyAgentStatus(status) {
   state.agentStatus = normalizeAgentStatus(status);
+  for (const run of state.agentStatus.backgroundRuns || []) {
+    if (run.runId) backgroundedRunIds.add(run.runId);
+  }
   if (syncFollowUpQueueFromStatus(followUpQueues, state.agentStatus)) {
     renderComposerQueue();
   }
+  renderBackgroundBar();
   scheduleResourcesRender();
 }
 
@@ -2795,6 +2854,177 @@ function clearForegroundAgentRun(sessionId) {
     runId: primary?.runId || "",
     partialText: primary?.partialText || "",
   };
+}
+
+function describeBackgroundPhase(run) {
+  const phase = String(run?.phase || "");
+  if (phase === "compacting") {
+    return t("resources.worker.activity.compacting", "Compacting context…");
+  }
+  if (phase === "tool") {
+    const tool = String(run?.lastTool || "").trim();
+    if (tool) {
+      const label = t("resources.worker.activity.tool", "Running {tool}").replace(
+        "{tool}",
+        tool,
+      );
+      return run?.lastArguments ? `${label}: ${truncate(String(run.lastArguments), 48)}` : label;
+    }
+    return t("resources.worker.activity.running", "Working…");
+  }
+  if (phase === "streaming" || String(run?.partialText || "").trim()) {
+    return t("resources.worker.activity.streaming", "Generating response…");
+  }
+  if (phase === "thinking") {
+    return t("resources.worker.activity.thinking", "Waiting for LLM response…");
+  }
+  return t("chat.background.running", "Running in background…");
+}
+
+function updateBackgroundRunFromEvent(type, params = {}) {
+  const backgroundId = String(params.backgroundId || "");
+  const runId = String(params.runId || "");
+  const sessionId = String(params.sessionId || "");
+  const base = normalizeAgentStatus(state.agentStatus || {});
+  const bgRuns = (base.backgroundRuns || []).map((item) => ({ ...item }));
+  let run = bgRuns.find(
+    (item) =>
+      (backgroundId && item.backgroundId === backgroundId) ||
+      (runId && item.runId === runId),
+  );
+  if (!run && backgroundId) {
+    run = {
+      backgroundId,
+      sessionId,
+      runId,
+      partialText: "",
+      phase: "running",
+      lastTool: "",
+      lastArguments: "",
+      progress: null,
+    };
+    bgRuns.push(run);
+  }
+  if (!run) return;
+  if (type === "agent.text_delta") {
+    run.partialText += String(params.text ?? "");
+    run.phase = "streaming";
+  } else if (type === "agent.step_committed") {
+    run.partialText = "";
+    run.phase = "thinking";
+  } else if (type === "agent.tool_call") {
+    run.phase = "tool";
+    run.lastTool = String(params.tool || "");
+    run.lastArguments = String(params.arguments ?? "");
+  } else if (type === "agent.tool_result") {
+    run.phase = "thinking";
+    run.lastTool = String(params.tool || run.lastTool || "");
+    run.lastArguments = "";
+  } else if (type === "agent.progress") {
+    const progress = params.progress || params;
+    if (progress && typeof progress === "object") {
+      run.progress = progress;
+    }
+  } else if (type === "agent.compaction") {
+    run.phase = "compacting";
+  }
+  state.agentStatus = { ...base, backgroundRuns: bgRuns };
+  renderBackgroundBar();
+  scheduleResourcesRender();
+}
+
+function removeBackgroundRun({ backgroundId = "", runId = "" } = {}) {
+  const base = normalizeAgentStatus(state.agentStatus || {});
+  const bgRuns = (base.backgroundRuns || []).filter((item) => {
+    if (backgroundId && item.backgroundId === backgroundId) return false;
+    if (runId && item.runId === runId) return false;
+    return true;
+  });
+  if (backgroundId) backgroundPreviewOpenIds.delete(backgroundId);
+  state.agentStatus = { ...base, backgroundRuns: bgRuns };
+  renderBackgroundBar();
+}
+
+function renderBackgroundBar() {
+  const bar = $("chat-background-bar");
+  if (!bar) return;
+  const activeSessionId = String(state.activeSessionId || "");
+  const runs = (state.agentStatus?.backgroundRuns || []).filter(
+    (item) => !activeSessionId || item.sessionId === activeSessionId,
+  );
+  if (runs.length === 0 || !activeSessionId) {
+    bar.hidden = true;
+    bar.replaceChildren();
+    return;
+  }
+  bar.hidden = false;
+  const nodes = runs.map((run) => {
+    const bgId = run.backgroundId;
+    const isOpen = backgroundPreviewOpenIds.has(bgId);
+    const previewBtn = h("button", {
+      type: "button",
+      class: "small ghost bg-bar-btn",
+      text: isOpen
+        ? t("chat.background.hide", "Hide")
+        : t("chat.background.preview", "Output"),
+      title: t("chat.background.preview.title", "Toggle live background output preview"),
+    });
+    previewBtn.addEventListener("click", () => {
+      if (backgroundPreviewOpenIds.has(bgId)) {
+        backgroundPreviewOpenIds.delete(bgId);
+      } else {
+        backgroundPreviewOpenIds.add(bgId);
+      }
+      renderBackgroundBar();
+    });
+
+    const stopBtn = h("button", {
+      type: "button",
+      class: "small ghost danger bg-bar-btn",
+      text: t("chat.background.stop", "Stop"),
+      title: t("chat.background.stop.title", "Stop this background task"),
+    });
+    stopBtn.addEventListener("click", async () => {
+      stopBtn.disabled = true;
+      try {
+        await call("agent.cancel", { backgroundId: bgId });
+        showToast(t("composer.interrupt.toast", "Interrupt requested"));
+      } catch (error) {
+        stopBtn.disabled = false;
+        showToast(describeError(error), { kind: "error" });
+      }
+    });
+
+    const row = h(
+      "div",
+      { class: "bg-bar-row" },
+      h("span", { class: "bg-bar-spinner", "aria-hidden": "true" }),
+      h("span", { class: "chip tiny-chip bg-bar-id", text: bgId }),
+      h("span", {
+        class: "bg-bar-status",
+        text: describeBackgroundPhase(run),
+        title: describeBackgroundPhase(run),
+      }),
+      h("div", { class: "bg-bar-actions" }, previewBtn, stopBtn),
+    );
+
+    const children = [row];
+    if (isOpen) {
+      const previewText =
+        String(run.partialText || "").trim() ||
+        (run.lastTool
+          ? `${run.lastTool}${run.lastArguments ? `: ${run.lastArguments}` : ""}`
+          : t("chat.background.preview.empty", "Waiting for output…"));
+      children.push(
+        h("pre", {
+          class: "bg-bar-preview mono",
+          text: previewText,
+        }),
+      );
+    }
+    return h("div", { class: "bg-bar-item" }, children);
+  });
+  bar.replaceChildren(...nodes);
 }
 
 function updateAgentRunFromEvent(type, sessionId, params = {}) {
@@ -2989,7 +3219,25 @@ async function backgroundActiveRun() {
     sendingSessions.delete(sessionId);
     interruptRequestedSessions.delete(sessionId);
     clearForegroundAgentRun(sessionId);
+    if (backgroundId) {
+      const base = normalizeAgentStatus(state.agentStatus || {});
+      const bgRuns = (base.backgroundRuns || []).filter(
+        (item) => item.backgroundId !== backgroundId,
+      );
+      bgRuns.push({
+        backgroundId,
+        sessionId,
+        runId,
+        partialText: "",
+        phase: "running",
+        lastTool: "",
+        lastArguments: "",
+        progress: null,
+      });
+      state.agentStatus = { ...base, backgroundRuns: bgRuns };
+    }
     chat.detachBackgroundRun();
+    renderBackgroundBar();
     if (state.activeSessionId === sessionId) {
       await reloadActiveSessionEntries(sessionId);
       chat.appendNoticeEvent({
@@ -10081,6 +10329,7 @@ function handleAgentEvent(params) {
     if (runId) backgroundedRunIds.delete(runId);
     const backgroundId = String(params.backgroundId || "");
     const status = String(params.status || "");
+    removeBackgroundRun({ backgroundId, runId });
     if (sessionId && sessionId === state.activeSessionId) {
       void reloadActiveSessionEntries(sessionId);
     } else {
@@ -10105,7 +10354,10 @@ function handleAgentEvent(params) {
     }
     return;
   }
-  if (runId && backgroundedRunIds.has(runId)) return;
+  if (params.backgroundId || (runId && backgroundedRunIds.has(runId))) {
+    updateBackgroundRunFromEvent(type, params);
+    return;
+  }
   if (type === "agent.notice" && params.name === "follow_up") {
     const targetSessionId = sessionId || state.activeSessionId;
     if (
@@ -10361,6 +10613,10 @@ const resourcesView = new ResourcesView({
     await refreshMcpNow();
   },
   onSelectSession: (id) => selectSession(id),
+  onCancelSession: async (sessionId) => {
+    await call("agent.cancel", { sessionId });
+    showToast(t("composer.interrupt.toast", "Interrupt requested"));
+  },
   onOpenPty: (session) => ptyPanel.openForSession(session),
   // Command suggestions are executed explicitly from the chat card.
 });

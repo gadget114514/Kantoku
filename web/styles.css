@@ -1354,6 +1354,87 @@ button.tiny:hover {
   animation: kantoku-spin 0.7s linear infinite;
 }
 
+.chat-background-bar {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px 12px;
+  border-top: 1px solid var(--border);
+  background: rgb(110 168 254 / 4%);
+}
+
+.chat-background-bar[hidden] {
+  display: none;
+}
+
+.bg-bar-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bg-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11px;
+}
+
+.bg-bar-spinner {
+  display: inline-block;
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border: 2px solid rgb(110 168 254 / 25%);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: kantoku-spin 0.7s linear infinite;
+}
+
+.bg-bar-id {
+  flex: none;
+}
+
+.bg-bar-status {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+
+.bg-bar-actions,
+.bg-session-actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+.bg-bar-btn {
+  padding: 1px 6px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.bg-bar-preview {
+  margin: 0;
+  padding: 6px 8px;
+  max-height: 120px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-2);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .chat-empty {
   display: flex;
   flex-direction: column;

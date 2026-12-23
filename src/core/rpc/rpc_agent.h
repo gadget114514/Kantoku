@@ -133,6 +133,15 @@ class IAgentService {
     return false;
   }
   virtual bool cancel(const std::string& session_id, std::string* error) = 0;
+  // Stops a backgrounded run by its backgroundId (bg-N).
+  virtual bool cancel_background(const std::string& background_id,
+                                 std::string* error) {
+    (void)background_id;
+    if (error != nullptr) {
+      *error = "cancelling background runs is not supported by this runtime";
+    }
+    return false;
+  }
   // Detaches the active foreground run into the background so the session is
   // immediately usable while the run finishes and reports back.
   virtual nlohmann::json background(const std::string& session_id,
@@ -272,6 +281,8 @@ class SessionAgentService final : public IAgentService {
   bool cancel_follow_up(const std::string& session_id, int follow_up_id,
                         std::string* error) override;
   bool cancel(const std::string& session_id, std::string* error) override;
+  bool cancel_background(const std::string& background_id,
+                         std::string* error) override;
   nlohmann::json status() const override;
   std::string suggest_session_title(const std::string& content,
                                     const SessionTitleOptions& options,
@@ -359,6 +370,9 @@ class SessionAgentService final : public IAgentService {
     std::shared_ptr<RunControl> control;
     bool completed = false;
   };
+
+  ActiveRun* find_run_locked(const std::string& session_id,
+                             const std::shared_ptr<RunControl>& control);
 
   mutable std::mutex mutex_;
   std::map<std::string, ActiveRun> active_runs_;

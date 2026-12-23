@@ -703,59 +703,72 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
             if (flag) flag->store(true);
           }
         } finished_guard{runner_finished};
-        const auto emit_foreground = [&](const std::string& type,
-                                         nlohmann::json params) {
-          if (!sink || control->backgrounded.load()) {
+        const auto emit_event = [&](const std::string& type,
+                                    nlohmann::json params,
+                                    bool background_safe) {
+          if (!sink) {
             return;
+          }
+          if (control->backgrounded.load()) {
+            if (!background_safe) {
+              return;
+            }
+            std::string bg_id;
+            {
+              std::lock_guard<std::mutex> cguard(control->mutex);
+              bg_id = control->background_id;
+            }
+            if (!bg_id.empty()) {
+              params["backgroundId"] = bg_id;
+            }
           }
           params["runId"] = run_id;
           params["sessionId"] = session_id;
           sink(type, std::move(params));
         };
+        const auto emit_foreground = [&](const std::string& type,
+                                         nlohmann::json params) {
+          emit_event(type, std::move(params), false);
+        };
 
         agent::AgentRunResult result;
         try {
           result = loop->run(prompt, [&](const agent::AgentEvent& event) {
-            if (control->backgrounded.load()) {
-              return;
-            }
             nlohmann::json params = nlohmann::json::object();
+            bool background_safe = false;
             switch (event.type) {
               case agent::AgentEventType::TextDelta:
+                background_safe = true;
                 {
                   std::lock_guard<std::mutex> guard(mutex_);
-                  const auto active = active_runs_.find(session_id);
-                  if (active != active_runs_.end() &&
-                      active->second.control == control) {
-                    active->second.partial_text += event.text;
-                    active->second.phase = "streaming";
+                  if (auto* active = find_run_locked(session_id, control)) {
+                    active->partial_text += event.text;
+                    active->phase = "streaming";
                   }
                 }
                 params["text"] = event.text;
                 break;
               case agent::AgentEventType::ToolCall:
+                background_safe = true;
                 {
                   std::lock_guard<std::mutex> guard(mutex_);
-                  const auto active = active_runs_.find(session_id);
-                  if (active != active_runs_.end() &&
-                      active->second.control == control) {
-                    active->second.phase = "tool";
-                    active->second.last_tool = event.name;
-                    active->second.last_arguments = event.detail;
+                  if (auto* active = find_run_locked(session_id, control)) {
+                    active->phase = "tool";
+                    active->last_tool = event.name;
+                    active->last_arguments = event.detail;
                   }
                 }
                 params["tool"] = event.name;
                 params["arguments"] = event.detail;
                 break;
               case agent::AgentEventType::ToolResult:
+                background_safe = true;
                 {
                   std::lock_guard<std::mutex> guard(mutex_);
-                  const auto active = active_runs_.find(session_id);
-                  if (active != active_runs_.end() &&
-                      active->second.control == control) {
-                    active->second.phase = "thinking";
-                    active->second.last_tool = event.name;
-                    active->second.last_arguments.clear();
+                  if (auto* active = find_run_locked(session_id, control)) {
+                    active->phase = "thinking";
+                    active->last_tool = event.name;
+                    active->last_arguments.clear();
                   }
                 }
                 params["tool"] = event.name;
@@ -772,6 +785,7 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
                 params["text"] = event.command;
                 break;
               case agent::AgentEventType::Progress: {
+                background_safe = true;
                 nlohmann::json progress =
                     nlohmann::json::parse(event.detail, nullptr, false);
                 if (progress.is_discarded() || !progress.is_object()) {
@@ -780,10 +794,8 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
                 }
                 {
                   std::lock_guard<std::mutex> guard(mutex_);
-                  const auto active = active_runs_.find(session_id);
-                  if (active != active_runs_.end() &&
-                      active->second.control == control) {
-                    active->second.progress = progress;
+                  if (auto* active = find_run_locked(session_id, control)) {
+                    active->progress = progress;
                   }
                 }
                 params["progress"] = progress;
@@ -804,6 +816,13 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
                 }
                 break;
               case agent::AgentEventType::Compaction:
+                background_safe = true;
+                {
+                  std::lock_guard<std::mutex> guard(mutex_);
+                  if (auto* active = find_run_locked(session_id, control)) {
+                    active->phase = "compacting";
+                  }
+                }
                 params["summary"] = event.detail;
                 params["tokensBefore"] = event.tokens_before;
                 params["tokensAfter"] = event.tokens_after;
@@ -813,18 +832,18 @@ nlohmann::json SessionAgentService::prompt(const AgentPromptRequest& request,
                 params["usage"] = usage_to_json(event.usage);
                 break;
               case agent::AgentEventType::StepCommitted:
+                background_safe = true;
                 {
                   std::lock_guard<std::mutex> guard(mutex_);
-                  const auto active = active_runs_.find(session_id);
-                  if (active != active_runs_.end() &&
-                      active->second.control == control) {
-                    active->second.partial_text.clear();
-                    active->second.phase = "thinking";
+                  if (auto* active = find_run_locked(session_id, control)) {
+                    active->partial_text.clear();
+                    active->phase = "thinking";
                   }
                 }
                 break;
             }
-            emit_foreground(agent_event_type(event.type), std::move(params));
+            emit_event(agent_event_type(event.type), std::move(params),
+                       background_safe);
           });
         } catch (const std::exception& exception) {
           result.status = agent::AgentStatus::Error;
@@ -1344,6 +1363,21 @@ bool SessionAgentService::cancel_follow_up(const std::string& session_id,
   return true;
 }
 
+SessionAgentService::ActiveRun* SessionAgentService::find_run_locked(
+    const std::string& session_id, const std::shared_ptr<RunControl>& control) {
+  const auto active = active_runs_.find(session_id);
+  if (active != active_runs_.end() && active->second.control == control) {
+    return &active->second;
+  }
+  for (auto& [bg_id, run] : background_runs_) {
+    (void)bg_id;
+    if (run.control == control) {
+      return &run;
+    }
+  }
+  return nullptr;
+}
+
 bool SessionAgentService::cancel(const std::string& session_id,
                                  std::string* error) {
   const auto loop = active_loop(session_id, error);
@@ -1352,6 +1386,30 @@ bool SessionAgentService::cancel(const std::string& session_id,
   }
   // Stop the run immediately; never schedule another LLM turn just to report
   // the cancellation.
+  loop->cancel();
+  return true;
+}
+
+bool SessionAgentService::cancel_background(const std::string& background_id,
+                                            std::string* error) {
+  if (background_id.empty()) {
+    if (error != nullptr) {
+      *error = "backgroundId is required";
+    }
+    return false;
+  }
+  std::shared_ptr<agent::AgentLoop> loop;
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    const auto it = background_runs_.find(background_id);
+    if (it == background_runs_.end() || it->second.loop == nullptr) {
+      if (error != nullptr) {
+        *error = "background run is not active";
+      }
+      return false;
+    }
+    loop = it->second.loop;
+  }
   loop->cancel();
   return true;
 }
@@ -1393,7 +1451,12 @@ nlohmann::json SessionAgentService::status() const {
   for (const auto& [background_id, run] : background_runs_) {
     background.push_back({{"backgroundId", background_id},
                           {"sessionId", run.session_id},
-                          {"runId", run.run_id}});
+                          {"runId", run.run_id},
+                          {"partialText", run.partial_text},
+                          {"phase", run.phase},
+                          {"lastTool", run.last_tool},
+                          {"lastArguments", run.last_arguments},
+                          {"progress", run.progress}});
   }
   return {{"running", !active_runs_.empty()},
           {"sessionId", primary_session},

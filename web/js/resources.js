@@ -130,10 +130,11 @@ function usageRoles(usage) {
 }
 
 export class ResourcesView {
-  constructor({ container, onMcpToggle = null, onSelectSession = null, onOpenPty = null } = {}) {
+  constructor({ container, onMcpToggle = null, onSelectSession = null, onCancelSession = null, onOpenPty = null } = {}) {
     this.container = container;
     this.onMcpToggle = onMcpToggle;
     this.onSelectSession = onSelectSession;
+    this.onCancelSession = onCancelSession;
     this.onOpenPty = onOpenPty;
   }
 
@@ -142,6 +143,7 @@ export class ResourcesView {
       mcp = { available: false, servers: [] },
       sessions = [],
       activeSession = null,
+      activeSessionId = "",
       usage = null,
       tasks = [],
       agentStatus = null,
@@ -155,7 +157,10 @@ export class ResourcesView {
 
     this.container.replaceChildren();
     this.container.append(
-      this.renderWorkers(sessions, agentStatus, graphNodes, sessionProgress),
+      this.renderBackgroundSessions(sessions, activeSessionId, agentStatus, graphNodes, sessionProgress),
+    );
+    this.container.append(
+      this.renderWorkers(sessions, activeSessionId, agentStatus, graphNodes, sessionProgress),
     );
     this.container.append(this.renderMcp(mcp));
     this.container.append(this.renderSkills(skills));
@@ -166,12 +171,129 @@ export class ResourcesView {
     this.container.append(this.renderMemory(tasks, memoryHits));
   }
 
-  renderWorkers(sessions, agentStatus, graphNodes, sessionProgress) {
+  renderBackgroundSessions(sessions, activeSessionId, agentStatus, graphNodes, sessionProgress) {
+    const activeRuns = Array.isArray(agentStatus?.activeRuns)
+      ? agentStatus.activeRuns
+      : [];
+    const backgroundSessions = activeRuns.filter((run) => {
+      const sid = String(run?.sessionId || "");
+      return sid && sid !== String(activeSessionId || "");
+    });
+    const sessionById = new Map(
+      sessions.map((item) => [String(item.sessionId || ""), item]),
+    );
+    const nodeById = new Map(
+      graphNodes.map((item) => [String(item.sessionId || ""), item]),
+    );
+    const body = [];
+    for (const run of backgroundSessions) {
+      const sessionId = String(run.sessionId || "");
+      const session = sessionById.get(sessionId);
+      const node = nodeById.get(sessionId);
+      const title =
+        session?.purpose ||
+        session?.title ||
+        node?.purpose ||
+        sessionId;
+      const open = h("button", {
+        type: "button",
+        class: "worker-run-title",
+        text: title,
+        title: t("resources.backgroundSession.open.title", "Switch to this background session: {title}\n{id}")
+          .replace("{title}", title)
+          .replace("{id}", sessionId),
+      });
+      if (this.onSelectSession) {
+        open.addEventListener("click", () => this.onSelectSession(sessionId));
+      }
+      const progress =
+        sessionProgress && typeof sessionProgress.get === "function"
+          ? sessionProgress.get(sessionId)
+          : null;
+      const progressText = workerProgressText(progress || run.progress);
+      const phaseText = workerPhaseText(run);
+      const detailParts = [];
+      if (progressText) detailParts.push(progressText);
+      if (phaseText && phaseText !== progressText) detailParts.push(phaseText);
+      if (detailParts.length === 0) detailParts.push(sessionId);
+      const detailText = detailParts.join(" · ");
+
+      const actions = h("div", { class: "bg-session-actions" });
+      if (this.onSelectSession) {
+        const focusBtn = h("button", {
+          type: "button",
+          class: "small ghost",
+          text: t("resources.backgroundSession.open", "Open"),
+          title: t("resources.backgroundSession.open.hint", "Bring this session to the foreground"),
+        });
+        focusBtn.addEventListener("click", () => this.onSelectSession(sessionId));
+        actions.append(focusBtn);
+      }
+      if (this.onCancelSession) {
+        const stopBtn = h("button", {
+          type: "button",
+          class: "small ghost danger",
+          text: t("resources.backgroundSession.stop", "Stop"),
+          title: t("resources.backgroundSession.stop.hint", "Stop this background session"),
+        });
+        stopBtn.addEventListener("click", async () => {
+          stopBtn.disabled = true;
+          try {
+            await this.onCancelSession(sessionId);
+          } catch {
+            stopBtn.disabled = false;
+          }
+        });
+        actions.append(stopBtn);
+      }
+
+      body.push(
+        h(
+          "div",
+          { class: "worker-row running bg-session-row" },
+          h("span", { class: "status-dot running", text: "●" }),
+          h(
+            "div",
+            { class: "worker-run-main" },
+            h(
+              "div",
+              { class: "worker-run-top" },
+              open,
+              actions,
+            ),
+            h("div", {
+              class: "worker-detail",
+              text: detailText,
+              title: detailText,
+            }),
+          ),
+        ),
+      );
+    }
+    if (body.length === 0) {
+      body.push(
+        empty(
+          t(
+            "resources.backgroundSessions.empty",
+            "No isolated background sessions running.",
+          ),
+        ),
+      );
+    }
+    return section(
+      t("resources.section.backgroundSessions", "BACKGROUND SESSIONS"),
+      backgroundSessions.length,
+      body,
+      { open: backgroundSessions.length > 0, className: "background-sessions" },
+    );
+  }
+
+  renderWorkers(sessions, activeSessionId, agentStatus, graphNodes, sessionProgress) {
     const running = sessions.filter((item) => String(item.status) === "active");
     const runs = Number(agentStatus?.runs) || 0;
     const body = [];
     let workerCount = 0;
-    const activeRuns = Array.isArray(agentStatus?.activeRuns)
+    const allActiveRuns = Array.isArray(agentStatus?.activeRuns)
       ? agentStatus.activeRuns
       : agentStatus?.running
         ? [
@@ -181,6 +303,10 @@ export class ResourcesView {
             },
           ]
         : [];
+    const activeRuns = allActiveRuns.filter((run) => {
+      const sid = String(run?.sessionId || "");
+      return !activeSessionId || !sid || sid === String(activeSessionId);
+    });
     const sessionById = new Map(
       sessions.map((item) => [String(item.sessionId || ""), item]),
     );
@@ -188,7 +314,7 @@ export class ResourcesView {
       graphNodes.map((item) => [String(item.sessionId || ""), item]),
     );
     const activeRunSessionIds = new Set(
-      activeRuns.map((run) => String(run?.sessionId || "")).filter(Boolean),
+      allActiveRuns.map((run) => String(run?.sessionId || "")).filter(Boolean),
     );
     for (const run of activeRuns) {
       const sessionId = String(run?.sessionId || "");
