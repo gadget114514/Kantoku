@@ -426,7 +426,15 @@ RecallService::RecallService(Path data_dir,
       backend_(backend != nullptr ? std::move(backend)
                                   : std::make_shared<KeywordSearchBackend>()) {}
 
+RecallService::~RecallService() {
+  stop_ = true;
+  if (worker_.joinable()) {
+    worker_.join();
+  }
+}
+
 void RecallService::set_backend(std::shared_ptr<ISearchBackend> backend) {
+  std::lock_guard<std::mutex> lock(mutex_);
   backend_ = backend != nullptr ? std::move(backend)
                                 : std::make_shared<KeywordSearchBackend>();
   files_.clear();
@@ -437,6 +445,7 @@ ISearchBackend& RecallService::backend() { return *backend_; }
 const ISearchBackend& RecallService::backend() const { return *backend_; }
 
 std::size_t RecallService::document_count() const {
+  std::lock_guard<std::mutex> lock(mutex_);
   const auto* keyword =
       dynamic_cast<const KeywordSearchBackend*>(backend_.get());
   if (keyword != nullptr) {
@@ -506,6 +515,11 @@ void RecallService::index_file(const Path& path, std::string_view kind,
 }
 
 RefreshStats RecallService::refresh() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return refresh_locked();
+}
+
+RefreshStats RecallService::refresh_locked() {
   RefreshStats stats;
 
   struct Candidate {
@@ -525,6 +539,10 @@ RefreshStats RecallService::refresh() {
 
   std::map<std::string, FileState> next;
   for (const auto& candidate : candidates) {
+    // Shutdown: stop before the swap below, so files_ is left as it was.
+    if (stop_.load()) {
+      return stats;
+    }
     ++stats.files_scanned;
 
     std::error_code code;
@@ -676,16 +694,30 @@ void RecallService::save_cache() const {
   std::filesystem::rename(temp, path, code);
 }
 
+void RecallService::build_index() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (stop_.load()) {
+    return;
+  }
+  if (!cache_loaded_) {
+    load_cache();
+  }
+  refresh_locked();
+}
+
 RecallResult RecallService::search(const RecallQuery& query) {
   RecallResult result;
   if (query.max_bytes == 0 || query.limit == 0) {
     return result;
   }
-  if (!cache_loaded_) {
-    load_cache();
+  // Never wait for indexing: a busy index answers with nothing for now.
+  std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return result;
   }
-  if (!refreshed_) {
-    refresh();
+  if (!refreshed_ && !build_started_) {
+    build_started_ = true;
+    worker_ = std::thread(&RecallService::build_index, this);
   }
 
   const std::vector<ScoredDocument> matches = backend_->search(

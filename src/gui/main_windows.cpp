@@ -176,8 +176,15 @@ void gui_log(const std::filesystem::path& data_dir, std::string_view tag,
   std::tm utc{};
   gmtime_s(&utc, &tt);
   char stamp[32]{};
-  std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%SZ", &utc);
-  out << stamp << " [" << tag << "] " << text << "\n";
+  std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", &utc);
+  // Milliseconds keep fast steps (workspace switch, RPC round trips) apart.
+  const auto millis =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          now.time_since_epoch())
+          .count() %
+      1000;
+  out << stamp << '.' << std::setw(3) << std::setfill('0') << millis << "Z ["
+      << tag << "] " << text << "\n";
 }
 
 std::string dump_json_safe(const nlohmann::json& value) {

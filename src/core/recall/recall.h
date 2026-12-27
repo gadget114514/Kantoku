@@ -1,13 +1,16 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -138,16 +141,18 @@ class RecallService {
  public:
   explicit RecallService(Path data_dir,
                          std::shared_ptr<ISearchBackend> backend = nullptr);
+  ~RecallService();
 
   void set_backend(std::shared_ptr<ISearchBackend> backend);
   ISearchBackend& backend();
   const ISearchBackend& backend() const;
 
-  // Incrementally indexes logs and session history. Files whose size and
-  // modification time are unchanged are skipped. Not called at startup: a
-  // large logs folder takes seconds, and search() runs it on first use.
+  // Incrementally indexes session history. Files whose size and modification
+  // time are unchanged are skipped. Synchronous; search() does not call it.
   RefreshStats refresh();
 
+  // Never blocks on indexing. The first call starts a background build; until
+  // it finishes (or while it holds the index) the result is empty.
   RecallResult search(const RecallQuery& query);
   std::size_t document_count() const;
   const Path& data_dir() const { return data_dir_; }
@@ -158,6 +163,11 @@ class RecallService {
     std::int64_t modified = 0;
     std::vector<std::string> doc_ids;
   };
+
+  // Worker body: loads the cache, then refreshes. Runs on worker_.
+  void build_index();
+  // refresh() without taking mutex_; the caller must hold it.
+  RefreshStats refresh_locked();
 
   void index_file(const Path& path, std::string_view kind,
                   std::vector<TextDocument>* out);
@@ -175,6 +185,13 @@ class RecallService {
   std::map<std::string, FileState> files_;
   bool refreshed_ = false;
   bool cache_loaded_ = false;
+  bool build_started_ = false;
+
+  // Guards the backend, files_ and the flags above. The worker holds it for
+  // the whole build; search() only try-locks, so a query never waits for it.
+  mutable std::mutex mutex_;
+  std::thread worker_;
+  std::atomic<bool> stop_{false};
 };
 
 // Tokenization helper shared by the index and snippet extraction.
