@@ -246,10 +246,17 @@ export class ChatView {
   maybeLoadOlder() {
     if (!this.hasOlder || this.loadingOlder || !this.onLoadOlder) return;
     if (this.timeline.scrollTop > 120) return;
+    // A rebuild would drop the live streaming bubble or pending placeholder,
+    // so older pages wait until the run has finished.
+    if (this.stream || this.pendingNode) return;
+    const requestedFor = this.lastLoad;
     this.loadingOlder = true;
     Promise.resolve()
       .then(() => this.onLoadOlder())
       .then((page) => {
+        // The window was reloaded while this page was in flight; the page's
+        // cursor belongs to the old window, so drop it.
+        if (this.lastLoad !== requestedFor) return;
         if (page && Array.isArray(page.entries) && page.entries.length > 0) {
           this.prependEntries(page.entries, { hasOlder: Boolean(page.hasOlder) });
         } else if (page) {

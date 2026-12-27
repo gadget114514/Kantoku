@@ -1418,7 +1418,10 @@ async function loadOlderEntries() {
     before: cursor,
     branchOnly: true,
   });
+  // A reload during the request moves the window and its cursor; this page
+  // was cut for the old window, so it must not touch the new cursor.
   if (!read.ok || state.activeSessionId !== id) return null;
+  if (Number(state.activeFirstSeq) !== cursor) return null;
   state.activeFirstSeq = Number(read.value.firstSeq) || 0;
   return {
     entries: read.value.entries || [],
