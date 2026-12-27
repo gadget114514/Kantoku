@@ -776,6 +776,110 @@ void test_session_read_all_entries() {
   CHECK_EQ(all.at("entries").size(), all.at("matched").get<std::size_t>());
 }
 
+// The paged session.read answers leaves and branch points from SQLite rows
+// without parsing the session. It must match the full read (limit 0), which
+// goes through the parsed Session.
+void test_session_read_summary_matches_full() {
+  Workspace ws = make_workspace("session-read-summary");
+  auto disp_options = dispatcher_options(ws);
+  disp_options.catalog_config_dir = ws.root / "config";
+  rpc::RpcDispatcher dispatcher(std::move(disp_options));
+  RpcClient client(dispatcher);
+
+  kantoku::session::Session session =
+      kantoku::session::Session::create_in(ws.data_dir, "Branchy session", "");
+  const std::string session_id = session.header().id;
+  const std::string root = session.append_message("user", "root question");
+  const std::string a1 = session.append_message("assistant", "first answer");
+  session.append_label(a1, "keep this");
+  const std::string a2 = session.append_message("user", "follow-up on first");
+  session.branch(root);
+  session.append_message("assistant", "alternative answer");
+  session.append_message("user", "alternative follow-up");
+  session.branch(a2);
+  session.append_message("assistant", "last answer on the first branch");
+  CHECK(session.save());
+
+  const json fast = result_of(client.call(
+      "session.read", {{"sessionId", session_id}, {"limit", 3}}));
+  const json full = result_of(client.call(
+      "session.read", {{"sessionId", session_id}, {"limit", 0}}));
+  CHECK_EQ(fast.at("entries").size(), std::size_t{3});
+  CHECK_EQ(fast.value("total", std::size_t{0}), std::size_t{7});
+  CHECK(!fast.at("leaves").empty());
+  CHECK(fast.at("leaves") == full.at("leaves"));
+  CHECK(fast.at("branchPoints") == full.at("branchPoints"));
+  CHECK(fast.value("activeLeaf", std::string()) ==
+        full.value("activeLeaf", std::string()));
+  CHECK_EQ(fast.value("leafCount", 0), full.value("leafCount", 0));
+}
+
+// session.get is answered from SQLite without parsing the session. Its usage
+// totals, tree and header must match the parsed Session of the same file,
+// including usage carried by message fields and by usage entries.
+void test_session_get_matches_parsed_session() {
+  Workspace ws = make_workspace("session-get-summary");
+  auto disp_options = dispatcher_options(ws);
+  disp_options.catalog_config_dir = ws.root / "config";
+  rpc::RpcDispatcher dispatcher(std::move(disp_options));
+  RpcClient client(dispatcher);
+
+  kantoku::session::Session session =
+      kantoku::session::Session::create_in(ws.data_dir, "Usage session", "");
+  const std::string session_id = session.header().id;
+  const std::string root = session.append_message("user", "question");
+  session.append_message("assistant", "answer", "",
+                         json{{"input", 10}, {"output", 4}, {"cost", 0.5}});
+  session.append_usage(json{{"input_tokens", 7}, {"output_tokens", 2}},
+                       "assistant");
+  session.append_message("assistant", "no usage here");
+  session.append_message("assistant", "string usage", "",
+                         json("not an object"));
+  session.branch(root);
+  session.append_message("assistant", "other branch", "",
+                         json{{"prompt_tokens", 3}});
+  session.append_harness_change("review", "coding");
+  CHECK(session.save());
+
+  const json fetched =
+      result_of(client.call("session.get", {{"sessionId", session_id}}));
+  const auto loaded = kantoku::session::Session::load(session.path());
+  CHECK(loaded.has_value());
+  CHECK(fetched.at("usage") ==
+        kantoku::rpc::usage_totals_to_json(loaded->aggregate_usage()));
+  CHECK_EQ(fetched.value("entryCount", std::size_t{0}),
+           loaded->entries().size());
+  CHECK(fetched.value("activeLeaf", std::string()) == loaded->active_leaf());
+  CHECK_EQ(fetched.value("leafCount", std::size_t{0}), loaded->leaves().size());
+  CHECK(fetched.at("session") == loaded->header().to_json());
+  const json full = result_of(client.call(
+      "session.read", {{"sessionId", session_id}, {"limit", 0}}));
+  CHECK(fetched.at("leaves") == full.at("leaves"));
+  CHECK(fetched.at("branchPoints") == full.at("branchPoints"));
+
+  // session.harness.get for the active leaf and for a branch without a change
+  // must match the parsed session's rules.
+  const json harness_active =
+      result_of(client.call("session.harness.get", {{"sessionId", session_id}}));
+  CHECK(harness_active.value("harness", std::string()) ==
+        kantoku::session::effective_harness(*loaded, ""));
+  const json harness_root = result_of(client.call(
+      "session.harness.get", {{"sessionId", session_id}, {"leaf", root}}));
+  CHECK(harness_root.value("harness", std::string()) ==
+        kantoku::session::effective_harness(*loaded, root));
+  CHECK(harness_root.value("source", std::string()) == "header" ||
+        harness_root.value("source", std::string()) == "default");
+
+  // usage.get for one session, and for all sessions, reads SQLite too.
+  const json usage_one =
+      result_of(client.call("usage.get", {{"sessionId", session_id}}));
+  CHECK(usage_one.at("totals") ==
+        kantoku::rpc::usage_totals_to_json(loaded->aggregate_usage()));
+  const json usage_all = result_of(client.call("usage.get"));
+  CHECK(usage_all.value("sessions", 0) >= 1);
+  CHECK(usage_all.at("totals") != json());
+}
+
 void test_session_branch_and_fork_rpc() {
   Workspace ws = make_workspace("session-branch-fork");
   auto disp_options = dispatcher_options(ws);
@@ -4580,6 +4684,8 @@ int main() {
 
   test_full_jsonl_run();
   test_session_read_all_entries();
+  test_session_read_summary_matches_full();
+  test_session_get_matches_parsed_session();
   test_session_branch_and_fork_rpc();
   test_event_pump();
   test_catalog_rpc();

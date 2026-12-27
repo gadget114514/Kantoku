@@ -423,6 +423,45 @@ bool store_append(const fs::path& path, const StoredEntry& entry,
   return transaction.commit(error);
 }
 
+bool store_version(const fs::path& path, bool* found, StoredVersion* version,
+                   std::string* error) {
+  if (found != nullptr) {
+    *found = false;
+  }
+  if (version == nullptr) {
+    return false;
+  }
+  auto db = open_db(path.parent_path(), error);
+  if (db == nullptr) {
+    return false;
+  }
+  std::lock_guard<std::mutex> guard(db->mutex);
+  // COUNT and MAX over the (file, seq) primary key read no JSON.
+  Statement stamp(
+      db->handle,
+      "SELECT CAST(strftime('%s', s.updated_at) AS INTEGER), "
+      "(SELECT COUNT(*) FROM entries e WHERE e.file = s.file), "
+      "(SELECT COALESCE(MAX(e.seq), 0) FROM entries e WHERE e.file = s.file), "
+      "s.header_json FROM sessions s WHERE s.file = ?;");
+  if (!stamp.ok()) {
+    set_error(error, stamp.message());
+    return false;
+  }
+  stamp.bind_text(1, file_key(path));
+  if (sqlite3_step(stamp.get()) != SQLITE_ROW) {
+    return true;
+  }
+  if (found != nullptr) {
+    *found = true;
+  }
+  version->modified = sqlite3_column_int64(stamp.get(), 0);
+  version->count = sqlite3_column_int64(stamp.get(), 1);
+  version->lastSeq = sqlite3_column_int64(stamp.get(), 2);
+  version->headerHash =
+      std::hash<std::string>{}(column_text(stamp.get(), 3));
+  return true;
+}
+
 bool store_stamp(const fs::path& path, std::uintmax_t* size,
                  std::int64_t* modified, std::string* error) {
   auto db = open_db(path.parent_path(), error);
@@ -527,6 +566,182 @@ bool store_load(const fs::path& path, bool* found, nlohmann::json* header,
       return false;
     }
     rows->push_back(std::move(row));
+  }
+  return true;
+}
+
+bool store_graph(const fs::path& path, bool* found, std::string* activeLeaf,
+                 std::vector<GraphRow>* rows, std::string* error) {
+  if (found != nullptr) {
+    *found = false;
+  }
+  if (rows != nullptr) {
+    rows->clear();
+  }
+  auto db = open_db(path.parent_path(), error);
+  if (db == nullptr) {
+    return false;
+  }
+  std::lock_guard<std::mutex> guard(db->mutex);
+  const std::string file = file_key(path);
+  {
+    Statement session(db->handle,
+                      "SELECT header_json FROM sessions WHERE file = ?;");
+    if (!session.ok()) {
+      set_error(error, session.message());
+      return false;
+    }
+    session.bind_text(1, file);
+    if (sqlite3_step(session.get()) != SQLITE_ROW) {
+      return true;
+    }
+    if (found != nullptr) {
+      *found = true;
+    }
+    if (activeLeaf != nullptr) {
+      // The active leaf that Session::load uses comes from the header.
+      nlohmann::json header;
+      try {
+        header = nlohmann::json::parse(column_text(session.get(), 0));
+      } catch (const std::exception& exception) {
+        set_error(error, std::string("corrupt session header: ") +
+                             exception.what());
+        return false;
+      }
+      const auto leaf = header.find("activeLeaf");
+      *activeLeaf = (leaf != header.end() && leaf->is_string())
+                        ? leaf->get<std::string>()
+                        : std::string();
+    }
+  }
+  if (rows == nullptr) {
+    return true;
+  }
+  Statement select(db->handle,
+                   "SELECT entry_id, parent_id, type FROM entries "
+                   "WHERE file = ? ORDER BY seq ASC;");
+  if (!select.ok()) {
+    set_error(error, select.message());
+    return false;
+  }
+  select.bind_text(1, file);
+  while (true) {
+    const int rc = sqlite3_step(select.get());
+    if (rc == SQLITE_DONE) {
+      break;
+    }
+    if (rc != SQLITE_ROW) {
+      set_error(error, select.message());
+      return false;
+    }
+    GraphRow row;
+    row.entryId = column_text(select.get(), 0);
+    row.parentId = column_text(select.get(), 1);
+    row.type = column_text(select.get(), 2);
+    rows->push_back(std::move(row));
+  }
+  return true;
+}
+
+bool store_bodies(const fs::path& path, const std::vector<std::string>& ids,
+                  const std::vector<std::string>& types,
+                  std::unordered_map<std::string, nlohmann::json>* bodies,
+                  std::string* error) {
+  if (bodies == nullptr) {
+    return false;
+  }
+  bodies->clear();
+  auto db = open_db(path.parent_path(), error);
+  if (db == nullptr) {
+    return false;
+  }
+  std::lock_guard<std::mutex> guard(db->mutex);
+  Statement select(
+      db->handle,
+      "SELECT entry_id, json FROM entries WHERE file = ? AND "
+      "(entry_id IN (SELECT value FROM json_each(?)) OR "
+      "type IN (SELECT value FROM json_each(?))) ORDER BY seq ASC;");
+  if (!select.ok()) {
+    set_error(error, select.message());
+    return false;
+  }
+  select.bind_text(1, file_key(path));
+  select.bind_text(2, nlohmann::json(ids).dump());
+  select.bind_text(3, nlohmann::json(types).dump());
+  while (true) {
+    const int rc = sqlite3_step(select.get());
+    if (rc == SQLITE_DONE) {
+      break;
+    }
+    if (rc != SQLITE_ROW) {
+      set_error(error, select.message());
+      return false;
+    }
+    std::string id = column_text(select.get(), 0);
+    if (bodies->find(id) != bodies->end()) {
+      continue;
+    }
+    try {
+      bodies->emplace(std::move(id),
+                      nlohmann::json::parse(column_text(select.get(), 1)));
+    } catch (const std::exception& exception) {
+      set_error(error, std::string("corrupt session entry: ") +
+                           exception.what());
+      return false;
+    }
+  }
+  return true;
+}
+
+bool store_usage_values(const fs::path& path,
+                        std::vector<StoredUsageValue>* values,
+                        std::string* error) {
+  if (values == nullptr) {
+    return false;
+  }
+  values->clear();
+  auto db = open_db(path.parent_path(), error);
+  if (db == nullptr) {
+    return false;
+  }
+  std::lock_guard<std::mutex> guard(db->mutex);
+  Statement select(
+      db->handle,
+      "SELECT type, CASE WHEN type = 'usage' THEN json "
+      "ELSE json_extract(json, '$.usage') END FROM entries "
+      "WHERE file = ? AND (type = 'usage' OR "
+      "(type = 'message' AND json_type(json, '$.usage') IS NOT NULL)) "
+      "ORDER BY seq ASC;");
+  if (!select.ok()) {
+    set_error(error, select.message());
+    return false;
+  }
+  select.bind_text(1, file_key(path));
+  while (true) {
+    const int rc = sqlite3_step(select.get());
+    if (rc == SQLITE_DONE) {
+      break;
+    }
+    if (rc != SQLITE_ROW) {
+      set_error(error, select.message());
+      return false;
+    }
+    const std::string type = column_text(select.get(), 0);
+    const std::string text = column_text(select.get(), 1);
+    if (text.empty()) {
+      continue;
+    }
+    // A JSON null or a non-JSON scalar parses to nothing and adds no usage.
+    nlohmann::json parsed = nlohmann::json::parse(text, nullptr, false);
+    if (parsed.is_discarded()) {
+      continue;
+    }
+    StoredUsageValue usage;
+    usage.fromUsageEntry = (type == "usage");
+    usage.value = usage.fromUsageEntry
+                      ? std::move(parsed)
+                      : nlohmann::json{{"usage", std::move(parsed)}};
+    values->push_back(std::move(usage));
   }
   return true;
 }

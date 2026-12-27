@@ -287,8 +287,10 @@ export class ChatView {
   // keeping the visible content anchored (no jump to the bottom).
   prependEntries(olderEntries, { hasOlder = false } = {}) {
     if (!this.lastLoad) return;
-    const previousHeight = this.timeline.scrollHeight;
-    const previousTop = this.timeline.scrollTop;
+    // The window is rebuilt, so the browser's own scroll anchoring cannot
+    // follow the old nodes. Remember the message at the top of the view and
+    // its offset, then put that message back where it was.
+    const anchor = this.topVisibleEntry();
     const load = this.lastLoad;
     this.loadSession({
       ...load,
@@ -296,7 +298,39 @@ export class ChatView {
       hasOlder,
       scrollToEnd: false,
     });
-    this.timeline.scrollTop = previousTop + (this.timeline.scrollHeight - previousHeight);
+    if (anchor) this.restoreEntryOffset(anchor.entryId, anchor.offset);
+  }
+
+  // First message whose bottom edge is inside the visible part of the timeline,
+  // with its offset from the top of the timeline.
+  topVisibleEntry() {
+    const box = this.timeline.getBoundingClientRect();
+    // Entries can sit inside grouping wrappers, so walk every tagged node in
+    // document order rather than only the direct children.
+    for (const node of this.timeline.querySelectorAll("[data-entry-id]")) {
+      const rect = node.getBoundingClientRect();
+      if (rect.bottom > box.top) {
+        return { entryId: node.dataset.entryId, offset: rect.top - box.top };
+      }
+    }
+    return null;
+  }
+
+  // Puts the anchor message back at its old offset. Markdown, images and
+  // highlighting can change heights a frame or two after the rebuild, so the
+  // check runs for a few frames; each run only corrects the remaining drift.
+  restoreEntryOffset(entryId, offset, frames = 4) {
+    const escaped = window.CSS?.escape ? CSS.escape(entryId) : entryId.replace(/"/g, '\\"');
+    const step = () => {
+      const node = this.timeline.querySelector(`[data-entry-id="${escaped}"]`);
+      if (node) {
+        const box = this.timeline.getBoundingClientRect();
+        const drift = node.getBoundingClientRect().top - box.top - offset;
+        if (Math.abs(drift) >= 0.5) this.timeline.scrollTop += drift;
+      }
+      if (--frames > 0) window.requestAnimationFrame(step);
+    };
+    step();
   }
 
   handleClick(event) {
@@ -475,6 +509,11 @@ export class ChatView {
     this.resetVirtualParent();
     this.pendingToolNodes = [];
     this.lastChatNode = null;
+    // Paging state belongs to the session that was shown; an older-page load
+    // still in flight must not prepend into whatever is shown next.
+    this.sessionId = "";
+    this.hasOlder = false;
+    this.lastLoad = null;
     this.activeToolDetail = "";
     this.timeline.replaceChildren();
     this.escalationIds.clear();

@@ -75,6 +75,17 @@ export class RpcClient {
     });
   }
 
+  // Fails every in-flight request, e.g. when the workspace changes and their
+  // answers must not land in the new workspace's state.
+  cancelPending(reason) {
+    const entries = [...this.pending.values()];
+    this.pending.clear();
+    for (const entry of entries) {
+      if (entry.timer) window.clearTimeout(entry.timer);
+      entry.reject(new RpcError(reason, RPC_ERROR_CODES.CONFLICT));
+    }
+  }
+
   // Listen to one event type ("agent.text_delta"), a family ("agent.*") or
   // every event ("*").  Returns an unsubscribe function.
   on(type, listener) {

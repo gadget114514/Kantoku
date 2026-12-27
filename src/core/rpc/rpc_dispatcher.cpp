@@ -44,6 +44,44 @@ namespace session = kantoku::session;
 namespace supervisor = kantoku::supervisor;
 namespace task = kantoku::task;
 
+// Holds the dispatcher's state lock and reports how long the request waited
+// for it and how long it held it, when either reaches kLockLogMs.
+constexpr std::int64_t kLockLogMs = 5;
+
+class StateLock {
+ public:
+  StateLock(std::mutex& mutex, const RpcDispatcher::LockObserver& observer,
+            const char* method)
+      : observer_(observer), method_(method) {
+    const auto requested = std::chrono::steady_clock::now();
+    lock_ = std::unique_lock<std::mutex>(mutex);
+    acquired_ = std::chrono::steady_clock::now();
+    waitMs_ = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  acquired_ - requested)
+                  .count();
+  }
+  StateLock(const StateLock&) = delete;
+  StateLock& operator=(const StateLock&) = delete;
+
+  ~StateLock() {
+    lock_.unlock();
+    const std::int64_t holdMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - acquired_)
+            .count();
+    if (observer_ && (waitMs_ >= kLockLogMs || holdMs >= kLockLogMs)) {
+      observer_(method_, waitMs_, holdMs);
+    }
+  }
+
+ private:
+  std::unique_lock<std::mutex> lock_;
+  const RpcDispatcher::LockObserver& observer_;
+  const char* method_;
+  std::chrono::steady_clock::time_point acquired_{};
+  std::int64_t waitMs_ = 0;
+};
+
 struct RpcFailure {
   RpcError error;
 };
@@ -252,6 +290,230 @@ nlohmann::json session_branch_points_json(const session::Session& loaded) {
                   {"activeChildIndex", active_child_index}};
   }
   return points;
+}
+
+// The tree shape of a stored session (see session::store_graph). It answers the
+// same questions as session::Session for leaves, paths and children, so the
+// leaf and branch summaries can be built without parsing every entry.
+class StoredSessionGraph {
+ public:
+  StoredSessionGraph(std::vector<session::GraphRow> rows, std::string stored_leaf)
+      : rows_(std::move(rows)), stored_leaf_(std::move(stored_leaf)) {
+    for (std::size_t i = 0; i < rows_.size(); ++i) {
+      // First occurrence wins, as in Session::ensure_index.
+      index_.emplace(rows_[i].entryId, i);
+      children_[rows_[i].parentId].push_back(i);
+    }
+  }
+
+  const session::GraphRow* find(const std::string& id) const {
+    if (id.empty()) {
+      return nullptr;
+    }
+    const auto found = index_.find(id);
+    return found == index_.end() ? nullptr : &rows_[found->second];
+  }
+
+  std::vector<std::string> path_to(const std::string& leaf) const {
+    std::vector<std::string> result;
+    std::unordered_set<std::string> seen;
+    std::string current = leaf;
+    while (!current.empty()) {
+      const session::GraphRow* row = find(current);
+      if (row == nullptr || !seen.insert(current).second) {
+        break;
+      }
+      result.push_back(current);
+      current = row->parentId;
+    }
+    std::reverse(result.begin(), result.end());
+    return result;
+  }
+
+  std::vector<std::string> children(const std::string& id) const {
+    std::vector<std::string> result;
+    const auto found = children_.find(id);
+    if (found == children_.end()) {
+      return result;
+    }
+    result.reserve(found->second.size());
+    for (const std::size_t index : found->second) {
+      result.push_back(rows_[index].entryId);
+    }
+    return result;
+  }
+
+  std::vector<std::string> leaves() const {
+    std::unordered_set<std::string> parents;
+    for (const auto& row : rows_) {
+      if (!row.parentId.empty()) {
+        parents.insert(row.parentId);
+      }
+    }
+    std::vector<std::string> result;
+    for (const auto& row : rows_) {
+      if (parents.find(row.entryId) == parents.end()) {
+        result.push_back(row.entryId);
+      }
+    }
+    return result;
+  }
+
+  // Same rule as Session::active_leaf.
+  std::string active_leaf() const {
+    if (!stored_leaf_.empty() && find(stored_leaf_) != nullptr) {
+      return stored_leaf_;
+    }
+    if (rows_.empty()) {
+      return {};
+    }
+    return rows_.back().entryId;
+  }
+
+  std::size_t size() const { return rows_.size(); }
+
+ private:
+  std::vector<session::GraphRow> rows_;
+  std::string stored_leaf_;
+  std::unordered_map<std::string, std::size_t> index_;
+  std::unordered_map<std::string, std::vector<std::size_t>> children_;
+};
+
+// Leaves and branch points of a stored session. Same output as
+// session_leaves_json and session_branch_points_json, but it reads only the
+// bodies of the leaves, their last messages and the label entries.
+struct StoredSessionSummary {
+  nlohmann::json leaves = nlohmann::json::array();
+  nlohmann::json branchPoints = nlohmann::json::object();
+  std::string activeLeaf;
+  std::size_t leafCount = 0;
+};
+
+bool summarize_stored_session(const std::filesystem::path& path,
+                              const StoredSessionGraph& graph,
+                              StoredSessionSummary* summary,
+                              std::string* error) {
+  summary->activeLeaf = graph.active_leaf();
+  const std::vector<std::string> leaf_ids = graph.leaves();
+  summary->leafCount = leaf_ids.size();
+
+  struct LeafPlan {
+    std::string id;
+    std::vector<std::string> path;
+    std::string lastMessage;
+    int messageCount = 0;
+  };
+  std::vector<LeafPlan> plans;
+  std::vector<std::string> wanted = leaf_ids;
+  for (const auto& leaf : leaf_ids) {
+    if (graph.find(leaf) == nullptr) {
+      continue;
+    }
+    LeafPlan plan;
+    plan.id = leaf;
+    plan.path = graph.path_to(leaf);
+    for (const auto& id : plan.path) {
+      const session::GraphRow* row = graph.find(id);
+      if (row != nullptr && row->type == "message") {
+        ++plan.messageCount;
+        plan.lastMessage = id;
+      }
+    }
+    if (!plan.lastMessage.empty()) {
+      wanted.push_back(plan.lastMessage);
+    }
+    plans.push_back(std::move(plan));
+  }
+
+  std::unordered_map<std::string, nlohmann::json> bodies;
+  if (!session::store_bodies(path, wanted, {"label"}, &bodies, error)) {
+    return false;
+  }
+  const auto body_of = [&bodies](const std::string& id) -> const nlohmann::json& {
+    static const nlohmann::json kEmpty = nlohmann::json::object();
+    const auto found = bodies.find(id);
+    return found == bodies.end() ? kEmpty : found->second;
+  };
+
+  nlohmann::json leaves = nlohmann::json::array();
+  for (const auto& plan : plans) {
+    std::string label;
+    for (const auto& id : plan.path) {
+      const session::GraphRow* row = graph.find(id);
+      if (row == nullptr || row->type != "label") {
+        continue;
+      }
+      const nlohmann::json& body = body_of(id);
+      const auto note = body.find("note");
+      if (note != body.end() && note->is_string() &&
+          !note->get<std::string>().empty()) {
+        label = note->get<std::string>();
+      }
+    }
+    std::string role;
+    std::string preview;
+    if (!plan.lastMessage.empty()) {
+      const nlohmann::json& last = body_of(plan.lastMessage);
+      role = last.value("role", std::string());
+      if (last.contains("content")) {
+        preview = session_preview_text(session_content_text(last.at("content")));
+      }
+    }
+    const nlohmann::json& leaf_body = body_of(plan.id);
+    if (preview.empty() && leaf_body.contains("content")) {
+      preview = session_preview_text(
+          session_content_text(leaf_body.at("content")));
+    }
+    if (preview.empty() && leaf_body.contains("note") &&
+        leaf_body.at("note").is_string()) {
+      preview = session_preview_text(
+          leaf_body.at("note").get<std::string>());
+    }
+    if (role.empty()) {
+      role = leaf_body.value("role", std::string());
+    }
+    const session::GraphRow* leaf_row = graph.find(plan.id);
+    nlohmann::json parent = leaf_row->parentId.empty()
+                                ? nlohmann::json(nullptr)
+                                : nlohmann::json(leaf_row->parentId);
+    std::string ts;
+    if (leaf_body.contains("ts") && leaf_body.at("ts").is_string()) {
+      ts = leaf_body.at("ts").get<std::string>();
+    }
+    leaves.push_back({{"entryId", plan.id},
+                      {"isActive", plan.id == summary->activeLeaf},
+                      {"parentId", std::move(parent)},
+                      {"ts", std::move(ts)},
+                      {"role", std::move(role)},
+                      {"preview", std::move(preview)},
+                      {"label", std::move(label)},
+                      {"messageCount", plan.messageCount},
+                      {"path", plan.path}});
+  }
+  summary->leaves = std::move(leaves);
+
+  nlohmann::json points = nlohmann::json::object();
+  const std::vector<std::string> active_path = graph.path_to(summary->activeLeaf);
+  for (std::size_t i = 0; i < active_path.size(); ++i) {
+    const std::string& id = active_path[i];
+    const std::vector<std::string> child_ids = graph.children(id);
+    if (child_ids.size() <= 1) {
+      continue;
+    }
+    int active_child_index = 0;
+    if (i + 1 < active_path.size()) {
+      const auto found =
+          std::find(child_ids.begin(), child_ids.end(), active_path[i + 1]);
+      if (found != child_ids.end()) {
+        active_child_index =
+            static_cast<int>(std::distance(child_ids.begin(), found));
+      }
+    }
+    points[id] = {{"children", child_ids},
+                  {"activeChildIndex", active_child_index}};
+  }
+  summary->branchPoints = std::move(points);
+  return true;
 }
 
 nlohmann::json session_info_json(const supervisor::SessionNodeInfo& info,
@@ -1654,7 +1916,7 @@ std::optional<session::Session> RpcDispatcher::load_session(
 
 nlohmann::json RpcDispatcher::workspace_status(const nlohmann::json& params) {
   (void)params;
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   std::string error;
   const auto project_list = sessions_.projects().list(&error);
   const auto task_list = tasks_.list_tasks(&error);
@@ -1689,7 +1951,7 @@ nlohmann::json RpcDispatcher::workspace_status(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::workspace_graph(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string project_filter = param_string(params, "projectId");
   nlohmann::json nodes = nlohmann::json::array();
   for (const auto& [id, node] : sessions_.graph().nodes()) {
@@ -1722,7 +1984,7 @@ nlohmann::json RpcDispatcher::workspace_graph(const nlohmann::json& params) {
 // ---------------------------------------------------------------------------
 
 nlohmann::json RpcDispatcher::project_list(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   std::string error;
   std::vector<project::Project> items =
       param_bool(params, "ordered", true) ? sessions_.projects().ordered(&error)
@@ -1735,7 +1997,7 @@ nlohmann::json RpcDispatcher::project_list(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::project_get(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = require_string(params, "projectId");
   std::string error;
   const auto found = sessions_.projects().get(id, &error);
@@ -1747,7 +2009,7 @@ nlohmann::json RpcDispatcher::project_get(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::project_create(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string title = require_string(params, "title");
   const std::string goal = param_string(params, "goal");
   const std::string explicit_id = param_string(params, "projectId");
@@ -1763,7 +2025,7 @@ nlohmann::json RpcDispatcher::project_create(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::project_update(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = require_string(params, "projectId");
   nlohmann::json fields = nlohmann::json::object();
   for (const auto& [key, value] : params.items()) {
@@ -1783,7 +2045,7 @@ nlohmann::json RpcDispatcher::project_update(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::project_pin(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = require_string(params, "projectId");
   const bool pinned = param_bool(params, "pinned", true);
   int order = param_int(params, "order", -1);
@@ -1807,7 +2069,7 @@ nlohmann::json RpcDispatcher::project_pin(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::project_archive(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = require_string(params, "projectId");
   std::string error;
   if (!sessions_.projects().archive(id, &error)) {
@@ -1819,7 +2081,7 @@ nlohmann::json RpcDispatcher::project_archive(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::project_merge(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string source = require_string(params, "sourceId");
   const std::string target = require_string(params, "targetId");
   std::string error;
@@ -1840,7 +2102,7 @@ nlohmann::json RpcDispatcher::project_merge(const nlohmann::json& params) {
 // ---------------------------------------------------------------------------
 
 nlohmann::json RpcDispatcher::session_list(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string project_filter = param_string(params, "projectId");
   const std::string parent_filter = param_string(params, "parentSessionId");
   const bool include_archived = param_bool(params, "includeArchived", false);
@@ -1860,9 +2122,9 @@ nlohmann::json RpcDispatcher::session_list(const nlohmann::json& params) {
       continue;
     }
     nlohmann::json item = session_info_json(info, sessions_.graph());
-    if (const auto loaded = sessions_.session(id);
-        loaded.has_value() && loaded->header().worktree.has_value()) {
-      item["worktree"] = loaded->header().worktree->to_json();
+    if (const auto header = sessions_.session_header(id);
+        header.has_value() && header->worktree.has_value()) {
+      item["worktree"] = header->worktree->to_json();
     }
     items.push_back(std::move(item));
   }
@@ -1870,28 +2132,106 @@ nlohmann::json RpcDispatcher::session_list(const nlohmann::json& params) {
   return {{"sessions", std::move(items)}, {"count", count}};
 }
 
+std::shared_ptr<const StoredSessionSnapshot> RpcDispatcher::stored_snapshot(
+    const std::filesystem::path& path) const {
+  const std::string key = kantoku::platform::path_to_utf8(path);
+  bool found = false;
+  session::StoredVersion version;
+  std::string error;
+  if (!session::store_version(path, &found, &version, &error) || !found) {
+    return nullptr;
+  }
+  {
+    std::lock_guard<std::mutex> guard(stored_cache_mutex_);
+    const auto cached = stored_cache_.find(key);
+    if (cached != stored_cache_.end() && cached->second->version == version) {
+      return cached->second;
+    }
+  }
+  // The version is read before the data, so a write that lands in between
+  // only makes the next call rebuild the snapshot.
+  auto snapshot = std::make_shared<StoredSessionSnapshot>();
+  snapshot->version = version;
+  bool loaded = false;
+  if (!session::store_load(path, &loaded, &snapshot->header, nullptr, nullptr,
+                           &error) ||
+      !loaded) {
+    return nullptr;
+  }
+  bool graph_found = false;
+  if (!session::store_graph(path, &graph_found, &snapshot->activeLeaf,
+                            &snapshot->rows, &error) ||
+      !graph_found) {
+    return nullptr;
+  }
+  if (!session::store_usage_values(path, &snapshot->usage, &error)) {
+    return nullptr;
+  }
+  std::shared_ptr<const StoredSessionSnapshot> result = std::move(snapshot);
+  std::lock_guard<std::mutex> guard(stored_cache_mutex_);
+  stored_cache_[key] = result;
+  return result;
+}
+
 nlohmann::json RpcDispatcher::session_get(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  // The session's own data is read without the state lock; the lock is taken
+  // only for the graph and node lookups at the end, which are shared state.
   const std::string id = session_id_param(params);
   if (id.empty()) {
     fail(ErrorCode::InvalidParams, "sessionId is required");
   }
-  std::string error;
-  const auto loaded = load_session(id, &error);
-  if (!loaded.has_value()) {
-    fail(ErrorCode::NotFound, error.empty() ? "session not found: " + id
-                                           : error);
+  // A session stored in SQLite is described from its header, its tree shape
+  // and its usage fields, so no entry body is parsed except the few the
+  // summaries need. A session not yet in SQLite loads through the parsed
+  // Session, which imports it.
+  nlohmann::json result;
+  std::optional<session::SessionHeader> header;
+  const std::filesystem::path stored_path =
+      find_session_file(options_.data_dir, id);
+  std::string store_error;
+  const auto snapshot =
+      stored_path.empty() ? nullptr : stored_snapshot(stored_path);
+  if (snapshot) {
+    const StoredSessionGraph graph(snapshot->rows, snapshot->activeLeaf);
+    StoredSessionSummary summary;
+    if (!summarize_stored_session(stored_path, graph, &summary, &store_error)) {
+      fail(ErrorCode::InternalError, store_error);
+    }
+    session::UsageTotals usage;
+    for (const auto& stored : snapshot->usage) {
+      usage += session::usage_from_json(stored.value);
+    }
+    header = session::SessionHeader::from_json(snapshot->header);
+    result = {
+        {"session", header->to_json()},
+        {"path", kantoku::platform::path_to_utf8(stored_path)},
+        {"entryCount", graph.size()},
+        {"activeLeaf", summary.activeLeaf},
+        {"leafCount", summary.leafCount},
+        {"leaves", std::move(summary.leaves)},
+        {"branchPoints", std::move(summary.branchPoints)},
+        {"usage", status_usage_json(usage)},
+    };
+  } else {
+    std::string error;
+    const auto loaded = load_session(id, &error);
+    if (!loaded.has_value()) {
+      fail(ErrorCode::NotFound, error.empty() ? "session not found: " + id
+                                             : error);
+    }
+    header = loaded->header();
+    result = {
+        {"session", loaded->header().to_json()},
+        {"path", kantoku::platform::path_to_utf8(loaded->path())},
+        {"entryCount", loaded->entries().size()},
+        {"activeLeaf", loaded->active_leaf()},
+        {"leafCount", loaded->leaves().size()},
+        {"leaves", session_leaves_json(*loaded)},
+        {"branchPoints", session_branch_points_json(*loaded)},
+        {"usage", status_usage_json(loaded->aggregate_usage())},
+    };
   }
-  nlohmann::json result = {
-      {"session", loaded->header().to_json()},
-      {"path", kantoku::platform::path_to_utf8(loaded->path())},
-      {"entryCount", loaded->entries().size()},
-      {"activeLeaf", loaded->active_leaf()},
-      {"leafCount", loaded->leaves().size()},
-      {"leaves", session_leaves_json(*loaded)},
-      {"branchPoints", session_branch_points_json(*loaded)},
-      {"usage", status_usage_json(loaded->aggregate_usage())},
-  };
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   if (const auto* node = sessions_.graph().find(id)) {
     nlohmann::json node_json = node->to_json();
     node_json["statusSymbol"] = sessions_.graph().status_symbol(id);
@@ -1902,8 +2242,8 @@ nlohmann::json RpcDispatcher::session_get(const nlohmann::json& params) {
   if (const auto* info = sessions_.node(id)) {
     result["info"] = session_info_json(*info, sessions_.graph());
   }
-  if (loaded->header().worktree.has_value()) {
-    result["worktree"] = loaded->header().worktree->to_json();
+  if (header->worktree.has_value()) {
+    result["worktree"] = header->worktree->to_json();
   } else {
     result["worktree"] = nullptr;
   }
@@ -1911,8 +2251,24 @@ nlohmann::json RpcDispatcher::session_get(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::session_use(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = require_string(params, "sessionId");
+  // Already attached to the session graph: only the default pointer changes.
+  // Parsing the whole session here cost seconds on large sessions, and the
+  // path is all the response needs.
+  if (sessions_.node(id) != nullptr) {
+    const std::filesystem::path path = find_session_file(options_.data_dir, id);
+    if (path.empty()) {
+      fail(ErrorCode::NotFound, "session not found: " + id);
+    }
+    default_session_id_ = id;
+    sessions_.graph().mark_seen(id);
+    std::string save_error;
+    sessions_.graph().save(&save_error);
+    return {{"sessionId", id},
+            {"path", kantoku::platform::path_to_utf8(path)},
+            {"default", true}};
+  }
   std::string error;
   const auto loaded = load_session(id, &error);
   if (!loaded.has_value()) {
@@ -1931,16 +2287,11 @@ nlohmann::json RpcDispatcher::session_use(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::session_read(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  // No state lock: this reads one session's file and touches no shared state.
+  // Holding the lock for the read made every other request wait behind it.
   const std::string id = session_id_param(params);
   if (id.empty()) {
     fail(ErrorCode::InvalidParams, "sessionId is required");
-  }
-  std::string error;
-  const auto loaded = load_session(id, &error);
-  if (!loaded.has_value()) {
-    fail(ErrorCode::NotFound, error.empty() ? "session not found: " + id
-                                           : error);
   }
   const std::vector<std::string> types = param_strings(params, "types");
   const int requested_limit = param_int(params, "limit", 50);
@@ -1954,8 +2305,57 @@ nlohmann::json RpcDispatcher::session_read(const nlohmann::json& params) {
   const bool from_start = param_bool(params, "fromStart", false);
   const bool branch_only = param_bool(params, "branchOnly", false);
 
-  // Paged read from sessions.db: the newest `limit` rows, or the newest rows
-  // older than `before` (a seq cursor returned as `firstSeq`).
+  // Paged read straight from sessions.db: the newest `limit` rows, or the
+  // newest rows older than `before` (a seq cursor returned as `firstSeq`).
+  // The whole session is not parsed: the tree shape comes from the id, parent
+  // and type columns, and only the summary bodies are read.
+  if (!all_entries && !from_start) {
+    const std::filesystem::path path = find_session_file(options_.data_dir, id);
+    std::string store_error;
+    const auto snapshot = path.empty() ? nullptr : stored_snapshot(path);
+    if (snapshot) {
+      const StoredSessionGraph graph(snapshot->rows, snapshot->activeLeaf);
+      session::PageQuery query;
+      query.limit = limit;
+      query.beforeSeq = param_int(params, "before", 0);
+      query.branchOnly = branch_only;
+      query.branchLeaf = graph.active_leaf();
+      query.types = types;
+      session::PageResult page;
+      if (!session::store_page(path, query, &page, &store_error)) {
+        fail(ErrorCode::InternalError, store_error);
+      }
+      StoredSessionSummary summary;
+      if (!summarize_stored_session(path, graph, &summary, &store_error)) {
+        fail(ErrorCode::InternalError, store_error);
+      }
+      nlohmann::json entries = nlohmann::json::array();
+      for (const auto& row : page.rows) {
+        entries.push_back(row.entry.value);
+      }
+      const std::int64_t first_seq =
+          page.rows.empty() ? 0 : page.rows.front().seq;
+      return {{"sessionId", id},
+              {"entries", std::move(entries)},
+              {"matched", page.matched},
+              {"total", graph.size()},
+              {"firstSeq", first_seq},
+              {"hasMore", page.hasMore},
+              {"activeLeaf", summary.activeLeaf},
+              {"leafCount", summary.leafCount},
+              {"leaves", std::move(summary.leaves)},
+              {"branchPoints", std::move(summary.branchPoints)}};
+    }
+  }
+
+  // Everything else (and sessions not yet in SQLite, which import on load)
+  // works on the parsed session.
+  std::string error;
+  const auto loaded = load_session(id, &error);
+  if (!loaded.has_value()) {
+    fail(ErrorCode::NotFound, error.empty() ? "session not found: " + id
+                                           : error);
+  }
   if (!all_entries && !from_start) {
     session::PageQuery query;
     query.limit = limit;
@@ -2033,7 +2433,7 @@ nlohmann::json RpcDispatcher::session_read(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::session_tree(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = session_id_param(params);
   if (id.empty()) {
     fail(ErrorCode::InvalidParams, "sessionId is required");
@@ -2061,7 +2461,7 @@ nlohmann::json RpcDispatcher::session_command_run(
   const std::string suggestion_id = require_string(params, "suggestionId");
   std::optional<session::Session> loaded;
   {
-    std::lock_guard<std::mutex> guard(state_mutex_);
+    StateLock guard(state_mutex_, lock_observer_, __func__);
     std::string error;
     loaded = load_session(id, &error);
     if (!loaded.has_value()) {
@@ -2301,7 +2701,7 @@ nlohmann::json RpcDispatcher::session_command_decide(
   bool found = false;
   const std::string key = command_decision_key(session_id, suggestion_id);
   {
-    std::lock_guard<std::mutex> guard(state_mutex_);
+    StateLock guard(state_mutex_, lock_observer_, __func__);
     const auto it = pending_command_decisions_.find(key);
     if (it != pending_command_decisions_.end()) {
       it->second = decision;
@@ -2643,7 +3043,7 @@ nlohmann::json RpcDispatcher::worktree_detect(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::worktree_status(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = session_id_param(params);
   if (id.empty()) {
     fail(ErrorCode::InvalidParams, "sessionId is required");
@@ -2699,7 +3099,7 @@ nlohmann::json RpcDispatcher::worktree_status(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::worktree_attach(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = session_id_param(params);
   if (id.empty()) {
     fail(ErrorCode::InvalidParams, "sessionId is required");
@@ -2890,7 +3290,7 @@ nlohmann::json RpcDispatcher::leave_worktree_locked(
 }
 
 nlohmann::json RpcDispatcher::worktree_detach(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = session_id_param(params);
   std::string strategy = param_string(params, "strategy");
   if (strategy.empty()) {
@@ -2904,7 +3304,7 @@ nlohmann::json RpcDispatcher::worktree_detach(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::worktree_close(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = session_id_param(params);
   std::string action = param_string(params, "action");
   if (action.empty()) {
@@ -2973,7 +3373,7 @@ nlohmann::json RpcDispatcher::worktree_prune(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::session_output(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = session_id_param(params);
   if (id.empty()) {
     fail(ErrorCode::InvalidParams, "sessionId is required");
@@ -3004,7 +3404,7 @@ nlohmann::json RpcDispatcher::session_output(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::session_pin(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = session_id_param(params);
   if (id.empty()) {
     fail(ErrorCode::InvalidParams, "sessionId is required");
@@ -3041,7 +3441,7 @@ nlohmann::json RpcDispatcher::session_pin(const nlohmann::json& params) {
 
 nlohmann::json RpcDispatcher::session_set_status(
     const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = session_id_param(params);
   if (id.empty()) {
     fail(ErrorCode::InvalidParams, "sessionId is required");
@@ -3066,7 +3466,7 @@ nlohmann::json RpcDispatcher::session_set_status(
 }
 
 nlohmann::json RpcDispatcher::session_layout(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   if (param_bool(params, "reset", false)) {
     const std::string explicit_id = param_string(params, "sessionId");
     const std::string project_id = param_string(params, "projectId");
@@ -3173,18 +3573,82 @@ nlohmann::json RpcDispatcher::session_layout(const nlohmann::json& params) {
 
 nlohmann::json RpcDispatcher::session_harness_get(
     const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  // No state lock: this reads one session and touches no shared state. Holding
+  // the lock for the whole read made every other request wait behind it.
   const std::string id = session_id_param(params);
   if (id.empty()) {
     fail(ErrorCode::InvalidParams, "sessionId is required");
   }
+  const std::string leaf = param_string(params, "leaf");
+
+  // A session stored in SQLite is resolved from its tree shape, its harness
+  // change bodies and its header, without parsing every entry. The rules are
+  // the same as session::effective_harness and the source lookup below.
+  const std::filesystem::path stored_path =
+      find_session_file(options_.data_dir, id);
+  std::string store_error;
+  const auto snapshot =
+      stored_path.empty() ? nullptr : stored_snapshot(stored_path);
+  if (snapshot) {
+    const StoredSessionGraph graph(snapshot->rows, snapshot->activeLeaf);
+    const std::string target = leaf.empty() ? graph.active_leaf() : leaf;
+    const std::vector<std::string> path = graph.path_to(target);
+    std::unordered_map<std::string, nlohmann::json> bodies;
+    if (!session::store_bodies(stored_path, {}, {"harness_change"}, &bodies,
+                               &store_error)) {
+      fail(ErrorCode::InternalError, store_error);
+    }
+    const std::string header_harness =
+        session::SessionHeader::from_json(snapshot->header).harness;
+
+    // Source: the nearest harness change on the path, whatever it holds.
+    std::string source = "default";
+    std::string entry_id;
+    for (auto it = path.rbegin(); it != path.rend(); ++it) {
+      const session::GraphRow* row = graph.find(*it);
+      if (row != nullptr && row->type == "harness_change") {
+        source = "change";
+        entry_id = row->entryId;
+        break;
+      }
+    }
+    if (source == "default" && !header_harness.empty()) {
+      source = "header";
+    }
+
+    // Effective harness: the nearest change that names one, else the header,
+    // else "coding".
+    std::string effective;
+    for (auto it = path.rbegin(); it != path.rend() && effective.empty(); ++it) {
+      const session::GraphRow* row = graph.find(*it);
+      if (row == nullptr || row->type != "harness_change") {
+        continue;
+      }
+      const auto found = bodies.find(*it);
+      if (found == bodies.end()) {
+        continue;
+      }
+      const auto harness = found->second.find("harness");
+      if (harness != found->second.end() && harness->is_string()) {
+        effective = harness->get<std::string>();
+      }
+    }
+    if (effective.empty()) {
+      effective = header_harness.empty() ? "coding" : header_harness;
+    }
+    return {{"sessionId", id},
+            {"harness", effective},
+            {"source", source},
+            {"entryId", entry_id},
+            {"leaf", target}};
+  }
+
   std::string error;
   const auto loaded = load_session(id, &error);
   if (!loaded.has_value()) {
     fail(ErrorCode::NotFound,
          error.empty() ? "session not found: " + id : error);
   }
-  const std::string leaf = param_string(params, "leaf");
   const std::string target =
       leaf.empty() ? loaded->active_leaf() : leaf;
   const std::string effective = session::effective_harness(*loaded, leaf);
@@ -3212,7 +3676,7 @@ nlohmann::json RpcDispatcher::session_harness_get(
 
 nlohmann::json RpcDispatcher::session_harness_set(
     const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = session_id_param(params);
   if (id.empty()) {
     fail(ErrorCode::InvalidParams, "sessionId is required");
@@ -3263,7 +3727,7 @@ nlohmann::json RpcDispatcher::session_harness_set(
 
 nlohmann::json RpcDispatcher::harness_list(const nlohmann::json& params) {
   (void)params;
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   nlohmann::json items = nlohmann::json::array();
   for (const auto* definition : harness_registry_.list()) {
     items.push_back(
@@ -3293,7 +3757,7 @@ nlohmann::json RpcDispatcher::harness_list(const nlohmann::json& params) {
 nlohmann::json RpcDispatcher::session_manage(const std::string& action,
                                              nlohmann::json params,
                                              const std::string& actor) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   if (!params.is_object()) {
     params = nlohmann::json::object();
   }
@@ -3455,7 +3919,7 @@ nlohmann::json RpcDispatcher::session_action(const std::string& action,
 // ---------------------------------------------------------------------------
 
 nlohmann::json RpcDispatcher::port_list(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = session_id_param(params);
   if (id.empty()) {
     fail(ErrorCode::InvalidParams, "sessionId is required");
@@ -3505,7 +3969,7 @@ nlohmann::json RpcDispatcher::port_set(const nlohmann::json& params) {
 // ---------------------------------------------------------------------------
 
 nlohmann::json RpcDispatcher::task_list(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   std::string error;
   std::vector<task::Task> items = tasks_.list_tasks(&error);
   const std::string status_filter = param_string(params, "status");
@@ -3526,7 +3990,7 @@ nlohmann::json RpcDispatcher::task_list(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::task_get(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = require_string(params, "taskId");
   std::string error;
   const auto found = tasks_.get_task(id, &error);
@@ -3538,7 +4002,7 @@ nlohmann::json RpcDispatcher::task_get(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::task_create(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   std::string id = param_string(params, "taskId", param_string(params, "id"));
   if (id.empty()) {
     id = next_task_id(tasks_);
@@ -3570,7 +4034,7 @@ nlohmann::json RpcDispatcher::task_create(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::task_update(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = require_string(params, "taskId");
   std::string error;
   auto existing = tasks_.get_task(id, &error);
@@ -3615,7 +4079,7 @@ nlohmann::json RpcDispatcher::task_update(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::task_delete(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = require_string(params, "taskId");
   std::string error;
   if (!tasks_.delete_task(id, &error)) {
@@ -3628,7 +4092,7 @@ nlohmann::json RpcDispatcher::task_delete(const nlohmann::json& params) {
 
 nlohmann::json RpcDispatcher::task_set_status(
     const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = require_string(params, "taskId");
   const std::string raw = require_string(params, "status");
   const auto parsed = task::parse_status(raw);
@@ -3655,7 +4119,7 @@ nlohmann::json RpcDispatcher::task_set_status(
 
 nlohmann::json RpcDispatcher::task_dependency(const std::string& action,
                                               const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = require_string(params, "taskId");
   const std::string dependency = require_string(params, "dependencyId");
   std::string error;
@@ -3673,7 +4137,7 @@ nlohmann::json RpcDispatcher::task_dependency(const std::string& action,
 }
 
 nlohmann::json RpcDispatcher::task_import(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string markdown = require_string(params, "markdown");
   std::string error;
   const task::ImportResult result = tasks_.import_markdown(
@@ -3686,7 +4150,7 @@ nlohmann::json RpcDispatcher::task_import(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::task_events(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   std::string error;
   std::vector<task::Event> events = tasks_.read_events(&error);
   int limit = std::clamp(param_int(params, "limit", 100), 1,
@@ -3823,7 +4287,7 @@ nlohmann::json RpcDispatcher::agent_prompt(const nlohmann::json& params) {
 
     std::string approval_id;
     {
-      std::lock_guard<std::mutex> guard(state_mutex_);
+      StateLock guard(state_mutex_, lock_observer_, __func__);
       supervisor::ApprovalRequest req;
       req.tool = tool_name;
       req.arguments = {{"path", platform::path_to_utf8(target_path)},
@@ -3853,7 +4317,7 @@ nlohmann::json RpcDispatcher::agent_prompt(const nlohmann::json& params) {
       supervisor::ApprovalOutcome resolved =
           supervisor::ApprovalOutcome::Pending;
       {
-        std::lock_guard<std::mutex> guard(state_mutex_);
+        StateLock guard(state_mutex_, lock_observer_, __func__);
         for (const auto& [decided_req, outcome] : approvals_->decided()) {
           if (decided_req.id == approval_id) {
             resolved = outcome;
@@ -3882,7 +4346,7 @@ nlohmann::json RpcDispatcher::agent_prompt(const nlohmann::json& params) {
   request.prepare_command_decision =
       [this, id](const std::string& suggestion_id) {
     const std::string key = command_decision_key(id, suggestion_id);
-    std::lock_guard<std::mutex> guard(state_mutex_);
+    StateLock guard(state_mutex_, lock_observer_, __func__);
     pending_command_decisions_.try_emplace(key, "");
   };
   request.request_command_decision =
@@ -3890,7 +4354,7 @@ nlohmann::json RpcDispatcher::agent_prompt(const nlohmann::json& params) {
                  const std::function<bool()>& cancelled) -> std::string {
     const std::string key = command_decision_key(id, suggestion_id);
     {
-      std::lock_guard<std::mutex> guard(state_mutex_);
+      StateLock guard(state_mutex_, lock_observer_, __func__);
       pending_command_decisions_.try_emplace(key, "");
     }
     const auto deadline =
@@ -3899,7 +4363,7 @@ nlohmann::json RpcDispatcher::agent_prompt(const nlohmann::json& params) {
     while (std::chrono::steady_clock::now() < deadline && !stop_.load()) {
       if (cancelled && cancelled()) {
         {
-          std::lock_guard<std::mutex> guard(state_mutex_);
+          StateLock guard(state_mutex_, lock_observer_, __func__);
           pending_command_decisions_.erase(key);
         }
         emit_event("command.decided", {{"sessionId", id},
@@ -3908,7 +4372,7 @@ nlohmann::json RpcDispatcher::agent_prompt(const nlohmann::json& params) {
         return std::string("cancelled");
       }
       {
-        std::lock_guard<std::mutex> guard(state_mutex_);
+        StateLock guard(state_mutex_, lock_observer_, __func__);
         const auto it = pending_command_decisions_.find(key);
         if (it != pending_command_decisions_.end() && !it->second.empty()) {
           const std::string decision = it->second;
@@ -3919,7 +4383,7 @@ nlohmann::json RpcDispatcher::agent_prompt(const nlohmann::json& params) {
       approval_cv_.wait_for(wait_lock, std::chrono::milliseconds(200));
     }
     {
-      std::lock_guard<std::mutex> guard(state_mutex_);
+      StateLock guard(state_mutex_, lock_observer_, __func__);
       pending_command_decisions_.erase(key);
     }
     const std::string status = stop_.load() ? "cancelled" : "expired";
@@ -4072,7 +4536,7 @@ nlohmann::json RpcDispatcher::topic_shift_resolve(
   // Make sure SessionManager knows the parent so the child keeps the
   // parentSessionId link and inherits the project/depth.
   {
-    std::lock_guard<std::mutex> guard(state_mutex_);
+    StateLock guard(state_mutex_, lock_observer_, __func__);
     if (sessions_.node(parent_id) == nullptr) {
       sessions_.attach_root(std::move(*parent), "topic shift parent");
     }
@@ -4216,7 +4680,7 @@ nlohmann::json RpcDispatcher::mcp_list(const nlohmann::json& params) {
   mcp_->reload_config();
   nlohmann::json servers = nlohmann::json::array();
   {
-    std::lock_guard<std::mutex> guard(state_mutex_);
+    StateLock guard(state_mutex_, lock_observer_, __func__);
     for (const auto& status : mcp_->statuses()) {
       servers.push_back({{"name", status.name},
                          {"description", status.description},
@@ -4290,7 +4754,7 @@ nlohmann::json RpcDispatcher::mcp_tools(const nlohmann::json& params) {
   mcp_->reload_config();
   nlohmann::json tools = nlohmann::json::array();
   {
-    std::lock_guard<std::mutex> guard(state_mutex_);
+    StateLock guard(state_mutex_, lock_observer_, __func__);
     for (const auto& tool : mcp_->expanded_tools()) {
       tools.push_back({{"server", tool.server()},
                        {"name", tool.name()},
@@ -4329,7 +4793,7 @@ nlohmann::json RpcDispatcher::mcp_call(const nlohmann::json& params) {
 // ---------------------------------------------------------------------------
 
 nlohmann::json RpcDispatcher::escalate_list(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   std::string error;
   const bool open_only = param_bool(params, "openOnly", false);
   nlohmann::json items = nlohmann::json::array();
@@ -4343,7 +4807,7 @@ nlohmann::json RpcDispatcher::escalate_list(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::escalate_get(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = require_string(params, "escalationId");
   std::string error;
   const auto found = tasks_.get_escalation(id, &error);
@@ -4355,7 +4819,7 @@ nlohmann::json RpcDispatcher::escalate_get(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::escalate_create(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string task_id = require_string(params, "taskId");
   const std::string question = require_string(params, "question");
   std::string error;
@@ -4373,7 +4837,7 @@ nlohmann::json RpcDispatcher::escalate_create(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::escalate_answer(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = require_string(params, "escalationId");
   const std::string answer = require_string(params, "answer");
   const std::string rationale = require_string(params, "rationale");
@@ -4395,7 +4859,7 @@ nlohmann::json RpcDispatcher::escalate_answer(const nlohmann::json& params) {
 // ---------------------------------------------------------------------------
 
 nlohmann::json RpcDispatcher::triage_list(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   std::string error;
   const std::string task_filter = param_string(params, "taskId");
   nlohmann::json items = nlohmann::json::array();
@@ -4409,7 +4873,7 @@ nlohmann::json RpcDispatcher::triage_list(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::triage_create(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string task_id = require_string(params, "taskId");
   std::string error;
   const task::TriageCard card = tasks_.create_triage(
@@ -4426,7 +4890,7 @@ nlohmann::json RpcDispatcher::triage_create(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::triage_resolve(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = require_string(params, "triageId");
   const std::string action = require_string(params, "action");
   std::string error;
@@ -4512,11 +4976,37 @@ nlohmann::json RpcDispatcher::triage_resolve(const nlohmann::json& params) {
 // ---------------------------------------------------------------------------
 
 nlohmann::json RpcDispatcher::usage_get(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  // No state lock: this only reads session files. Scanning every session under
+  // the lock used to stall every other request for a few hundred milliseconds
+  // on each workspace switch.
   const std::string id = session_id_param(params);
   session::UsageTotals totals;
   std::map<std::string, session::UsageTotals> by_role_totals;
   int session_count = 0;
+
+  // Sessions stored in SQLite are summed from their usage fields only.
+  const auto collect_stored = [&](const std::filesystem::path& path) -> bool {
+    const auto snapshot = stored_snapshot(path);
+    if (!snapshot) {
+      return false;
+    }
+    ++session_count;
+    for (const auto& stored : snapshot->usage) {
+      const nlohmann::json& value = stored.value;
+      const session::UsageTotals usage = session::usage_from_json(value);
+      totals += usage;
+      if (!stored.fromUsageEntry || !value.contains("usage")) {
+        continue;
+      }
+      std::string role = "unknown";
+      if (value.contains("role") && value.at("role").is_string()) {
+        role = value.at("role").get<std::string>();
+      }
+      by_role_totals[role] +=
+          session::usage_from_json(value.at("usage"));
+    }
+    return true;
+  };
 
   const auto collect = [&](const session::Session& item) {
     totals += item.aggregate_usage();
@@ -4540,17 +5030,23 @@ nlohmann::json RpcDispatcher::usage_get(const nlohmann::json& params) {
   };
 
   if (!id.empty()) {
-    std::string error;
-    const auto loaded = load_session(id, &error);
-    if (!loaded.has_value()) {
-      fail(ErrorCode::NotFound, error.empty() ? "session not found: " + id
-                                             : error);
+    const std::filesystem::path path = find_session_file(options_.data_dir, id);
+    if (path.empty() || !collect_stored(path)) {
+      std::string error;
+      const auto loaded = load_session(id, &error);
+      if (!loaded.has_value()) {
+        fail(ErrorCode::NotFound, error.empty() ? "session not found: " + id
+                                               : error);
+      }
+      collect(*loaded);
     }
-    collect(*loaded);
   } else {
     const std::filesystem::path directory =
         session::sessions_directory(options_.data_dir);
     for (const auto& path : session::list_session_files(directory)) {
+      if (collect_stored(path)) {
+        continue;
+      }
       std::string error;
       const auto loaded = session::Session::load(path, &error);
       if (loaded.has_value()) {
@@ -4679,7 +5175,7 @@ nlohmann::json RpcDispatcher::secrets_migrate_credentials(
 
 nlohmann::json RpcDispatcher::approval_list(const nlohmann::json& params) {
   (void)params;
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const auto render = [](const supervisor::ApprovalRequest& request) {
     return nlohmann::json{{"id", request.id},
                           {"tool", request.tool},
@@ -4702,7 +5198,7 @@ nlohmann::json RpcDispatcher::approval_list(const nlohmann::json& params) {
 }
 
 nlohmann::json RpcDispatcher::approval_decide(const nlohmann::json& params) {
-  std::lock_guard<std::mutex> guard(state_mutex_);
+  StateLock guard(state_mutex_, lock_observer_, __func__);
   const std::string id = require_string(params, "approvalId");
   const std::string decision = require_string(params, "decision");
   supervisor::ApprovalOutcome outcome = supervisor::ApprovalOutcome::Pending;

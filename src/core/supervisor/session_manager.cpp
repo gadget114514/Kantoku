@@ -297,6 +297,15 @@ std::optional<session::Session> SessionManager::session(
   return it->second;
 }
 
+std::optional<session::SessionHeader> SessionManager::session_header(
+    const std::string& id) const {
+  const auto it = sessions_.find(id);
+  if (it == sessions_.end()) {
+    return std::nullopt;
+  }
+  return it->second.header();
+}
+
 bool SessionManager::reload_session_from_disk(const std::string& id,
                                               std::string* error) {
   auto it = sessions_.find(id);

@@ -1261,7 +1261,17 @@ function beginWorkspaceSwitchCursor() {
   document.documentElement.classList.add("is-switching");
 }
 
+// The native side sends gui.workspace_changed once the new runtime is in place.
+// A switch that fails natively sends nothing, so the cursor is also dropped
+// after this delay instead of staying on for good.
+const WORKSPACE_SWITCH_FALLBACK_MS = 60000;
+let workspaceSwitchFallbackTimer = 0;
+// Error message for requests cancelled because the workspace changed.
+const WORKSPACE_CHANGED_REASON = "Workspace changed";
+
 function endWorkspaceSwitchCursor() {
+  window.clearTimeout(workspaceSwitchFallbackTimer);
+  workspaceSwitchFallbackTimer = 0;
   try {
     sessionStorage.removeItem(WORKSPACE_SWITCH_FLAG);
   } catch {
@@ -1291,6 +1301,11 @@ function requestWorkspaceSwitch(path = "", { create = false } = {}) {
               result.path || target,
             ),
             { kind: "info" },
+          );
+          window.clearTimeout(workspaceSwitchFallbackTimer);
+          workspaceSwitchFallbackTimer = window.setTimeout(
+            endWorkspaceSwitchCursor,
+            WORKSPACE_SWITCH_FALLBACK_MS,
           );
           return;
         }
@@ -1338,28 +1353,36 @@ function applyWorkspaceStatus(value) {
 }
 
 async function refreshWorkspaceData({ reloadActive = false } = {}) {
-  const [status, projects, sessions, graph, tasks, escalations, triage, mcp, usage, approvals, agent, memory, skills, harnesses, trust] =
-    await Promise.all([
-      attempt("workspace.status"),
-      attempt("project.list"),
-      attempt("session.list"),
-      attempt("workspace.graph"),
-      attempt("task.list"),
-      attempt("escalate.list", { openOnly: true }),
-      attempt("triage.list"),
-      attempt("mcp.list"),
-      attempt("usage.get"),
-      attempt("approval.list"),
-      attempt("agent.status"),
-      attempt("memory.query", { limit: 12 }),
-      attempt("skill.list"),
-      attempt("harness.list"),
-      attempt("workspace.trust.list"),
-    ]);
+  // memory.query is not part of this batch: it is the slowest read on large
+  // workspaces and would hold back the session load (see refreshMemoryHits).
+  // The session list and workspace status are what the chat needs first, so
+  // they are awaited on their own and the session load starts right away. The
+  // rest of the batch runs alongside it and is applied afterwards.
+  const statusReady = attempt("workspace.status");
+  const sessionsReady = attempt("session.list");
+  const restReady = Promise.all([
+    attempt("project.list"),
+    attempt("workspace.graph"),
+    attempt("task.list"),
+    attempt("escalate.list", { openOnly: true }),
+    attempt("triage.list"),
+    attempt("mcp.list"),
+    attempt("usage.get"),
+    attempt("approval.list"),
+    attempt("agent.status"),
+    attempt("skill.list"),
+    attempt("harness.list"),
+    attempt("workspace.trust.list"),
+  ]);
 
+  const [status, sessions] = await Promise.all([statusReady, sessionsReady]);
   if (status.ok) applyWorkspaceStatus(status.value);
-  if (projects.ok) state.projects = projects.value.projects || [];
   if (sessions.ok) state.sessions = sessions.value.sessions || [];
+  await selectInitialSession(reloadActive);
+
+  const [projects, graph, tasks, escalations, triage, mcp, usage, approvals, agent, skills, harnesses, trust] =
+    await restReady;
+  if (projects.ok) state.projects = projects.value.projects || [];
   if (graph.ok) {
     state.graphNodes = graph.value.nodes || [];
     state.graphEdges = graph.value.edges || [];
@@ -1384,7 +1407,6 @@ async function refreshWorkspaceData({ reloadActive = false } = {}) {
   if (usage.ok) state.usage = usage.value;
   if (approvals.ok) state.approvals = approvals.value.pending || [];
   if (agent.ok) applyAgentStatus(agent.value);
-  if (memory.ok) state.memoryHits = memory.value.fragments || [];
   if (skills.ok) state.skills = skills.value.skills || [];
   if (harnesses.ok) {
     state.harnesses = harnesses.value.harnesses || [];
@@ -1393,7 +1415,12 @@ async function refreshWorkspaceData({ reloadActive = false } = {}) {
   if (trust.ok && Array.isArray(trust.value?.trustedWorkspaces)) {
     applyWorkspaceTrustList(trust.value.trustedWorkspaces);
   }
+  renderAll();
+}
 
+// Picks the session to show and loads its transcript. Needs only the workspace
+// status and the session list, so it runs before the rest of the batch.
+async function selectInitialSession(reloadActive) {
   if (!state.activeSessionId || !state.sessions.some((item) => item.sessionId === state.activeSessionId)) {
     const preferred = pickInitialSession();
     if (preferred) {
@@ -1407,7 +1434,6 @@ async function refreshWorkspaceData({ reloadActive = false } = {}) {
   } else if (reloadActive) {
     await loadActiveSession({ seen: false });
   }
-  renderAll();
 }
 
 function pickInitialSession() {
@@ -11779,6 +11805,127 @@ async function initializeLocale() {
   }
 }
 
+// Memory hits for the Resources panel. Loaded after the workspace is shown,
+// so a slow search does not delay the session list or the chat.
+async function refreshMemoryHits() {
+  if (!rpc.available) return;
+  const memory = await attempt("memory.query", { limit: 12 });
+  if (!memory.ok) return;
+  state.memoryHits = memory.value.fragments || [];
+  renderResources();
+}
+
+// Loads everything that depends on the active workspace. Runs at startup and
+// again after a workspace switch (see onWorkspaceChanged).
+async function loadWorkspaceData() {
+  try {
+    // Independent reads go out together. Workspace data waits for the GUI state
+    // (it picks the last active session); provider config runs alongside it.
+    await Promise.all([
+      loadGuiStateFromDisk(),
+      syncWorkspaceRegistryFromDisk(),
+      refreshWorkspaceTrust(),
+    ]);
+    const workspaceReady = refreshWorkspaceData();
+    const providerReady = loadProviderConfig();
+    await workspaceReady;
+    endWorkspaceSwitchCursor();
+    void refreshMemoryHits();
+    await Promise.all([resumeLiveStream(), providerReady]);
+    if (state.workspace?.workspace) recordWorkspace(state.workspace.workspace);
+    void checkOrphanWorktrees();
+  } finally {
+    // A failed load must not leave the busy cursor on.
+    endWorkspaceSwitchCursor();
+  }
+}
+
+// Clears everything that belongs to the previous workspace. The page is not
+// reloaded on a switch, so each piece of workspace state is reset here.
+function resetWorkspaceScopedState() {
+  Object.assign(state, {
+    workspace: null,
+    projects: [],
+    sessions: [],
+    graphNodes: [],
+    graphEdges: [],
+    tasks: [],
+    taskSummary: null,
+    escalations: [],
+    approvals: [],
+    triage: [],
+    mcp: { available: false, servers: [], error: "" },
+    usage: null,
+    agentStatus: null,
+    activeSessionId: "",
+    activeSession: null,
+    activeBranchInfo: null,
+    activeContextTokens: null,
+    activeSessionLastTs: "",
+    activeWorktreeStatus: null,
+    harnesses: [],
+    harnessErrors: [],
+    activeHarness: null,
+    providerEntries: [],
+    memoryHits: [],
+    leftTree: null,
+    taskForest: null,
+  });
+  sendingSessions.clear();
+  foregroundRunTokens.clear();
+  backgroundingSessions.clear();
+  backgroundedRunIds.clear();
+  backgroundPreviewOpenIds.clear();
+  cancellingBackgroundIds.clear();
+  cancellingSessionIds.clear();
+  backgroundBarView = null;
+  pendingTransforms.clear();
+  earlyTransformResults.clear();
+  sessionProgressBySession.clear();
+  interruptPendingSessions.clear();
+  interruptRequestedSessions.clear();
+  followUpQueues.clear();
+  seenApprovalIds.clear();
+  completionNoticeSessions.clear();
+  autoOpenNextApproval = false;
+  lastRunningSessionKey = "";
+  autoCreatingSession = false;
+  queueing = false;
+  proofreadingComposer = false;
+  docsFiles = [];
+  docsLoaded = false;
+  docsActiveContent = "";
+  workspaceTrustedPaths = new Set();
+  workspaceTrustLoaded = false;
+  lineagePopoverOpen = false;
+  jumpCursor = 0;
+  // Bumping these makes a file preview or session selection still in flight
+  // drop its result instead of rendering it into the new workspace.
+  filePreviewToken += 1;
+  selectionToken += 1;
+  chat.clear();
+  chat.setTitle("");
+  viewerPanel.showEmpty();
+  closeDocPreview();
+}
+
+// The native side sends this after it has switched the runtime to another
+// workspace. Requests still in flight belong to the old workspace, so they
+// fail now instead of writing into the new one.
+async function onWorkspaceChanged() {
+  window.clearTimeout(workspaceSwitchFallbackTimer);
+  rpc.cancelPending(WORKSPACE_CHANGED_REASON);
+  resetWorkspaceScopedState();
+  // Pty ids are numbered per runtime, so the old attachment must not carry over.
+  ptyPanel.resetForWorkspace();
+  renderHeader();
+  await loadWorkspaceData();
+  ptyPanel.refresh();
+  filesPanel.refresh();
+  if (rightTabs?.activeTab() === "docs") void refreshDocs();
+  if (leftTabs?.activeTab() === "files") filesPanel.ensureLoaded(state.workspace?.workspace || "");
+}
+
 async function boot() {
   // A page reloaded by a workspace switch keeps the busy cursor until its
   // session data is in (ended below, after refreshWorkspaceData).
@@ -12024,6 +12171,14 @@ async function boot() {
   $("interrupt-button")?.addEventListener("click", () => interruptActiveRun());
 
   subscribeEvents();
+  rpc.on("gui.workspace_changed", () => {
+    void onWorkspaceChanged().catch((error) => {
+      // A load superseded by a newer switch is cancelled on purpose.
+      if (error?.message === WORKSPACE_CHANGED_REASON) return;
+      console.error(error);
+      showToast(describeError(error), { kind: "error" });
+    });
+  });
 
   if (rpc.available) {
     state.connection = "pending";
@@ -12039,20 +12194,7 @@ async function boot() {
     renderHeader();
   }
 
-  // Independent reads go out together. Workspace data waits for the GUI state
-  // (it picks the last active session); provider config runs alongside it.
-  await Promise.all([
-    loadGuiStateFromDisk(),
-    syncWorkspaceRegistryFromDisk(),
-    refreshWorkspaceTrust(),
-  ]);
-  const workspaceReady = refreshWorkspaceData();
-  const providerReady = loadProviderConfig();
-  await workspaceReady;
-  endWorkspaceSwitchCursor();
-  await Promise.all([resumeLiveStream(), providerReady]);
-  if (state.workspace?.workspace) recordWorkspace(state.workspace.workspace);
-  void checkOrphanWorktrees();
+  await loadWorkspaceData();
 
   if (!rpc.available) {
     chat.setTitle("Native bridge unavailable");

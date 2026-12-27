@@ -579,6 +579,22 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
     }
   };
 
+  // Drops the attachment to the previous workspace's PTY without detaching it:
+  // the old runtime is gone from the page, and the ids are not shared with the new one.
+  const resetForWorkspace = () => {
+    ++attachToken;
+    activeId = "";
+    attaching = false;
+    pendingOutputs = [];
+    lastSeq = 0;
+    lastSize = { cols: 0, rows: 0 };
+    ptys = [];
+    startPromise = null;
+    term?.reset();
+    setStatus("no PTY");
+    syncControls();
+  };
+
   return {
     render: async () => {
       build();
@@ -588,6 +604,7 @@ export function createPtyPanel(container, { rpc = null, onRequestTab = null } = 
     setVisible,
     openForSession,
     refresh,
+    resetForWorkspace,
     attachTo,
     spawn: spawnPty,
   };

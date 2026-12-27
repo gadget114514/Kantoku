@@ -19,6 +19,7 @@
 
 #include "core/project/graph.h"
 #include "core/project/project.h"
+#include "core/session/session_store.h"
 #include "core/harness/harness_registry.h"
 #include "core/proxy/llm_proxy.h"
 #include "core/rpc/pty_host.h"
@@ -94,8 +95,28 @@ struct RpcDispatcherOptions {
 // The dispatcher owns the SessionManager and TaskStore for its workspace;
 // surrounding components (the supervisor loop, worker runtime, GUI bridge)
 // should use sessions() / tasks() so there is exactly one in-memory state.
+// What the stored-session reads need from one session: its header, its tree
+// shape and its usage values. Built once per session version (see
+// session::store_version) and reused until the session changes.
+struct StoredSessionSnapshot {
+  session::StoredVersion version;
+  nlohmann::json header;
+  std::string activeLeaf;
+  std::vector<session::GraphRow> rows;
+  std::vector<session::StoredUsageValue> usage;
+};
+
 class RpcDispatcher {
  public:
+  // Told when a request waited for, or held, the dispatcher's state lock for
+  // long enough to matter: method name, wait and hold times in milliseconds.
+  using LockObserver = std::function<void(std::string_view method,
+                                          std::int64_t waitMs,
+                                          std::int64_t holdMs)>;
+  void set_lock_observer(LockObserver observer) {
+    lock_observer_ = std::move(observer);
+  }
+
   explicit RpcDispatcher(RpcDispatcherOptions options);
   ~RpcDispatcher();
 
@@ -358,6 +379,14 @@ class RpcDispatcher {
   std::uint64_t topic_proposal_seq_ = 0;
 
   mutable std::mutex state_mutex_;
+  LockObserver lock_observer_;
+  // Stored-session snapshots by session file, under their own mutex so that
+  // reads do not wait for state_mutex_.
+  std::shared_ptr<const StoredSessionSnapshot> stored_snapshot(
+      const std::filesystem::path& path) const;
+  mutable std::mutex stored_cache_mutex_;
+  mutable std::map<std::string, std::shared_ptr<const StoredSessionSnapshot>>
+      stored_cache_;
   std::mutex approval_wait_mutex_;
   std::condition_variable approval_cv_;
   std::map<std::string, std::vector<std::filesystem::path>>

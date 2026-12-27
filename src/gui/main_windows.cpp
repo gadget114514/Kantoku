@@ -1251,6 +1251,17 @@ std::unique_ptr<GuiRuntime> build_gui_runtime(
   runtime->options.harness_registry = runtime->harness_registry;
   runtime->dispatcher =
       std::make_unique<kantoku::rpc::RpcDispatcher>(runtime->options);
+  // Requests that waited for or held the dispatcher's state lock are logged
+  // with the method name, so a slow request can be blamed on the one holding
+  // the lock.
+  runtime->dispatcher->set_lock_observer(
+      [data_dir = runtime->options.data_dir](std::string_view method,
+                                             std::int64_t wait_ms,
+                                             std::int64_t hold_ms) {
+        gui_log(data_dir, "rpc.lock",
+                std::string(method) + " wait=" + std::to_string(wait_ms) +
+                    "ms hold=" + std::to_string(hold_ms) + "ms");
+      });
   kantoku::tools::SessionToolDeps session_tool_deps;
   session_tool_deps.handle = [dispatcher_ptr = runtime->dispatcher.get()](
                                  const std::string& action,
@@ -1427,7 +1438,8 @@ bool handle_gui_dialog_message(const std::string& message, HWND hwnd,
   }
 
   // The window stays alive: the UI thread builds a new workspace runtime,
-  // swaps the RPC bridge and reloads the embedded page (no process relaunch).
+  // swaps the RPC bridge and posts gui.workspace_changed to the page (no
+  // process relaunch, no page reload).
   std::error_code path_error;
   if (create_mode) {
     std::filesystem::create_directories(chosen, path_error);
@@ -1469,11 +1481,53 @@ struct AppState {
   bool smoke_ok = false;
 };
 
+// Per-request timing: a request's start is recorded when it enters the bridge,
+// and rpc.timing is logged when its response leaves. Covers every method, so
+// slow round trips can be attributed to a method.
+std::mutex g_rpc_timing_mutex;
+std::map<std::string, std::pair<std::string, std::chrono::steady_clock::time_point>>
+    g_rpc_started;
+
+void note_rpc_request(const std::string& message) {
+  const nlohmann::json doc = nlohmann::json::parse(message, nullptr, false);
+  if (!doc.is_object() || !doc.contains("id") || !doc.contains("method") ||
+      !doc["method"].is_string()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_rpc_timing_mutex);
+  g_rpc_started[doc["id"].dump()] = {doc["method"].get<std::string>(),
+                                     std::chrono::steady_clock::now()};
+}
+
+void log_rpc_response(const std::filesystem::path& data_dir,
+                      const std::string& message) {
+  const nlohmann::json doc = nlohmann::json::parse(message, nullptr, false);
+  if (!doc.is_object() || !doc.contains("id")) {
+    return;
+  }
+  std::pair<std::string, std::chrono::steady_clock::time_point> entry;
+  {
+    std::lock_guard<std::mutex> lock(g_rpc_timing_mutex);
+    const auto found = g_rpc_started.find(doc["id"].dump());
+    if (found == g_rpc_started.end()) {
+      return;
+    }
+    entry = found->second;
+    g_rpc_started.erase(found);
+  }
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - entry.second)
+                           .count();
+  gui_log(data_dir, "rpc.timing",
+          entry.first + " " + std::to_string(elapsed) + "ms");
+}
+
 kantoku::gui::NativeBridge::OutgoingObserver make_bridge_observer(
     AppState& state, HWND hwnd) {
   const std::filesystem::path data_dir = state.data_dir;
   const bool smoke_test = state.smoke_test;
   return [data_dir, hwnd, smoke_test](const std::string& message) {
+    log_rpc_response(data_dir, message);
     if (should_log_rpc_message(message)) {
       gui_log(data_dir, "rpc.out", clip_gui_log_payload(message));
     }
@@ -1497,6 +1551,7 @@ void install_host_handler(AppState& state, HWND hwnd) {
       return;
     }
     if (state.bridge) {
+      note_rpc_request(message);
       state.bridge->submit(std::move(message));
     }
   });
@@ -1524,6 +1579,22 @@ void attach_bridge(AppState& state, HWND hwnd) {
 bool same_workspace_path(const std::filesystem::path& a,
                          const std::filesystem::path& b) {
   return path_is_within_root(a, b) && path_is_within_root(b, a);
+}
+
+// Tells the page that the active workspace runtime changed. The page resets
+// its workspace-scoped state and reloads its data in place (web/app.js), so
+// the embedded page is not reloaded.
+void notify_workspace_changed(AppState& state) {
+  const std::filesystem::path workspace =
+      state.runtime ? state.runtime->workspace : std::filesystem::path{};
+  nlohmann::json event = {
+      {"jsonrpc", "2.0"},
+      {"method", "event"},
+      {"params",
+       {{"type", "gui.workspace_changed"},
+        {"workspace", kantoku::platform::path_to_utf8(workspace)},
+        {"dataDir", kantoku::platform::path_to_utf8(state.data_dir)}}}};
+  state.host.post_message(dump_json_safe(event));
 }
 
 // Logs how long a workspace switch blocked the UI thread, so slow switches can
@@ -1600,7 +1671,7 @@ void switch_workspace(AppState& state, HWND hwnd,
     gui_log(state.data_dir, "workspace",
             "resumed " + kantoku::platform::path_to_utf8(request.path));
     timer.outcome = "resumed";
-    state.host.reload();
+    notify_workspace_changed(state);
     return;
   }
 
@@ -1626,9 +1697,7 @@ void switch_workspace(AppState& state, HWND hwnd,
   gui_log(state.data_dir, "workspace",
           "switched to " + kantoku::platform::path_to_utf8(request.path));
 
-  // Same window and WebView: reload only the embedded page so it boots
-  // against the new workspace runtime.
-  state.host.reload();
+  notify_workspace_changed(state);
 }
 
 void save_window_placement(HWND hwnd, const std::filesystem::path& data_dir) {
