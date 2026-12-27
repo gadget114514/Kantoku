@@ -34,6 +34,7 @@
 #include "core/recall/recall.h"
 #include "core/secrets/key_store.h"
 #include "core/session/session.h"
+#include "core/session/session_store.h"
 #include "core/supervisor/boundary_guard.h"
 #include "core/supervisor/runtime.h"
 #include "core/supervisor/session_manager.h"
@@ -918,7 +919,8 @@ int run_hierarchy_command(const std::vector<std::string>& args) {
       if (!only_session.empty() && session_id != only_session) {
         continue;
       }
-      std::ifstream in(file);
+      // Sessions live in sessions.db now; read each as JSONL text from the store.
+      std::istringstream in(kantoku::session::store_jsonl_text(file));
       std::string line;
       std::size_t line_no = 0;
       while (hits < limit && std::getline(in, line)) {
