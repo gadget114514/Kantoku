@@ -16,8 +16,6 @@
 namespace kantoku::recall {
 namespace {
 
-constexpr std::size_t kLogChunkLines = 40;
-constexpr std::size_t kLogChunkBytes = 4096;
 
 bool is_ascii_alnum(unsigned char c) {
   return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
@@ -83,16 +81,6 @@ std::vector<std::string> split_lines(std::string_view text) {
     lines.push_back(std::move(current));
   }
   return lines;
-}
-
-std::string read_file(const Path& path) {
-  std::ifstream stream(path, std::ios::binary);
-  if (!stream) {
-    return {};
-  }
-  std::ostringstream buffer;
-  buffer << stream.rdbuf();
-  return buffer.str();
 }
 
 void collect_ids(const nlohmann::json& value, const std::string& key,
@@ -457,47 +445,6 @@ std::size_t RecallService::document_count() const {
   return files_.size();
 }
 
-void RecallService::index_log_text(const std::string& path_utf8,
-                                   std::string_view text,
-                                   std::vector<TextDocument>* out) {
-  const std::vector<std::string> lines = split_lines(text);
-  std::size_t index = 0;
-  std::size_t chunk_number = 0;
-  while (index < lines.size()) {
-    std::size_t end = index;
-    std::size_t bytes = 0;
-    while (end < lines.size() && (end - index) < kLogChunkLines) {
-      bytes += lines[end].size() + 1;
-      ++end;
-      if (bytes >= kLogChunkBytes) {
-        break;
-      }
-    }
-    if (end == index) {
-      ++end;
-    }
-
-    std::string body;
-    for (std::size_t i = index; i < end; ++i) {
-      if (i != index) {
-        body.push_back('\n');
-      }
-      body += lines[i];
-    }
-
-    TextDocument doc;
-    doc.source_id = "log:" + path_utf8 + ":" + std::to_string(chunk_number);
-    doc.kind = "log";
-    doc.path = path_utf8;
-    doc.start_line = index + 1;
-    doc.text = std::move(body);
-    out->push_back(std::move(doc));
-
-    ++chunk_number;
-    index = end;
-  }
-}
-
 void RecallService::index_session_text(const std::string& path_utf8,
                                        std::string_view text,
                                        std::vector<TextDocument>* out) {
@@ -555,11 +502,7 @@ void RecallService::index_session_text(const std::string& path_utf8,
 void RecallService::index_file(const Path& path, std::string_view kind,
                                std::vector<TextDocument>* out) {
   const std::string path_utf8 = platform::path_to_utf8(path);
-  if (kind == "log") {
-    index_log_text(path_utf8, read_file(path), out);
-  } else {
-    index_session_text(path_utf8, session::store_jsonl_text(path), out);
-  }
+  index_session_text(path_utf8, session::store_jsonl_text(path), out);
 }
 
 RefreshStats RecallService::refresh() {
@@ -572,26 +515,8 @@ RefreshStats RecallService::refresh() {
   };
   std::vector<Candidate> candidates;
 
-  auto gather = [&](const Path& directory, const char* extension,
-                    const char* kind) {
-    std::error_code code;
-    std::filesystem::directory_iterator it(directory, code);
-    if (code) {
-      return;
-    }
-    for (const auto& entry : it) {
-      const std::string key = platform::path_to_utf8(entry.path());
-      if (!entry.is_regular_file(code)) {
-        continue;
-      }
-      if (entry.path().extension() != extension) {
-        continue;
-      }
-      candidates.push_back(Candidate{entry.path(), key, kind});
-    }
-  };
-
-  gather(data_dir_ / "logs", ".log", "log");
+  // Only session transcripts are indexed. Raw process logs are high-volume
+  // RPC and startup traces that do not help recall, so they stay out.
   for (const auto& path :
        session::list_session_files(session::sessions_directory(data_dir_))) {
     candidates.push_back(
@@ -679,7 +604,9 @@ Path RecallService::cache_path() const {
 }
 
 namespace {
-constexpr std::int64_t kRecallCacheVersion = 1;
+// Version 2: logs are no longer indexed. Older caches hold log documents
+// that a refresh would not remove, so they are discarded.
+constexpr std::int64_t kRecallCacheVersion = 2;
 }  // namespace
 
 void RecallService::load_cache() {
@@ -711,7 +638,7 @@ void RecallService::load_cache() {
     }
     files_ = std::move(files);
   } catch (const std::exception&) {
-    // A damaged cache is ignored: the next refresh rebuilds it from the logs.
+    // A damaged cache is ignored: the next refresh rebuilds it from sessions.
     keyword->clear();
     files_.clear();
   }

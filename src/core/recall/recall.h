@@ -161,8 +161,6 @@ class RecallService {
 
   void index_file(const Path& path, std::string_view kind,
                   std::vector<TextDocument>* out);
-  void index_log_text(const std::string& path_utf8, std::string_view text,
-                      std::vector<TextDocument>* out);
   void index_session_text(const std::string& path_utf8, std::string_view text,
                           std::vector<TextDocument>* out);
 

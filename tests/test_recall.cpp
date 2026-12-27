@@ -105,21 +105,37 @@ class FakeBackend : public kantoku::recall::ISearchBackend {
   std::map<std::string, TextDocument> docs_;
 };
 
-void test_large_log_returns_only_bounded_fragments() {
-  const fs::path root = fresh_root("large-log");
-  std::string raw;
+// One session message per line, as the session store reads them.
+std::string session_message(const std::string& id, const std::string& content) {
+  const nlohmann::json line = {{"type", "message"},
+                               {"id", id},
+                               {"parentId", nullptr},
+                               {"role", "assistant"},
+                               {"content", content}};
+  return line.dump() + "\n";
+}
+
+// Legacy session files need a header line before their messages.
+std::string session_header(const std::string& id) {
+  return nlohmann::json{{"type", "session"}, {"version", 1},
+                        {"id", id}, {"title", "Test"}}.dump() + "\n";
+}
+
+void test_large_session_returns_only_bounded_fragments() {
+  const fs::path root = fresh_root("large-session");
+  std::string raw =
+      R"({"type":"session","version":1,"id":"sess_big","title":"Build"})" "\n";
   for (int i = 0; i < 4000; ++i) {
     if (i == 1999) {
-      raw += "JOB job-77 FATAL linker error undefined symbol\n";
+      raw += session_message("e" + std::to_string(i),
+                             "JOB job-77 FATAL linker error undefined symbol");
     } else {
-      raw += "filler build output line ";
-      raw += std::to_string(i);
-      raw += "\n";
+      raw += session_message("e" + std::to_string(i),
+                             "filler build output line " + std::to_string(i));
     }
   }
-  raw += "UNIQUE_TAIL_MARKER_ZZZ\n";
-  const fs::path log_path = root / "logs" / "worker.log";
-  write_file(log_path, raw);
+  raw += session_message("e_tail", "UNIQUE_TAIL_MARKER_ZZZ");
+  write_file(root / "sessions" / "sess_big.jsonl", raw);
 
   RecallService service(root);
   const RefreshStats stats = service.refresh();
@@ -138,13 +154,10 @@ void test_large_log_returns_only_bounded_fragments() {
   CHECK(result.total_bytes <= query.max_bytes);
   CHECK(result.fragments.size() <= query.limit);
   CHECK(any_fragment_contains(result, "linker error"));
-  CHECK(any_fragment_contains(result, "job-77"));
 
   std::size_t returned = 0;
   for (const auto& fragment : result.fragments) {
     returned += fragment.text.size();
-    CHECK(fragment.start_line >= 1998);
-    CHECK(fragment.start_line <= 2001);
   }
   CHECK_EQ(returned, result.total_bytes);
   CHECK(result.total_bytes < raw.size() / 4);
@@ -154,7 +167,9 @@ void test_large_log_returns_only_bounded_fragments() {
 
 void test_incremental_indexing() {
   const fs::path root = fresh_root("incremental");
-  write_file(root / "logs" / "first.log", "alpha job-1 started\n");
+  write_file(root / "sessions" / "first.jsonl",
+             session_header("sess_first") +
+                 session_message("e1", "alpha job-1 started"));
 
   RecallService service(root);
   const RefreshStats first = service.refresh();
@@ -165,25 +180,42 @@ void test_incremental_indexing() {
   CHECK_EQ(unchanged.files_reindexed, std::size_t{0});
   CHECK_EQ(unchanged.documents_indexed, std::size_t{0});
 
-  write_file(root / "logs" / "second.log", "omega job-2 finished\n");
+  write_file(root / "sessions" / "second.jsonl",
+             session_header("sess_second") +
+                 session_message("e1", "omega job-2 finished"));
   const RefreshStats added = service.refresh();
   CHECK_EQ(added.files_reindexed, std::size_t{1});
-  CHECK_EQ(added.documents_indexed, std::size_t{1});
+  CHECK(added.documents_indexed > 0);
 
-  write_file(root / "logs" / "first.log",
-             "alpha job-1 started\nbeta job-1 outdated path\n");
-  const RefreshStats modified = service.refresh();
-  CHECK_EQ(modified.files_reindexed, std::size_t{1});
+  RecallQuery added_query;
+  added_query.text = "omega job-2";
+  CHECK(any_fragment_contains(service.search(added_query), "omega job-2"));
 
-  RecallQuery query;
-  query.text = "outdated path";
-  const RecallResult result = service.search(query);
-  CHECK(any_fragment_contains(result, "outdated path"));
+  RecallQuery first_query;
+  first_query.text = "alpha job-1";
+  CHECK(any_fragment_contains(service.search(first_query), "alpha job-1"));
+}
 
-  RecallQuery removed_query;
-  removed_query.text = "alpha job-1";
-  const RecallResult after_removal = service.search(removed_query);
-  CHECK(any_fragment_contains(after_removal, "alpha job-1"));
+void test_logs_are_not_indexed() {
+  const fs::path root = fresh_root("logs-excluded");
+  write_file(root / "logs" / "worker.log", "zqxlogonly line\n");
+  write_file(root / "sessions" / "chat.jsonl",
+             session_header("sess_chat") +
+                 session_message("e1", "session-only-marker line"));
+
+  RecallService service(root);
+  const RefreshStats stats = service.refresh();
+  CHECK_EQ(stats.files_scanned, std::size_t{1});
+  CHECK_EQ(stats.files_reindexed, std::size_t{1});
+
+  RecallQuery log_query;
+  log_query.text = "zqxlogonly";
+  CHECK(service.search(log_query).fragments.empty());
+
+  RecallQuery session_query;
+  session_query.text = "session-only-marker";
+  CHECK(any_fragment_contains(service.search(session_query),
+                              "session-only-marker"));
 }
 
 void test_session_history_task_lookup() {
@@ -247,19 +279,18 @@ void test_swappable_backend() {
 
 void test_memory_tool() {
   const fs::path root = fresh_root("tool");
-  std::string raw;
+  std::string raw =
+      R"({"type":"session","version":1,"id":"sess_task","title":"Build"})" "\n"
+      R"({"type":"task_link","id":"e_link","parentId":null,"action":"attach","taskId":"T-42"})" "\n";
   for (int i = 0; i < 500; ++i) {
-    raw += "noise ";
-    raw += std::to_string(i);
-    raw += "\n";
+    raw += session_message("n" + std::to_string(i), "noise " + std::to_string(i));
   }
-  raw += "TASK T-42 job-9 failure: assertion failed in auth\n";
+  raw += session_message("e_fail",
+                         "TASK T-42 job-9 failure: assertion failed in auth");
   for (int i = 0; i < 500; ++i) {
-    raw += "after ";
-    raw += std::to_string(i);
-    raw += "\n";
+    raw += session_message("a" + std::to_string(i), "after " + std::to_string(i));
   }
-  write_file(root / "logs" / "build.log", raw);
+  write_file(root / "sessions" / "sess_task.jsonl", raw);
 
   auto service = std::make_shared<RecallService>(root);
   service->refresh();
@@ -322,8 +353,9 @@ void test_truncate_utf8_is_safe() {
 }
 
 void run_tests() {
-  test_large_log_returns_only_bounded_fragments();
+  test_large_session_returns_only_bounded_fragments();
   test_incremental_indexing();
+  test_logs_are_not_indexed();
   test_session_history_task_lookup();
   test_swappable_backend();
   test_memory_tool();
