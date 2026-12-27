@@ -1247,12 +1247,36 @@ async function openWorkspaceMenu(anchor) {
   openMenu(anchor, items);
 }
 
+// The native side reloads this page after a switch, and the new page is busy
+// for a second or two while it loads its session data. The flag lives in
+// sessionStorage so the reloaded page can keep the busy cursor until it is ready.
+const WORKSPACE_SWITCH_FLAG = "kantoku.workspaceSwitching";
+
+function beginWorkspaceSwitchCursor() {
+  try {
+    sessionStorage.setItem(WORKSPACE_SWITCH_FLAG, "1");
+  } catch {
+    // Storage can be unavailable; the cursor then only shows until reload.
+  }
+  document.documentElement.classList.add("is-switching");
+}
+
+function endWorkspaceSwitchCursor() {
+  try {
+    sessionStorage.removeItem(WORKSPACE_SWITCH_FLAG);
+  } catch {
+    // Nothing to clear when storage is unavailable.
+  }
+  document.documentElement.classList.remove("is-switching");
+}
+
 function requestWorkspaceSwitch(path = "", { create = false } = {}) {
   const target = typeof path === "string" ? path.trim() : "";
   if (target && !create && target === (state.workspace?.workspace || "")) {
     return Promise.resolve();
   }
   if (rpc.available) {
+    beginWorkspaceSwitchCursor();
     return rpc
       .request("gui.workspace.open", {
         create,
@@ -1270,10 +1294,12 @@ function requestWorkspaceSwitch(path = "", { create = false } = {}) {
           );
           return;
         }
+        endWorkspaceSwitchCursor();
         if (result && result.opened === false) return; // cancelled
         fallbackWorkspaceNotice(path);
       })
       .catch((error) => {
+        endWorkspaceSwitchCursor();
         if (
           error.code === RPC_ERROR_CODES.METHOD_NOT_FOUND ||
           error.code === RPC_ERROR_CODES.UNSUPPORTED
@@ -11754,6 +11780,15 @@ async function initializeLocale() {
 }
 
 async function boot() {
+  // A page reloaded by a workspace switch keeps the busy cursor until its
+  // session data is in (ended below, after refreshWorkspaceData).
+  try {
+    if (sessionStorage.getItem(WORKSPACE_SWITCH_FLAG) === "1") {
+      document.documentElement.classList.add("is-switching");
+    }
+  } catch {
+    // Storage unavailable: no busy cursor on reload.
+  }
   await initializeLocale();
   loadSelectedProviderModel();
   loadCollapsed();
@@ -12008,6 +12043,7 @@ async function boot() {
   await syncWorkspaceRegistryFromDisk();
   await refreshWorkspaceTrust();
   await refreshWorkspaceData();
+  endWorkspaceSwitchCursor();
   await resumeLiveStream();
   await loadProviderConfig();
   if (state.workspace?.workspace) recordWorkspace(state.workspace.workspace);
@@ -12030,6 +12066,7 @@ async function boot() {
 }
 
 boot().catch((error) => {
+  endWorkspaceSwitchCursor();
   console.error(error);
   showToast(describeError(error), { kind: "error", timeout: 0 });
 });

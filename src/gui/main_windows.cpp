@@ -1519,11 +1519,29 @@ bool same_workspace_path(const std::filesystem::path& a,
   return path_is_within_root(a, b) && path_is_within_root(b, a);
 }
 
+// Logs how long a workspace switch blocked the UI thread, so slow switches can
+// be attributed to the runtime build or to the rest of the switch.
+struct SwitchTimer {
+  std::filesystem::path data_dir;
+  std::string outcome = "aborted";
+  std::chrono::steady_clock::time_point started =
+      std::chrono::steady_clock::now();
+
+  ~SwitchTimer() {
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - started)
+                             .count();
+    gui_log(data_dir, "workspace.timing",
+            outcome + " total=" + std::to_string(elapsed) + "ms");
+  }
+};
+
 void switch_workspace(AppState& state, HWND hwnd,
                       const WorkspaceSwitchRequest& request) {
   if (request.path.empty()) {
     return;
   }
+  SwitchTimer timer{state.data_dir};
 
   std::filesystem::path next_data_dir;
   if (state.data_dir_explicit) {
@@ -1574,16 +1592,26 @@ void switch_workspace(AppState& state, HWND hwnd,
     install_host_handler(state, hwnd);
     gui_log(state.data_dir, "workspace",
             "resumed " + kantoku::platform::path_to_utf8(request.path));
+    timer.outcome = "resumed";
     state.host.reload();
     return;
   }
 
+  const auto build_started = std::chrono::steady_clock::now();
   auto runtime = build_gui_runtime(request.path, next_data_dir, "",
                                    state.provider_override,
                                    state.model_override);
+  gui_log(next_data_dir, "workspace.timing",
+          "runtime_build=" +
+              std::to_string(
+                  std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - build_started)
+                      .count()) +
+              "ms");
   if (!runtime) {
     return;
   }
+  timer.outcome = "built";
 
   state.runtime = std::move(runtime);
   state.data_dir = next_data_dir;
@@ -1691,6 +1719,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam,
       std::unique_ptr<WorkspaceSwitchRequest> request(
           reinterpret_cast<WorkspaceSwitchRequest*>(lparam));
       if (state != nullptr && request != nullptr) {
+        // The switch blocks this thread until the new runtime is ready, so
+        // no WM_SETCURSOR runs in between and the busy cursor stays shown.
+        SetCursor(LoadCursorW(nullptr, IDC_WAIT));
         switch_workspace(*state, hwnd, *request);
       }
       return 0;

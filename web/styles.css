@@ -6145,3 +6145,9 @@ button.solid.danger:hover:not(:disabled) {
 .catalog-pricing {
   opacity: 0.9;
 }
+
+/* Busy cursor while a workspace switch reloads the page (see app.js). */
+html.is-switching,
+html.is-switching * {
+  cursor: wait !important;
+}
