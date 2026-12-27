@@ -169,8 +169,8 @@ int run_rpc_mode(const std::string& data_dir_arg,
   mcp::McpManager mcp_manager(mcp_options);
   mcp::register_mcp_tools(tool_registry, mcp_manager);
 
+  // The log index is built on first search, not here, so startup stays fast.
   auto recall = std::make_shared<recall::RecallService>(data_dir);
-  recall->refresh();
   tools::register_memory_tool(tool_registry, recall);
 
   // --- Dispatcher ---------------------------------------------------------

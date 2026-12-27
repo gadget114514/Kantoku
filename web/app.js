@@ -1184,16 +1184,13 @@ async function openWorkspaceMenu(anchor) {
           reorderWorkspacePin(from, to);
           openWorkspaceMenu(anchor);
         },
+        // Choosing another workspace switches to it directly; the submenu
+        // (arrow) keeps the per-workspace actions.
+        onSelect:
+          entry.path === current
+            ? undefined
+            : () => requestWorkspaceSwitch(entry.path),
         submenu: [
-          ...(entry.path === current
-            ? []
-            : [
-                {
-                  label: t("workspace.open", "Open"),
-                  detail: entry.path,
-                  onSelect: () => requestWorkspaceSwitch(entry.path),
-                },
-              ]),
           {
             icon: "📂",
             label: t("workspace.openInExplorer", "Open in Explorer"),

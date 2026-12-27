@@ -108,6 +108,54 @@ bool path_is_within_root(const std::filesystem::path& root,
   return c.rfind(prefix, 0) == 0;
 }
 
+// The GUI log is rotated once it passes this size, so the recall index (which
+// reads every file under logs/) stays bounded. Archives keep their timestamp
+// in the name and the newest kGuiLogKeepArchives are kept.
+constexpr std::uintmax_t kGuiLogMaxBytes = 10ULL * 1024 * 1024;
+constexpr std::size_t kGuiLogKeepArchives = 3;
+constexpr std::string_view kGuiLogArchivePrefix = "kantoku-gui-";
+
+void rotate_gui_log(const std::filesystem::path& log_dir) {
+  namespace fs = std::filesystem;
+  const fs::path current = log_dir / "kantoku-gui.log";
+  std::error_code err;
+  const std::uintmax_t size = fs::file_size(current, err);
+  if (err || size < kGuiLogMaxBytes) {
+    return;
+  }
+  const std::time_t tt = std::chrono::system_clock::to_time_t(
+      std::chrono::system_clock::now());
+  std::tm utc{};
+  gmtime_s(&utc, &tt);
+  char stamp[32]{};
+  std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &utc);
+  fs::path archive =
+      log_dir / (std::string(kGuiLogArchivePrefix) + stamp + ".log");
+  for (int n = 1; fs::exists(archive, err); ++n) {
+    archive = log_dir / (std::string(kGuiLogArchivePrefix) + stamp + "-" +
+                         std::to_string(n) + ".log");
+  }
+  fs::rename(current, archive, err);
+  if (err) {
+    return;
+  }
+  std::vector<fs::path> archives;
+  for (const auto& entry : fs::directory_iterator(log_dir, err)) {
+    const std::string name =
+        kantoku::platform::path_to_utf8(entry.path().filename());
+    if (name.rfind(kGuiLogArchivePrefix, 0) == 0 &&
+        entry.path().extension() == ".log") {
+      archives.push_back(entry.path());
+    }
+  }
+  // Names carry a UTC timestamp, so lexical order is age order.
+  std::sort(archives.begin(), archives.end());
+  while (archives.size() > kGuiLogKeepArchives) {
+    fs::remove(archives.front(), err);
+    archives.erase(archives.begin());
+  }
+}
+
 void gui_log(const std::filesystem::path& data_dir, std::string_view tag,
              std::string_view text) {
   if (data_dir.empty()) {
@@ -117,6 +165,7 @@ void gui_log(const std::filesystem::path& data_dir, std::string_view tag,
   const std::filesystem::path log_dir = data_dir / "logs";
   std::error_code err;
   std::filesystem::create_directories(log_dir, err);
+  rotate_gui_log(log_dir);
   std::ofstream out(log_dir / "kantoku-gui.log",
                     std::ios::binary | std::ios::app);
   if (!out) {
@@ -1141,9 +1190,10 @@ std::unique_ptr<GuiRuntime> build_gui_runtime(
   kantoku::mcp::register_mcp_tools(runtime->tool_registry,
                                    *runtime->mcp_manager);
 
+  // The log index is built on first search, not here, so switching workspace
+  // does not wait for a large logs folder.
   runtime->recall =
       std::make_shared<kantoku::recall::RecallService>(data_dir);
-  runtime->recall->refresh();
   kantoku::tools::register_memory_tool(runtime->tool_registry,
                                        runtime->recall);
 

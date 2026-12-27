@@ -250,6 +250,62 @@ void KeywordSearchBackend::finalize() {
   dirty_ = false;
 }
 
+nlohmann::json KeywordSearchBackend::to_json() const {
+  nlohmann::json documents = nlohmann::json::array();
+  for (const auto& doc : docs_) {
+    if (!doc.active) {
+      continue;
+    }
+    nlohmann::json terms = nlohmann::json::object();
+    for (const auto& [term, tf] : doc.terms) {
+      terms[term] = tf;
+    }
+    documents.push_back({{"id", doc.source.source_id},
+                         {"kind", doc.source.kind},
+                         {"path", doc.source.path},
+                         {"task", doc.source.task_id},
+                         {"job", doc.source.job_id},
+                         {"line", doc.source.start_line},
+                         {"text", doc.source.text},
+                         {"length", doc.length},
+                         {"terms", std::move(terms)}});
+  }
+  return documents;
+}
+
+bool KeywordSearchBackend::load_json(const nlohmann::json& value) {
+  if (!value.is_array()) {
+    return false;
+  }
+  clear();
+  docs_.reserve(value.size());
+  for (const auto& item : value) {
+    Doc doc;
+    doc.source.source_id = item.at("id").get<std::string>();
+    doc.source.kind = item.at("kind").get<std::string>();
+    doc.source.path = item.at("path").get<std::string>();
+    doc.source.task_id = item.at("task").get<std::string>();
+    doc.source.job_id = item.at("job").get<std::string>();
+    doc.source.start_line = item.at("line").get<std::size_t>();
+    doc.source.text = item.at("text").get<std::string>();
+    doc.length = item.at("length").get<std::size_t>();
+    for (const auto& entry : item.at("terms").items()) {
+      doc.terms[entry.key()] = entry.value().get<std::uint32_t>();
+    }
+    docs_.push_back(std::move(doc));
+  }
+  for (std::size_t index = 0; index < docs_.size(); ++index) {
+    index_by_id_[docs_[index].source.source_id] = index;
+    total_length_ += docs_[index].length;
+    for (const auto& [term, tf] : docs_[index].terms) {
+      postings_[term].push_back(Posting{index, tf});
+    }
+  }
+  active_count_ = docs_.size();
+  dirty_ = false;
+  return true;
+}
+
 std::vector<ScoredDocument> KeywordSearchBackend::search(
     std::string_view query_text, const std::string& task_id,
     const std::string& job_id, std::size_t max_results) {
@@ -607,15 +663,102 @@ RefreshStats RecallService::refresh() {
     }
   }
 
+  const bool changed =
+      stats.files_reindexed > 0 || files_.size() != next.size();
   files_ = std::move(next);
   backend_->finalize();
+  refreshed_ = true;
+  if (changed) {
+    save_cache();
+  }
   return stats;
+}
+
+Path RecallService::cache_path() const {
+  return data_dir_ / "recall" / "index.json";
+}
+
+namespace {
+constexpr std::int64_t kRecallCacheVersion = 1;
+}  // namespace
+
+void RecallService::load_cache() {
+  cache_loaded_ = true;
+  auto* keyword = dynamic_cast<KeywordSearchBackend*>(backend_.get());
+  if (keyword == nullptr) {
+    return;
+  }
+  std::ifstream in(cache_path(), std::ios::binary);
+  if (!in) {
+    return;
+  }
+  try {
+    const nlohmann::json root = nlohmann::json::parse(in);
+    if (root.value("version", std::int64_t{0}) != kRecallCacheVersion) {
+      return;
+    }
+    std::map<std::string, FileState> files;
+    for (const auto& entry : root.at("files").items()) {
+      FileState state;
+      state.size = entry.value().at("size").get<std::uintmax_t>();
+      state.modified = entry.value().at("modified").get<std::int64_t>();
+      state.doc_ids =
+          entry.value().at("docs").get<std::vector<std::string>>();
+      files.emplace(entry.key(), std::move(state));
+    }
+    if (!keyword->load_json(root.at("documents"))) {
+      return;
+    }
+    files_ = std::move(files);
+  } catch (const std::exception&) {
+    // A damaged cache is ignored: the next refresh rebuilds it from the logs.
+    keyword->clear();
+    files_.clear();
+  }
+}
+
+void RecallService::save_cache() const {
+  const auto* keyword = dynamic_cast<const KeywordSearchBackend*>(backend_.get());
+  if (keyword == nullptr) {
+    return;
+  }
+  nlohmann::json files = nlohmann::json::object();
+  for (const auto& [key, state] : files_) {
+    files[key] = {{"size", state.size},
+                  {"modified", state.modified},
+                  {"docs", state.doc_ids}};
+  }
+  const nlohmann::json root = {{"version", kRecallCacheVersion},
+                               {"files", std::move(files)},
+                               {"documents", keyword->to_json()}};
+  const Path path = cache_path();
+  std::error_code code;
+  std::filesystem::create_directories(path.parent_path(), code);
+  Path temp = path;
+  temp += ".tmp";
+  {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      return;
+    }
+    out << root.dump(-1, ' ', false,
+                     nlohmann::json::error_handler_t::replace);
+  }
+  // Writes go to a temp file first so a crash never leaves a half-written
+  // cache behind.
+  std::filesystem::rename(temp, path, code);
 }
 
 RecallResult RecallService::search(const RecallQuery& query) {
   RecallResult result;
   if (query.max_bytes == 0 || query.limit == 0) {
     return result;
+  }
+  if (!cache_loaded_) {
+    load_cache();
+  }
+  if (!refreshed_) {
+    refresh();
   }
 
   const std::vector<ScoredDocument> matches = backend_->search(

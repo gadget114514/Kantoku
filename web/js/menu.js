@@ -55,8 +55,17 @@ export function openMenu(anchor, items, { align = "start" } = {}) {
       item.hint ? h("span", { class: "menu-hint", text: item.hint }) : null,
       item.submenu ? h("span", { class: "menu-arrow", text: "›" }) : null,
     );
+    // An item with both onSelect and submenu runs onSelect on a click of the
+    // row; its arrow still opens the submenu.
+    const arrow = item.submenu && item.onSelect ? button.querySelector(":scope > .menu-arrow") : null;
+    if (arrow) {
+      arrow.addEventListener("click", (event) => {
+        event.stopPropagation();
+        openMenu(anchor, item.submenu, { align });
+      });
+    }
     button.addEventListener("click", () => {
-      if (item.submenu) {
+      if (item.submenu && !item.onSelect) {
         openMenu(anchor, item.submenu, { align });
         return;
       }

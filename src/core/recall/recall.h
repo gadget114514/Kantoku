@@ -11,6 +11,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 namespace kantoku::recall {
 
 using Path = std::filesystem::path;
@@ -68,6 +70,13 @@ class KeywordSearchBackend : public ISearchBackend {
       std::string_view source_id) const override;
 
   std::size_t size() const { return active_count_; }
+
+  // Cache support. to_json() writes the active documents (call finalize()
+  // first); postings and totals are rebuilt by load_json(), so the cache does
+  // not store them. load_json() returns false and leaves the index empty on a
+  // malformed value.
+  nlohmann::json to_json() const;
+  bool load_json(const nlohmann::json& value);
 
  private:
   struct Posting {
@@ -135,7 +144,8 @@ class RecallService {
   const ISearchBackend& backend() const;
 
   // Incrementally indexes logs and session history. Files whose size and
-  // modification time are unchanged are skipped.
+  // modification time are unchanged are skipped. Not called at startup: a
+  // large logs folder takes seconds, and search() runs it on first use.
   RefreshStats refresh();
 
   RecallResult search(const RecallQuery& query);
@@ -156,9 +166,17 @@ class RecallService {
   void index_session_text(const std::string& path_utf8, std::string_view text,
                           std::vector<TextDocument>* out);
 
+  // The index is cached in <data-dir>/recall/index.json. It is loaded on the
+  // first search, then refresh() only re-reads files whose size or mtime moved.
+  Path cache_path() const;
+  void load_cache();
+  void save_cache() const;
+
   Path data_dir_;
   std::shared_ptr<ISearchBackend> backend_;
   std::map<std::string, FileState> files_;
+  bool refreshed_ = false;
+  bool cache_loaded_ = false;
 };
 
 // Tokenization helper shared by the index and snippet extraction.
