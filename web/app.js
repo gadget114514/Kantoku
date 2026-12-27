@@ -12039,13 +12039,18 @@ async function boot() {
     renderHeader();
   }
 
-  await loadGuiStateFromDisk();
-  await syncWorkspaceRegistryFromDisk();
-  await refreshWorkspaceTrust();
-  await refreshWorkspaceData();
+  // Independent reads go out together. Workspace data waits for the GUI state
+  // (it picks the last active session); provider config runs alongside it.
+  await Promise.all([
+    loadGuiStateFromDisk(),
+    syncWorkspaceRegistryFromDisk(),
+    refreshWorkspaceTrust(),
+  ]);
+  const workspaceReady = refreshWorkspaceData();
+  const providerReady = loadProviderConfig();
+  await workspaceReady;
   endWorkspaceSwitchCursor();
-  await resumeLiveStream();
-  await loadProviderConfig();
+  await Promise.all([resumeLiveStream(), providerReady]);
   if (state.workspace?.workspace) recordWorkspace(state.workspace.workspace);
   void checkOrphanWorktrees();
 
