@@ -1851,6 +1851,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
   std::filesystem::path workspace = std::filesystem::current_path();
   std::filesystem::path data_dir;
+  bool workspace_explicit = false;
   bool data_dir_explicit = false;
   std::string session_selector;
   std::string provider_override;
@@ -1863,6 +1864,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     const std::wstring arg(argv[i]);
     if (arg == L"--dir" && i + 1 < argc) {
       workspace = std::filesystem::path(argv[++i]);
+      workspace_explicit = true;
     } else if (arg == L"--session" && i + 1 < argc) {
       session_selector = kantoku::platform::wide_to_utf8(argv[++i]);
     } else if (arg == L"--provider" && i + 1 < argc) {
@@ -1894,6 +1896,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   workspace = std::filesystem::absolute(workspace, path_error);
   if (path_error) {
     workspace = std::filesystem::current_path();
+  }
+  // Without --dir or --data-dir the workspace is %USERPROFILE%\.kantoku\workspace,
+  // not the current directory (a launch from a read-only folder such as a
+  // Visual Studio install must not try to create its data there).
+  if (!workspace_explicit && !data_dir_explicit) {
+    if (const wchar_t* profile = _wgetenv(L"USERPROFILE");
+        profile != nullptr && *profile != L'\0') {
+      workspace = std::filesystem::path(profile) / L".kantoku" / L"workspace";
+      kantoku::platform::ensure_directory(workspace);
+    }
   }
   if (data_dir.empty()) {
     data_dir = kantoku::platform::resolve_data_dir(workspace);
