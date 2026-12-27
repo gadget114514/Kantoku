@@ -1404,6 +1404,28 @@ function pickInitialSession() {
   return state.sessions[0].sessionId;
 }
 
+// Transcript paging: the chat shows the newest SESSION_PAGE_SIZE entries and
+// fetches older ones (by seq cursor) when the user scrolls to the top.
+const SESSION_PAGE_SIZE = 50;
+
+async function loadOlderEntries() {
+  const id = state.activeSessionId;
+  const cursor = Number(state.activeFirstSeq) || 0;
+  if (!id || cursor <= 0) return null;
+  const read = await attempt("session.read", {
+    sessionId: id,
+    limit: SESSION_PAGE_SIZE,
+    before: cursor,
+    branchOnly: true,
+  });
+  if (!read.ok || state.activeSessionId !== id) return null;
+  state.activeFirstSeq = Number(read.value.firstSeq) || 0;
+  return {
+    entries: read.value.entries || [],
+    hasOlder: Boolean(read.value.hasMore),
+  };
+}
+
 async function loadActiveSession({ seen = false } = {}) {
   const id = state.activeSessionId;
   if (!id) {
@@ -1420,7 +1442,11 @@ async function loadActiveSession({ seen = false } = {}) {
   }
   const [detail, read] = await Promise.all([
     attempt("session.get", { sessionId: id }),
-    attempt("session.read", { sessionId: id, limit: 0, branchOnly: true }),
+    attempt("session.read", {
+      sessionId: id,
+      limit: SESSION_PAGE_SIZE,
+      branchOnly: true,
+    }),
   ]);
   if (token !== selectionToken) return;
   if (!detail.ok) {
@@ -1456,6 +1482,7 @@ async function loadActiveSession({ seen = false } = {}) {
       ).length,
       activeLeafTs: String(lastEntry?.ts || ""),
     };
+    state.activeFirstSeq = Number(read.value.firstSeq) || 0;
     chat.loadSession({
       sessionId: id,
       header: detail.value.session,
@@ -1466,15 +1493,9 @@ async function loadActiveSession({ seen = false } = {}) {
       leaves: state.activeBranchInfo.leaves,
       branchPoints: state.activeBranchInfo.branchPoints,
       branchInfo: state.activeBranchInfo,
+      hasOlder: Boolean(read.value.hasMore),
     });
     chat.setProgress(sessionProgressBySession.get(id) || null);
-    if (Number(read.value.matched) > entries.length && entries.length > 0) {
-      chat.prependTruncationNotice(
-        entries.length,
-        Number(read.value.matched),
-        detail.value.path || "",
-      );
-    }
     chat.setTitle(
       detail.value.info?.purpose || detail.value.session?.title || id,
       sessionMetaSummary(),
@@ -1539,7 +1560,11 @@ async function reloadActiveSessionEntries(
   const id = sessionId;
   if (!id) return;
   const [read, detail] = await Promise.all([
-    attempt("session.read", { sessionId: id, limit: 0, branchOnly: true }),
+    attempt("session.read", {
+      sessionId: id,
+      limit: SESSION_PAGE_SIZE,
+      branchOnly: true,
+    }),
     attempt("session.get", { sessionId: id }),
   ]);
   if (state.activeSessionId !== id) return;
@@ -1568,6 +1593,7 @@ async function reloadActiveSessionEntries(
     ).length,
     activeLeafTs: String(lastEntry?.ts || ""),
   };
+  state.activeFirstSeq = Number(read.value.firstSeq) || 0;
   chat.loadSession({
     sessionId: id,
     header: state.activeSession?.session || null,
@@ -1578,15 +1604,9 @@ async function reloadActiveSessionEntries(
     leaves: state.activeBranchInfo.leaves,
     branchPoints: state.activeBranchInfo.branchPoints,
     branchInfo: state.activeBranchInfo,
+    hasOlder: Boolean(read.value.hasMore),
   });
   chat.setProgress(sessionProgressBySession.get(id) || null);
-  if (Number(read.value.matched) > entries.length && entries.length > 0) {
-    chat.prependTruncationNotice(
-      entries.length,
-      Number(read.value.matched),
-      state.activeSession?.path || "",
-    );
-  }
   chat.setTitle(
     state.activeSession?.info?.purpose ||
       state.activeSession?.session?.title ||
@@ -11394,6 +11414,7 @@ async function refreshLight() {
 
 const chat = new ChatView({
   timeline: $("chat-timeline"),
+  onLoadOlder: () => loadOlderEntries(),
   onBranch: (entryId) => branchSession(entryId),
   onFork: (entryId) => {
     const leaf = (state.activeBranchInfo?.leaves || []).find(

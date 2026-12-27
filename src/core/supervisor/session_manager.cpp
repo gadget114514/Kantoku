@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <fstream>
 #include <set>
 #include <sstream>
 
@@ -252,6 +253,7 @@ SessionManager::SessionManager(SessionManagerOptions options)
   projects_.initialize();
   graph_.load();
   restore_graph_sessions();
+  load_audit_log();
 }
 
 void SessionManager::attach_root(session::Session root, std::string purpose) {
@@ -433,7 +435,33 @@ void SessionManager::record_audit(const std::string& action,
       {"sessionId", session_id},
       {"data", std::move(data)},
   };
+  // Persist each record as one JSON line so the trail survives a restart
+  // (the in-memory vector alone was lost on exit).
+  if (!options_.data_dir.empty()) {
+    std::ofstream out(options_.data_dir / "audit.jsonl",
+                      std::ios::app | std::ios::binary);
+    if (out) {
+      out << entry.dump() << '\n';
+    }
+  }
   audit_.push_back(std::move(entry));
+}
+
+void SessionManager::load_audit_log() {
+  if (options_.data_dir.empty()) {
+    return;
+  }
+  std::ifstream in(options_.data_dir / "audit.jsonl", std::ios::binary);
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.empty()) {
+      continue;
+    }
+    const auto parsed = nlohmann::json::parse(line, nullptr, false);
+    if (!parsed.is_discarded()) {
+      audit_.push_back(parsed);
+    }
+  }
 }
 
 std::string SessionManager::build_initial_context(
@@ -505,19 +533,11 @@ void SessionManager::restore_graph_sessions() {
   if (options_.data_dir.empty() || graph_.nodes().empty()) {
     return;
   }
-  std::error_code code;
   const std::filesystem::path directory =
       session::sessions_directory(options_.data_dir);
-  if (!std::filesystem::is_directory(directory, code)) {
-    return;
-  }
-  for (const auto& item : std::filesystem::directory_iterator(directory, code)) {
-    if (code || !item.is_regular_file(code) ||
-        item.path().extension() != ".jsonl") {
-      continue;
-    }
+  for (const auto& path : session::list_session_files(directory)) {
     std::string error;
-    auto loaded = session::Session::load(item.path(), &error);
+    auto loaded = session::Session::load(path, &error);
     if (!loaded.has_value()) {
       continue;
     }
@@ -1558,7 +1578,10 @@ SessionManageResult SessionManager::send(
   persist_graph();
   result.session_id = request.session_id;
   result.data = {{"port", "in.instructions"}, {"woken", true}};
-  record_audit("send", actor, request.rationale, request.session_id);
+  record_audit("send", actor, request.rationale, request.session_id,
+               {{"from", current_session_id_},
+                {"message", request.message},
+                {"attachments", request.attachments}});
   return result;
 }
 

@@ -177,6 +177,7 @@ class SessionManager {
   void record_audit(const std::string& action, const std::string& actor,
                     const std::string& rationale, const std::string& session_id,
                     nlohmann::json data = nlohmann::json::object());
+  void load_audit_log();
   std::string build_initial_context(const SessionNodeInfo& child,
                                     const SessionNodeInfo* parent) const;
   int subtree_height(const std::string& id) const;

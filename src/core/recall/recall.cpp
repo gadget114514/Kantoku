@@ -9,6 +9,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "core/session/session.h"
+#include "core/session/session_store.h"
 #include "platform/platform.h"
 
 namespace kantoku::recall {
@@ -497,11 +499,10 @@ void RecallService::index_session_text(const std::string& path_utf8,
 void RecallService::index_file(const Path& path, std::string_view kind,
                                std::vector<TextDocument>* out) {
   const std::string path_utf8 = platform::path_to_utf8(path);
-  const std::string content = read_file(path);
   if (kind == "log") {
-    index_log_text(path_utf8, content, out);
+    index_log_text(path_utf8, read_file(path), out);
   } else {
-    index_session_text(path_utf8, content, out);
+    index_session_text(path_utf8, session::store_jsonl_text(path), out);
   }
 }
 
@@ -535,24 +536,39 @@ RefreshStats RecallService::refresh() {
   };
 
   gather(data_dir_ / "logs", ".log", "log");
-  gather(data_dir_ / "sessions", ".jsonl", "session");
+  for (const auto& path :
+       session::list_session_files(session::sessions_directory(data_dir_))) {
+    candidates.push_back(
+        Candidate{path, platform::path_to_utf8(path), "session"});
+  }
 
   std::map<std::string, FileState> next;
   for (const auto& candidate : candidates) {
     ++stats.files_scanned;
 
     std::error_code code;
-    const std::uintmax_t size = std::filesystem::file_size(candidate.path, code);
-    if (code) {
-      continue;
+    std::uintmax_t size = 0;
+    std::int64_t modified = 0;
+    if (candidate.kind == "session") {
+      // Sessions live in sessions.db, so the stamp comes from the store.
+      std::string stamp_error;
+      if (!session::store_stamp(candidate.path, &size, &modified,
+                                &stamp_error)) {
+        continue;
+      }
+    } else {
+      size = std::filesystem::file_size(candidate.path, code);
+      if (code) {
+        continue;
+      }
+      const auto write_time =
+          std::filesystem::last_write_time(candidate.path, code);
+      modified =
+          code ? 0
+               : std::chrono::duration_cast<std::chrono::seconds>(
+                     write_time.time_since_epoch())
+                     .count();
     }
-    const auto write_time =
-        std::filesystem::last_write_time(candidate.path, code);
-    const std::int64_t modified =
-        code ? 0
-             : std::chrono::duration_cast<std::chrono::seconds>(
-                   write_time.time_since_epoch())
-                   .count();
 
     const auto existing = files_.find(candidate.key);
     if (existing != files_.end() && existing->second.size == size &&

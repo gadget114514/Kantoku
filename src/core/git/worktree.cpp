@@ -10,6 +10,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "core/session/session.h"
+#include "core/session/session_store.h"
 #include "platform/platform.h"
 
 namespace kantoku::git {
@@ -772,28 +774,16 @@ std::vector<OrphanWorktree> find_orphan_worktrees(
 
   const std::filesystem::path sessions_dir =
       session::sessions_directory(data_dir);
-  std::error_code ec;
-  if (std::filesystem::is_directory(sessions_dir, ec)) {
-    for (const auto& entry :
-         std::filesystem::directory_iterator(sessions_dir, ec)) {
-      if (ec) {
-        break;
-      }
-      std::error_code item_ec;
-      if (!entry.is_regular_file(item_ec) || item_ec ||
-          entry.path().extension() != ".jsonl") {
-        continue;
-      }
-      std::ifstream in(entry.path(), std::ios::binary);
-      std::string first_line;
-      if (!in || !std::getline(in, first_line)) {
-        continue;
-      }
-      const auto parsed = nlohmann::json::parse(first_line, nullptr, false);
-      if (!parsed.is_discarded()) {
-        add_session_header(parsed);
-      }
+  for (const auto& path : session::list_session_files(sessions_dir)) {
+    bool found = false;
+    nlohmann::json header;
+    std::string load_error;
+    if (!session::store_load(path, &found, &header, nullptr, nullptr,
+                             &load_error) ||
+        !found) {
+      continue;
     }
+    add_session_header(header);
   }
 
   if (!workspace.empty()) {

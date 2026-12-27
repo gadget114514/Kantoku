@@ -11,6 +11,7 @@
 #include "core/agent/agent_config.h"
 #include "core/exec/process.h"
 #include "core/exec/projection.h"
+#include "core/session/session_store.h"
 #include "core/task/task.h"
 #include "platform/platform.h"
 #include "tui/commands.h"
@@ -255,24 +256,14 @@ void LocalTuiHost::load_models() {
 void LocalTuiHost::scan_sessions() {
   sessions_.clear();
   const auto directory = kantoku::session::sessions_directory(data_dir_);
-  std::error_code code;
-  if (!std::filesystem::is_directory(directory, code)) {
-    return;
-  }
 
   int loaded_count = 0;
-  for (const auto& item : std::filesystem::directory_iterator(directory, code)) {
-    if (code) {
-      break;
-    }
-    if (!item.is_regular_file(code) || item.path().extension() != ".jsonl") {
-      continue;
-    }
+  for (const auto& path : kantoku::session::list_session_files(directory)) {
     if (++loaded_count > 200) {
       break;
     }
     std::string error;
-    auto session = Session::load(item.path(), &error);
+    auto session = Session::load(path, &error);
     if (!session.has_value()) {
       continue;
     }
@@ -282,10 +273,20 @@ void LocalTuiHost::scan_sessions() {
     record.view.project = session->header().projectId;
     record.view.parent_id = session->header().parentSessionId;
     record.view.status = SessionStatus::Idle;
-    record.path = item.path();
-    std::error_code time_error;
-    record.modified = std::filesystem::last_write_time(item.path(), time_error);
-    if (time_error) {
+    record.path = path;
+    // Sessions live in sessions.db; the update time comes from the store.
+    std::uintmax_t stored_size = 0;
+    std::int64_t stored_seconds = 0;
+    std::string stamp_error;
+    if (kantoku::session::store_stamp(path, &stored_size, &stored_seconds,
+                                      &stamp_error)) {
+      const auto offset = std::chrono::system_clock::from_time_t(stored_seconds) -
+                          std::chrono::system_clock::now();
+      record.modified =
+          std::filesystem::file_time_type::clock::now() +
+          std::chrono::duration_cast<std::filesystem::file_time_type::duration>(
+              offset);
+    } else {
       record.modified = {};
     }
     sessions_.push_back(std::move(record));

@@ -1,6 +1,8 @@
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -9,6 +11,12 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 #include "core/agent/agent_config.h"
 #include "core/agent/agent_loop.h"
@@ -89,7 +97,7 @@ void print_usage() {
          "\n"
          "Hierarchy commands:\n"
          "  project list|show|create|update|pin|archive|merge\n"
-         "  session list|move|connect|disconnect|pin\n"
+         "  session list|move|connect|disconnect|pin|search <query>\n"
          "  workspace list|pin|open\n"
          "  sessions                 List sessions with status symbols\n"
          "  mcp serve                Expose Workspace commands as an MCP server (stdio)\n"
@@ -130,6 +138,25 @@ std::filesystem::path resolve_data_dir(const std::string& explicit_data_dir,
   return kantoku::platform::resolve_data_dir(workspace);
 }
 
+// Command-line arguments reach main() in the ANSI code page on Windows, so
+// non-ASCII text (for example a Japanese search query) must be converted back
+// to UTF-8 before it is compared with transcript contents.
+std::string argument_to_utf8(const std::string& arg) {
+#ifdef _WIN32
+  const int wide_size = MultiByteToWideChar(CP_ACP, 0, arg.data(),
+                                            static_cast<int>(arg.size()), nullptr, 0);
+  if (wide_size <= 0) {
+    return arg;
+  }
+  std::wstring wide(static_cast<std::size_t>(wide_size), L'\0');
+  MultiByteToWideChar(CP_ACP, 0, arg.data(), static_cast<int>(arg.size()),
+                      wide.data(), wide_size);
+  return kantoku::platform::wide_to_utf8(wide);
+#else
+  return arg;
+#endif
+}
+
 std::optional<std::filesystem::path> find_session(
     const std::filesystem::path& data_dir, const std::string& selector) {
   if (!selector.empty()) {
@@ -148,17 +175,11 @@ std::optional<std::filesystem::path> find_session(
   }
 
   std::vector<std::filesystem::path> matches;
-  for (const auto& item : std::filesystem::directory_iterator(directory, code)) {
-    if (code) {
-      break;
-    }
-    if (!item.is_regular_file(code) || item.path().extension() != ".jsonl") {
-      continue;
-    }
+  for (const auto& path : kantoku::session::list_session_files(directory)) {
     const std::string filename =
-        kantoku::platform::path_to_utf8(item.path().filename());
+        kantoku::platform::path_to_utf8(path.filename());
     if (selector.empty() || filename.find(selector) != std::string::npos) {
-      matches.push_back(item.path());
+      matches.push_back(path);
     }
   }
   if (matches.empty()) {
@@ -864,6 +885,80 @@ int run_hierarchy_command(const std::vector<std::string>& args) {
 
   // command == "session"
   const std::string sub = positionals.empty() ? "list" : positionals[0];
+
+  if (sub == "search") {
+    if (positionals.size() < 2) {
+      std::cerr << "session search <query> [--limit N] [--session <sessionId>]\n";
+      return 2;
+    }
+    const auto lower = [](std::string text) {
+      std::transform(text.begin(), text.end(), text.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      return text;
+    };
+    const std::string needle = lower(argument_to_utf8(positionals[1]));
+    const int limit = flag_int("--limit", 20);
+    const std::string only_session =
+        flags.count("--session") ? flags["--session"] : std::string();
+
+    const auto sessions_dir = kantoku::session::sessions_directory(data_dir);
+    std::vector<std::filesystem::path> files =
+        kantoku::session::list_session_files(sessions_dir);
+    std::sort(files.begin(), files.end());
+
+    int hits = 0;
+    for (const auto& file : files) {
+      if (hits >= limit) {
+        break;
+      }
+      const std::string stem = file.stem().string();
+      const auto marker = stem.find("sess_");
+      const std::string session_id =
+          marker == std::string::npos ? stem : stem.substr(marker);
+      if (!only_session.empty() && session_id != only_session) {
+        continue;
+      }
+      std::ifstream in(file);
+      std::string line;
+      std::size_t line_no = 0;
+      while (hits < limit && std::getline(in, line)) {
+        ++line_no;
+        if (lower(line).find(needle) == std::string::npos) {
+          continue;
+        }
+        const auto parsed = nlohmann::json::parse(line, nullptr, false);
+        if (parsed.is_discarded()) {
+          continue;
+        }
+        std::string body = line;
+        for (const char* key : {"content", "message"}) {
+          if (parsed.contains(key)) {
+            body = parsed.at(key).is_string() ? parsed.at(key).get<std::string>()
+                                              : parsed.at(key).dump();
+            break;
+          }
+        }
+        constexpr std::size_t kMaxSnippet = 200;
+        if (body.size() > kMaxSnippet) {
+          std::size_t cut = kMaxSnippet;
+          // Do not split a UTF-8 sequence.
+          while (cut > 0 && (static_cast<unsigned char>(body[cut]) & 0xC0) == 0x80) {
+            --cut;
+          }
+          body = body.substr(0, cut) + "...";
+        }
+        std::replace(body.begin(), body.end(), '\n', ' ');
+        std::cout << session_id << "  line " << line_no << "  ["
+                  << parsed.value("type", std::string("?")) << "]  " << body
+                  << "\n";
+        ++hits;
+      }
+    }
+    if (hits == 0) {
+      std::cout << "no matches\n";
+    }
+    return 0;
+  }
 
   const auto notify = [&](const std::string& parent_id,
                           const std::string& text) {

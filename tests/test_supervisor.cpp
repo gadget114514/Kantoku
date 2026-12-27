@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "core/harness/builtin_harnesses.h"
+#include "core/session/session_store.h"
 #include "core/harness/resolve.h"
 #include "core/session/session.h"
 #include "core/supervisor/action_protocol.h"
@@ -1327,18 +1328,14 @@ void test_session_manager() {
   CHECK_EQ(published.data.at("deliveredTo").get<std::string>(),
            root_id);
 
-  std::ifstream parent_stream(root_session.path(), std::ios::binary);
-  std::ostringstream parent_buffer;
-  parent_buffer << parent_stream.rdbuf();
-  const std::string parent_text = parent_buffer.str();
+  const std::string parent_text =
+      kantoku::session::store_jsonl_text(root_session.path());
   CHECK(contains(parent_text, "CHILD-SUMMARY"));
   CHECK(contains(parent_text, child_id));
   CHECK(!contains(parent_text, "CHILD-PURPOSE"));
 
-  std::ifstream child_stream(child->path(), std::ios::binary);
-  std::ostringstream child_buffer;
-  child_buffer << child_stream.rdbuf();
-  CHECK(contains(child_buffer.str(), "session_output"));
+  CHECK(contains(kantoku::session::store_jsonl_text(child->path()),
+                 "session_output"));
 
   // Depth limit (the first child already sits at depth 1).
   std::string parent = child_id;
@@ -1965,10 +1962,8 @@ void test_loop_session_flow() {
   }
   CHECK(has_output);
 
-  std::ifstream parent_stream(root_session.path(), std::ios::binary);
-  std::ostringstream parent_buffer;
-  parent_buffer << parent_stream.rdbuf();
-  const std::string parent_text = parent_buffer.str();
+  const std::string parent_text =
+      kantoku::session::store_jsonl_text(root_session.path());
   CHECK(contains(parent_text, "CHILD-SUMMARY"));
   CHECK(!contains(parent_text, "CHILD-PURPOSE"));
 }

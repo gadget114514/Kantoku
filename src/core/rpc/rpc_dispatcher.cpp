@@ -28,6 +28,7 @@
 #include "core/mcp/mcp_config.h"
 #include "core/mcp/mcp_manager.h"
 #include "core/recall/recall.h"
+#include "core/session/session_store.h"
 #include "core/rpc/rpc_catalog.h"
 #include "core/rpc/rpc_util.h"
 #include "core/secrets/key_store.h"
@@ -1952,6 +1953,38 @@ nlohmann::json RpcDispatcher::session_read(const nlohmann::json& params) {
                        std::max(1, options_.max_session_entries));
   const bool from_start = param_bool(params, "fromStart", false);
   const bool branch_only = param_bool(params, "branchOnly", false);
+
+  // Paged read from sessions.db: the newest `limit` rows, or the newest rows
+  // older than `before` (a seq cursor returned as `firstSeq`).
+  if (!all_entries && !from_start) {
+    session::PageQuery query;
+    query.limit = limit;
+    query.beforeSeq = param_int(params, "before", 0);
+    query.branchOnly = branch_only;
+    query.branchLeaf = loaded->active_leaf();
+    query.types = types;
+    session::PageResult page;
+    std::string store_error;
+    if (!session::store_page(loaded->path(), query, &page, &store_error)) {
+      fail(ErrorCode::InternalError, store_error);
+    }
+    nlohmann::json entries = nlohmann::json::array();
+    for (const auto& row : page.rows) {
+      entries.push_back(row.entry.value);
+    }
+    const std::int64_t first_seq =
+        page.rows.empty() ? 0 : page.rows.front().seq;
+    return {{"sessionId", id},
+            {"entries", std::move(entries)},
+            {"matched", page.matched},
+            {"total", loaded->entries().size()},
+            {"firstSeq", first_seq},
+            {"hasMore", page.hasMore},
+            {"activeLeaf", loaded->active_leaf()},
+            {"leafCount", loaded->leaves().size()},
+            {"leaves", session_leaves_json(*loaded)},
+            {"branchPoints", session_branch_points_json(*loaded)}};
+  }
   std::unordered_set<std::string> branch_ids;
   if (branch_only) {
     for (const auto& id : loaded->path_to(loaded->active_leaf())) {
@@ -4517,19 +4550,11 @@ nlohmann::json RpcDispatcher::usage_get(const nlohmann::json& params) {
   } else {
     const std::filesystem::path directory =
         session::sessions_directory(options_.data_dir);
-    std::error_code code;
-    if (std::filesystem::is_directory(directory, code)) {
-      for (const auto& item : std::filesystem::directory_iterator(directory,
-                                                                  code)) {
-        if (code || !item.is_regular_file(code) ||
-            item.path().extension() != ".jsonl") {
-          continue;
-        }
-        std::string error;
-        const auto loaded = session::Session::load(item.path(), &error);
-        if (loaded.has_value()) {
-          collect(*loaded);
-        }
+    for (const auto& path : session::list_session_files(directory)) {
+      std::string error;
+      const auto loaded = session::Session::load(path, &error);
+      if (loaded.has_value()) {
+        collect(*loaded);
       }
     }
   }

@@ -37,22 +37,12 @@ inline nlohmann::json usage_totals_to_json(const session::UsageTotals& totals) {
 inline std::filesystem::path find_session_file(
     const std::filesystem::path& data_dir, const std::string& id) {
   const std::filesystem::path directory = session::sessions_directory(data_dir);
-  std::error_code code;
-  if (!std::filesystem::is_directory(directory, code)) {
-    return {};
-  }
   std::vector<std::filesystem::path> exact;
   std::vector<std::filesystem::path> partial;
-  for (const auto& item : std::filesystem::directory_iterator(directory, code)) {
-    if (code) {
-      break;
-    }
-    if (!item.is_regular_file(code) || item.path().extension() != ".jsonl") {
-      continue;
-    }
-    const std::string filename = platform::path_to_utf8(item.path().filename());
+  for (const auto& path : session::list_session_files(directory)) {
+    const std::string filename = platform::path_to_utf8(path.filename());
     if (id.empty()) {
-      partial.push_back(item.path());
+      partial.push_back(path);
       continue;
     }
     const std::size_t position = filename.find(id);
@@ -63,7 +53,7 @@ inline std::filesystem::path find_session_file(
     const bool exact_match =
         position + id.size() + 6 == filename.size() &&
         (position == 0 || filename[position - 1] == '_');
-    (exact_match ? exact : partial).push_back(item.path());
+    (exact_match ? exact : partial).push_back(path);
   }
   std::vector<std::filesystem::path>& matches =
       exact.empty() ? partial : exact;

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(Kantoku VERSION 0.0.7 LANGUAGES CXX)
+project(Kantoku VERSION 0.0.7 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -96,6 +96,7 @@ add_library(kantoku_core STATIC
   src/core/mcp/mcp_tools.cpp
   src/core/mcp/mcp_server.cpp
   src/core/session/session.cpp
+  src/core/session/session_store.cpp
   src/core/secrets/key_store.cpp
   src/core/secrets/provider_keys.cpp
   src/core/project/ports.cpp
@@ -157,6 +158,13 @@ add_library(kantoku_core STATIC
   src/core/tools/supervisor_tools.cpp
 )
 target_include_directories(kantoku_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+# SQLite 3.53.0 amalgamation, vendored under third_party/sqlite (public domain).
+add_library(kantoku_sqlite STATIC third_party/sqlite/sqlite3.c)
+target_include_directories(kantoku_sqlite SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite")
+target_compile_definitions(kantoku_sqlite PRIVATE
+  SQLITE_THREADSAFE=1 SQLITE_OMIT_LOAD_EXTENSION SQLITE_DQS=0)
+set_target_properties(kantoku_sqlite PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(kantoku_core PUBLIC kantoku_sqlite)
 target_link_libraries(kantoku_core PUBLIC ${KANTOKU_JSON_TARGET})
 target_compile_features(kantoku_core PUBLIC cxx_std_20)
 target_compile_definitions(kantoku_core PUBLIC KANTOKU_VERSION="${PROJECT_VERSION}")

@@ -125,6 +125,11 @@ struct UsageTotals {
 std::filesystem::path sessions_directory(const std::filesystem::path& dataDir);
 std::filesystem::path make_session_path(const std::filesystem::path& dataDir,
                                         const std::string& id);
+// Session files stored for `directory` (virtual `<directory>/<name>.jsonl`
+// paths backed by sessions.db). Imports and archives any legacy JSONL files
+// that are still sitting in the directory first.
+std::vector<std::filesystem::path> list_session_files(
+    const std::filesystem::path& directory);
 std::string make_session_id();
 std::string iso8601_now();
 
@@ -228,6 +233,9 @@ class Session {
  private:
   std::string next_entry_id();
   SessionEntry prepare_entry(nlohmann::json value);
+  // Parses a legacy one-file-per-session JSONL file (import only).
+  static std::optional<Session> parse_legacy_file(
+      const std::filesystem::path& path, std::string* error);
 
   SessionHeader header_;
   std::vector<SessionEntry> entries_;

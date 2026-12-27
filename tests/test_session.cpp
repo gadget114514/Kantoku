@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "core/session/session.h"
+#include "core/session/session_store.h"
 #include "test_support.h"
 
 namespace {
@@ -143,7 +144,7 @@ void test_context_edit_is_non_destructive() {
   const auto path = dir / "context_edit.jsonl";
   CHECK(session.save(path));
 
-  const std::string raw = read_file(path);
+  const std::string raw = kantoku::session::store_jsonl_text(path);
   CHECK(raw.find("secret original") != std::string::npos);
   CHECK(raw.find("answer two") != std::string::npos);
 
@@ -266,11 +267,11 @@ void test_session_path_layout() {
 
   Session session = Session::create_in(dir, "Created", "D:/wsgit/Proj", "P-3");
   CHECK(!session.path().empty());
-  CHECK(std::filesystem::exists(session.path()));
+  CHECK(Session::load(session.path()).has_value());
   CHECK_EQ(session.header().projectId, std::string("P-3"));
 
   const std::string entry = session.append_message("user", "persisted");
-  CHECK(std::filesystem::exists(session.path()));
+  CHECK(Session::load(session.path()).has_value());
 
   const auto loaded = Session::load(session.path());
   CHECK(loaded.has_value());
@@ -283,13 +284,103 @@ void test_append_only_incremental_write() {
   const auto dir = unique_dir("append_only");
   Session session = Session::create_in(dir, "Append Only");
   const auto path = session.path();
-  const std::string before = read_file(path);
+  const auto before = Session::load(path);
+  CHECK(before.has_value());
+  const std::size_t before_count = before ? before->entries().size() : 0;
 
   const std::string entry = session.append_message("user", "appended");
-  const std::string after = read_file(path);
-  CHECK(after.size() > before.size());
-  CHECK(after.rfind(before, 0) == 0);
-  CHECK(after.find(entry) != std::string::npos);
+  const auto after = Session::load(path);
+  CHECK(after.has_value());
+  if (after.has_value()) {
+    CHECK_EQ(after->entries().size(), before_count + 1);
+    CHECK_EQ(after->entries().back().id(), entry);
+  }
+}
+
+// A one-file-per-session JSONL left in the sessions directory is imported into
+// sessions.db and the file is moved into _jsonl_archive.
+void test_legacy_jsonl_import_archives_file() {
+  const auto dir = unique_dir("legacy_import");
+  const auto sessions = kantoku::session::sessions_directory(dir);
+  std::filesystem::create_directories(sessions);
+  const auto legacy_path = sessions / "20260101T000000Z_sess_old.jsonl";
+  {
+    std::ofstream stream(legacy_path, std::ios::binary);
+    stream << R"({"type":"session","version":1,"id":"sess_old","title":"old","cwd":".","createdAt":"2026-01-01T00:00:00Z"})"
+           << "\n"
+           << R"({"type":"message","id":"e1","parentId":null,"role":"user","content":"first"})"
+           << "\n"
+           << R"({"type":"message","id":"e2","parentId":"e1","role":"assistant","content":"second"})"
+           << "\n";
+  }
+
+  const auto listed = kantoku::session::list_session_files(sessions);
+  CHECK_EQ(listed.size(), std::size_t{1});
+  CHECK(!std::filesystem::exists(legacy_path));
+  CHECK(std::filesystem::exists(sessions / "_jsonl_archive" /
+                                "20260101T000000Z_sess_old.jsonl"));
+
+  const auto loaded = Session::load(legacy_path);
+  CHECK(loaded.has_value());
+  if (loaded.has_value()) {
+    CHECK_EQ(loaded->header().id, std::string("sess_old"));
+    CHECK_EQ(loaded->entries().size(), std::size_t{2});
+    CHECK_EQ(loaded->active_leaf(), std::string("e2"));
+  }
+}
+
+// Tail pages, the `before` cursor and branch-only filtering on the store.
+void test_store_paged_tail_and_branch() {
+  using kantoku::session::PageQuery;
+  using kantoku::session::PageResult;
+  using kantoku::session::store_page;
+
+  const auto dir = unique_dir("paged_read");
+  Session session = Session::create_in(dir, "Paged");
+  const std::string m1 = session.append_message("user", "one");
+  const std::string m2 = session.append_message("assistant", "two");
+  const std::string m3 = session.append_message("user", "three");
+  const std::string m4 = session.append_message("assistant", "four");
+  const std::string m5 = session.append_message("user", "five");
+  CHECK(session.set_active_leaf(m2));
+  const std::string b3 = session.append_message("user", "branch");
+  CHECK(session.save());
+
+  // Newest two rows of the whole file (seq 1 is the header-less first entry).
+  PageQuery tail;
+  tail.limit = 2;
+  PageResult page;
+  std::string error;
+  CHECK(store_page(session.path(), tail, &page, &error));
+  CHECK_EQ(page.rows.size(), std::size_t{2});
+  CHECK_EQ(page.rows.back().entry.id, b3);
+  CHECK(page.hasMore);
+  CHECK_EQ(page.matched, std::int64_t{6});
+
+  // The page before the first row of the tail.
+  PageQuery older = tail;
+  older.beforeSeq = page.rows.front().seq;
+  PageResult older_page;
+  CHECK(store_page(session.path(), older, &older_page, &error));
+  CHECK_EQ(older_page.rows.size(), std::size_t{2});
+  CHECK_EQ(older_page.rows.front().entry.id, m3);
+  CHECK_EQ(older_page.rows.back().entry.id, m4);
+  CHECK(older_page.hasMore);
+
+  // Branch-only: the root-to-leaf path of the branch, newest two.
+  PageQuery branch;
+  branch.limit = 0;
+  branch.branchOnly = true;
+  branch.branchLeaf = b3;
+  PageResult branch_page;
+  CHECK(store_page(session.path(), branch, &branch_page, &error));
+  CHECK_EQ(branch_page.rows.size(), std::size_t{3});
+  CHECK_EQ(branch_page.rows[0].entry.id, m1);
+  CHECK_EQ(branch_page.rows[1].entry.id, m2);
+  CHECK_EQ(branch_page.rows[2].entry.id, b3);
+  CHECK(!branch_page.hasMore);
+  (void)m3;
+  (void)m4;
 }
 
 void test_effective_harness_and_header() {
@@ -471,6 +562,8 @@ void test_active_leaf_persistence_and_branch_append() {
 }  // namespace
 
 int run_session_tests() {
+  test_legacy_jsonl_import_archives_file();
+  test_store_paged_tail_and_branch();
   test_entry_type_roundtrip();
   test_serialize_all_entry_types();
   test_tree_branch_and_rewind();

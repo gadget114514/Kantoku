@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "core/session/session_store.h"
 #include "platform/platform.h"
 
 namespace kantoku::session {
@@ -412,8 +413,122 @@ Session Session::create_in(const std::filesystem::path& dataDir,
   return created;
 }
 
+namespace {
+
+StoredEntry to_stored(const SessionEntry& entry) {
+  return StoredEntry{entry.id(), entry.parent_id(),
+                     std::string(entry_type_name(entry.type)), entry.value};
+}
+
+// Moves an imported JSONL file out of the sessions directory so it is never
+// read again. Failures are ignored: the database copy is authoritative.
+void archive_legacy_file(const std::filesystem::path& path) {
+  std::error_code code;
+  const std::filesystem::path archive = path.parent_path() / "_jsonl_archive";
+  std::filesystem::create_directories(archive, code);
+  std::filesystem::path target = archive / path.filename();
+  for (int index = 1; std::filesystem::exists(target, code); ++index) {
+    target = archive / (path.stem().wstring() + L"_" +
+                        std::to_wstring(index) + path.extension().wstring());
+  }
+  std::filesystem::rename(path, target, code);
+}
+
+}  // namespace
+
 std::optional<Session> Session::load(const std::filesystem::path& path,
                                      std::string* error) {
+  bool found = false;
+  nlohmann::json header;
+  std::string active_leaf;
+  std::vector<StoredRow> rows;
+  if (!store_load(path, &found, &header, &active_leaf, &rows, error)) {
+    return std::nullopt;
+  }
+  if (!found) {
+    std::error_code code;
+    if (path.extension() != ".jsonl" ||
+        !std::filesystem::is_regular_file(path, code)) {
+      if (error) {
+        *error = "failed to open session file";
+      }
+      return std::nullopt;
+    }
+    // Legacy JSONL: import it once, then archive the file.
+    auto legacy = parse_legacy_file(path, error);
+    if (!legacy.has_value()) {
+      return std::nullopt;
+    }
+    legacy->path_ = path;
+    if (!legacy->save(error)) {
+      return std::nullopt;
+    }
+    archive_legacy_file(path);
+    return legacy;
+  }
+
+  Session session;
+  session.path_ = path;
+  session.header_ = SessionHeader::from_json(header);
+  if (session.header_.id.empty()) {
+    if (error) {
+      *error = "session header is missing";
+    }
+    return std::nullopt;
+  }
+  session.entries_.reserve(rows.size());
+  for (const auto& row : rows) {
+    session.entries_.push_back(SessionEntry::from_json(row.entry.value));
+  }
+  if (!session.header_.activeLeaf.empty() &&
+      session.find(session.header_.activeLeaf) != nullptr) {
+    session.activeLeaf_ = session.header_.activeLeaf;
+  } else if (!session.entries_.empty()) {
+    session.activeLeaf_ = session.entries_.back().id();
+  }
+  session.persistedActiveLeaf_ = session.header_.activeLeaf;
+  session.sequence_ = static_cast<std::int64_t>(session.entries_.size()) + 1;
+  return session;
+}
+
+std::vector<std::filesystem::path> list_session_files(
+    const std::filesystem::path& directory) {
+  std::error_code code;
+  if (std::filesystem::is_directory(directory, code)) {
+    std::vector<std::filesystem::path> legacy;
+    for (const auto& item :
+         std::filesystem::directory_iterator(directory, code)) {
+      if (code) {
+        break;
+      }
+      std::error_code item_code;
+      if (!item.is_regular_file(item_code) ||
+          item.path().extension() != ".jsonl") {
+        continue;
+      }
+      legacy.push_back(item.path());
+    }
+    for (const auto& path : legacy) {
+      bool found = false;
+      std::string error;
+      if (!store_exists(path, &found, &error)) {
+        continue;
+      }
+      if (found) {
+        archive_legacy_file(path);
+      } else {
+        Session::load(path, &error);
+      }
+    }
+  }
+  std::vector<std::filesystem::path> paths;
+  std::string error;
+  store_list(directory, &paths, &error);
+  return paths;
+}
+
+std::optional<Session> Session::parse_legacy_file(
+    const std::filesystem::path& path, std::string* error) {
   std::ifstream stream(path, std::ios::binary);
   if (!stream) {
     if (error) {
@@ -482,12 +597,13 @@ bool Session::save(std::string* error) {
   if (!activeLeaf_.empty() && find(activeLeaf_) != nullptr) {
     header_.activeLeaf = activeLeaf_;
   }
-  std::ostringstream buffer;
-  buffer << dump_json_line(header_.to_json()) << '\n';
+  std::vector<StoredEntry> rows;
+  rows.reserve(entries_.size());
   for (const auto& entry : entries_) {
-    buffer << dump_json_line(entry.value) << '\n';
+    rows.push_back(to_stored(entry));
   }
-  const bool ok = platform::write_file_atomic(path_, buffer.str(), error);
+  const bool ok = store_replace(path_, header_.to_json(), header_.activeLeaf,
+                                rows, error);
   if (ok) {
     persistedActiveLeaf_ = header_.activeLeaf;
   }
@@ -497,25 +613,7 @@ bool Session::save(std::string* error) {
 bool Session::append_to_file(const std::filesystem::path& path,
                              const SessionEntry& entry,
                              std::string* error) const {
-  std::error_code code;
-  if (path.has_parent_path()) {
-    std::filesystem::create_directories(path.parent_path(), code);
-  }
-  std::ofstream stream(path, std::ios::binary | std::ios::app);
-  if (!stream) {
-    if (error) {
-      *error = "failed to open session file for append";
-    }
-    return false;
-  }
-  stream << dump_json_line(entry.value) << '\n';
-  if (!stream) {
-    if (error) {
-      *error = "failed to append session entry";
-    }
-    return false;
-  }
-  return true;
+  return store_append(path, to_stored(entry), error);
 }
 
 const SessionEntry* Session::find(const std::string& id) const {

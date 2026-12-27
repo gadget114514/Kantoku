@@ -169,6 +169,7 @@ function renderContextFolds(contexts) {
 export class ChatView {
   constructor({
     timeline,
+    onLoadOlder = null,
     onBranch = null,
     onFork = null,
     onLabel = null,
@@ -231,7 +232,64 @@ export class ChatView {
     this.approvalIds = new Set();
     this.topicProposalIds = new Set();
     this.commandIds = new Set();
+    // Paging: the timeline shows a tail window of the session. Scrolling to the
+    // top asks the app for an older page via onLoadOlder(), which returns a
+    // promise of { entries, hasOlder } (entries are older than the window).
+    this.onLoadOlder = onLoadOlder;
+    this.hasOlder = false;
+    this.loadingOlder = false;
+    this.lastLoad = null;
     this.timeline.addEventListener("click", (event) => this.handleClick(event));
+    this.timeline.addEventListener("scroll", () => this.maybeLoadOlder(), { passive: true });
+  }
+
+  maybeLoadOlder() {
+    if (!this.hasOlder || this.loadingOlder || !this.onLoadOlder) return;
+    if (this.timeline.scrollTop > 120) return;
+    this.loadingOlder = true;
+    Promise.resolve()
+      .then(() => this.onLoadOlder())
+      .then((page) => {
+        if (page && Array.isArray(page.entries) && page.entries.length > 0) {
+          this.prependEntries(page.entries, { hasOlder: Boolean(page.hasOlder) });
+        } else if (page) {
+          this.setHasOlder(Boolean(page.hasOlder));
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.loadingOlder = false;
+      });
+  }
+
+  setHasOlder(hasOlder) {
+    this.hasOlder = hasOlder;
+    if (this.lastLoad) this.lastLoad.hasOlder = hasOlder;
+    this.timeline.querySelectorAll(".older-entries-hint").forEach((node) => node.remove());
+    if (hasOlder) {
+      this.timeline.prepend(
+        h("div", {
+          class: "older-entries-hint",
+          text: t("chat.olderHint", "Scroll up to load earlier messages"),
+        }),
+      );
+    }
+  }
+
+  // Re-renders the timeline with older entries in front of the current window,
+  // keeping the visible content anchored (no jump to the bottom).
+  prependEntries(olderEntries, { hasOlder = false } = {}) {
+    if (!this.lastLoad) return;
+    const previousHeight = this.timeline.scrollHeight;
+    const previousTop = this.timeline.scrollTop;
+    const load = this.lastLoad;
+    this.loadSession({
+      ...load,
+      entries: [...olderEntries, ...load.entries],
+      hasOlder,
+      scrollToEnd: false,
+    });
+    this.timeline.scrollTop = previousTop + (this.timeline.scrollHeight - previousHeight);
   }
 
   handleClick(event) {
@@ -474,8 +532,22 @@ export class ChatView {
     leaves = [],
     branchPoints = {},
     branchInfo = null,
+    hasOlder = false,
+    scrollToEnd = true,
   }) {
+    this.lastLoad = {
+      sessionId,
+      header,
+      entries,
+      escalations,
+      approvals,
+      activeLeaf,
+      leaves,
+      branchPoints,
+      branchInfo,
+    };
     this.clear();
+    this.setHasOlder(Boolean(hasOlder));
     this.sessionId = sessionId || "";
     this.header = header || null;
     const info =
@@ -578,7 +650,13 @@ export class ChatView {
       }
     }
     this.applyRepeatedHeaderVisibility();
-    scrollToBottom(this.timeline);
+    if (scrollToEnd) {
+      scrollToBottom(this.timeline);
+    }
+    // Content may not fill the viewport, so a top-anchored check is needed.
+    if (this.hasOlder && this.timeline.scrollHeight <= this.timeline.clientHeight) {
+      setTimeout(() => this.maybeLoadOlder(), 0);
+    }
   }
 
   // Marks messages that later entries pruned from the context or labelled,
