@@ -193,6 +193,35 @@ bool should_log_rpc_message(std::string_view text) {
          text.find("\"server.") != std::string_view::npos;
 }
 
+// RPC payloads can be megabytes (session.read pages, tool output). The log
+// only needs enough to identify the message, so keep the first
+// kGuiLogPayloadMaxChars code points and note how much was dropped.
+constexpr std::size_t kGuiLogPayloadMaxChars = 512;
+
+std::string clip_gui_log_payload(std::string_view text) {
+  std::size_t chars = 0;
+  std::size_t cut = 0;
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    const auto byte = static_cast<unsigned char>(text[i]);
+    if ((byte & 0xC0) == 0x80) {
+      continue;  // continuation byte of the current code point
+    }
+    if (chars == kGuiLogPayloadMaxChars) {
+      cut = i;
+      break;
+    }
+    ++chars;
+  }
+  if (cut == 0) {
+    return std::string(text);
+  }
+  std::string out(text.substr(0, cut));
+  out += "...(truncated, total ";
+  out += std::to_string(text.size());
+  out += " bytes)";
+  return out;
+}
+
 std::string redact_gui_log_payload(std::string_view text) {
   if (text.find("apiKeyInput") == std::string_view::npos) {
     return std::string(text);
@@ -1439,7 +1468,7 @@ kantoku::gui::NativeBridge::OutgoingObserver make_bridge_observer(
   const bool smoke_test = state.smoke_test;
   return [data_dir, hwnd, smoke_test](const std::string& message) {
     if (should_log_rpc_message(message)) {
-      gui_log(data_dir, "rpc.out", message);
+      gui_log(data_dir, "rpc.out", clip_gui_log_payload(message));
     }
     if (smoke_test &&
         message.find("\"name\":\"kantoku-core-rpc\"") != std::string::npos) {
@@ -1451,7 +1480,8 @@ kantoku::gui::NativeBridge::OutgoingObserver make_bridge_observer(
 void install_host_handler(AppState& state, HWND hwnd) {
   state.host.set_message_handler([&state, hwnd](std::string message) {
     if (should_log_rpc_message(message)) {
-      gui_log(state.data_dir, "rpc.in", redact_gui_log_payload(message));
+      gui_log(state.data_dir, "rpc.in",
+              clip_gui_log_payload(redact_gui_log_payload(message)));
     }
     const std::filesystem::path current_workspace =
         state.runtime ? state.runtime->workspace : std::filesystem::path{};
