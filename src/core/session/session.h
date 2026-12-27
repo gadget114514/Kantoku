@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -237,8 +239,16 @@ class Session {
   static std::optional<Session> parse_legacy_file(
       const std::filesystem::path& path, std::string* error);
 
+  // Lookup indexes over entries_. Entries are only appended, so the indexes
+  // are rebuilt lazily whenever the entry count changes. Without them find()
+  // and children() scan the whole session, and path walks become O(n^2).
+  void ensure_index() const;
+
   SessionHeader header_;
   std::vector<SessionEntry> entries_;
+  mutable std::unordered_map<std::string, std::size_t> indexById_;
+  mutable std::unordered_map<std::string, std::vector<std::size_t>> indexChildren_;
+  mutable std::size_t indexedCount_ = 0;
   std::string activeLeaf_;
   // The activeLeaf value currently present in the file header on disk (empty
   // for legacy append-only files). Used to decide whether an append must

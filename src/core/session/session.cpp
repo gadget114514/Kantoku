@@ -616,16 +616,28 @@ bool Session::append_to_file(const std::filesystem::path& path,
   return store_append(path, to_stored(entry), error);
 }
 
+void Session::ensure_index() const {
+  if (indexedCount_ == entries_.size()) {
+    return;
+  }
+  indexById_.clear();
+  indexChildren_.clear();
+  indexById_.reserve(entries_.size());
+  for (std::size_t i = 0; i < entries_.size(); ++i) {
+    // First occurrence wins, the same as the linear scan this replaces.
+    indexById_.emplace(entries_[i].id(), i);
+    indexChildren_[entries_[i].parent_id()].push_back(i);
+  }
+  indexedCount_ = entries_.size();
+}
+
 const SessionEntry* Session::find(const std::string& id) const {
   if (id.empty()) {
     return nullptr;
   }
-  for (const auto& entry : entries_) {
-    if (entry.id() == id) {
-      return &entry;
-    }
-  }
-  return nullptr;
+  ensure_index();
+  const auto found = indexById_.find(id);
+  return found == indexById_.end() ? nullptr : &entries_[found->second];
 }
 
 std::vector<std::string> Session::path_to(const std::string& leafId) const {
@@ -646,10 +658,14 @@ std::vector<std::string> Session::path_to(const std::string& leafId) const {
 
 std::vector<std::string> Session::children(const std::string& id) const {
   std::vector<std::string> result;
-  for (const auto& entry : entries_) {
-    if (entry.parent_id() == id) {
-      result.push_back(entry.id());
-    }
+  ensure_index();
+  const auto found = indexChildren_.find(id);
+  if (found == indexChildren_.end()) {
+    return result;
+  }
+  result.reserve(found->second.size());
+  for (const std::size_t index : found->second) {
+    result.push_back(entries_[index].id());
   }
   return result;
 }

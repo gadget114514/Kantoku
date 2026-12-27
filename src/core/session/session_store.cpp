@@ -5,6 +5,8 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "platform/platform.h"
 #include "sqlite3.h"
@@ -207,18 +209,54 @@ struct Param {
   std::string text;
 };
 
+// The ids on the path from `leaf` up to its root, as a JSON array. Walks an
+// in-memory parent map built from one narrow query. A recursive CTE over the
+// entries table was tried first and took minutes on a 10k-entry session.
+bool branch_chain_json(sqlite3* handle, const fs::path& path,
+                       const std::string& leaf, std::string* json,
+                       std::string* error) {
+  Statement rows(handle,
+                 "SELECT entry_id, parent_id FROM entries WHERE file = ?;");
+  if (!rows.ok()) {
+    set_error(error, rows.message());
+    return false;
+  }
+  rows.bind_text(1, file_key(path));
+  std::unordered_map<std::string, std::string> parents;
+  while (true) {
+    const int rc = sqlite3_step(rows.get());
+    if (rc == SQLITE_DONE) {
+      break;
+    }
+    if (rc != SQLITE_ROW) {
+      set_error(error, rows.message());
+      return false;
+    }
+    parents.emplace(column_text(rows.get(), 0), column_text(rows.get(), 1));
+  }
+  nlohmann::json chain = nlohmann::json::array();
+  std::unordered_set<std::string> seen;
+  std::string current = leaf;
+  while (!current.empty() && seen.insert(current).second) {
+    const auto found = parents.find(current);
+    if (found == parents.end()) {
+      break;
+    }
+    chain.push_back(current);
+    current = found->second;
+  }
+  *json = chain.dump();
+  return true;
+}
+
 std::string build_filter(const fs::path& path, const PageQuery& query,
+                         const std::string& branch_json,
                          std::vector<Param>& params) {
   std::string where = "e.file = ?";
   params.push_back({false, 0, file_key(path)});
   if (query.branchOnly) {
-    where +=
-        " AND e.entry_id IN (WITH RECURSIVE anc(id) AS ("
-        "SELECT ? UNION "
-        "SELECT x.parent_id FROM entries x JOIN anc ON x.file = ? AND "
-        "x.entry_id = anc.id WHERE x.parent_id <> '') SELECT id FROM anc)";
-    params.push_back({false, 0, query.branchLeaf});
-    params.push_back({false, 0, file_key(path)});
+    where += " AND e.entry_id IN (SELECT value FROM json_each(?))";
+    params.push_back({false, 0, branch_json});
   }
   if (!query.types.empty()) {
     where += " AND e.type IN (";
@@ -551,8 +589,15 @@ bool store_page(const fs::path& path, const PageQuery& query, PageResult* result
   }
   std::lock_guard<std::mutex> guard(db->mutex);
 
+  std::string branch_json = "[]";
+  if (query.branchOnly &&
+      !branch_chain_json(db->handle, path, query.branchLeaf, &branch_json,
+                         error)) {
+    return false;
+  }
   std::vector<Param> filter_params;
-  const std::string where = build_filter(path, query, filter_params);
+  const std::string where =
+      build_filter(path, query, branch_json, filter_params);
 
   {
     Statement count(db->handle,
